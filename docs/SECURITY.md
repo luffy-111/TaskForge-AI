@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.2.0 |
+| 文档版本 | v1.3.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.2.0：Phase 01 Batch 01 实施对齐——轮换宽限期实现为"安全再轮换"（不持久化明文，故不返回同一新 Token）。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-011/012/014、P2-004。 |
+| 修订记录 | v1.3.0：Phase 02 Batch 01 校准——Checkpoint 原子 fencing、thread 隔离、管理接口边界、Runtime 组合外键。v1.2.0：Refresh 安全再轮换。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI 认证授权、数据隔离、工具安全、文件安全、API 安全 |
 
 ---
@@ -356,8 +356,10 @@ async def get_task(
 | 消息 | 通过会话间接隔离 | 关联查询 |
 | 任务 | user_id 直接过滤 | Repository 查询 |
 | 执行实例 | 通过任务间接隔离 | 关联查询 |
-| 工具调用 | 通过执行实例间接隔离 | 关联查询 |
-| 审批 | user_id 直接过滤 | Repository 查询 |
+| 工具调用 | 通过执行实例间接隔离 | Run → Task JOIN；组合外键固定 Run/Step |
+| 工具结果 | 通过工具调用 → Run → Task 间接隔离 | 组合外键 + JOIN |
+| 审批 | user_id 直接过滤 + Task/Run 组合外键 | Repository 查询 + 数据库约束 |
+| Checkpoint | 通过 Run.thread_id 隔离 | Fenced Saver 绑定 thread_id；拒绝跨 thread 读写 |
 | 文件 | user_id 直接过滤 | Repository 查询 |
 | 记忆 | user_id 直接过滤 | Milvus 检索过滤 |
 
@@ -488,6 +490,15 @@ Agent 请求执行高风险工具
                 ↓
             恢复执行（Resume）
 ```
+
+### 3.4.1 Checkpoint 安全边界（v1.3.0）
+
+- **执行所有权**：Checkpoint 写入只能在持有数据库租约时进行；fence 校验与 `aput`/`aput_writes` 必须在同一 psycopg 连接、同一事务内，并对 `execution_runs` 行 `FOR UPDATE`。禁止“先 SELECT 再写”的 TOCTOU 方案。
+- **接管串行化**：新执行者接管必须等待旧写入事务释放行锁；旧 generation 的后续写入被拒绝。
+- **thread 隔离**：`FencedAsyncPostgresSaver` 只允许访问构造时绑定的 `thread_id`；用户不能提交任意 thread_id。生产 API 不暴露原始 Checkpoint 内容。
+- **管理操作**：`adelete_thread`、`aprune`、`adelete_for_runs`、`acopy_thread`、`setup` 不得由 Agent 执行代码调用；仅运维 CLI/管理服务可使用原始 Saver。
+- **初始化**：`setup()` 通过独立 CLI + advisory lock 执行；普通启动只校验，不自动 DDL。
+- **数据保留**：Checkpoint 保留 30 天（可配置），清理必须使用官方删除接口，不手写存储格式。
 
 ### 3.5 工具超时
 

@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.2.0 |
+| 文档版本 | v1.3.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.2.0：Phase 01 Batch 01 实施对齐——租约获取递增 lease_generation 作为 fencing token。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P0-001~004、P1-006/015/016。 |
+| 修订记录 | v1.3.0：Phase 02 Batch 01 设计校准——Checkpoint 写入与 fence 校验同连接/同事务的原子方案、Checkpointer CLI 初始化、未知成本语义、Runtime 组合外键。v1.2.0：lease_generation fencing。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI 系统总体架构、模块职责、执行架构、模型接入架构 |
 
 ---
@@ -138,8 +138,8 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
 |---|---|
 | 模块路径 | `backend/app/agent/` |
 | 核心职责 | Agent 状态图构建与执行、节点调度、状态管理 |
-| 关键组件 | AgentGraph、AgentState、NodeFunctions、CheckpointManager |
-| 设计原则 | 状态不可变更新；节点纯函数化；副作用隔离到 Tool 层 |
+| 关键组件 | AgentGraph、AgentState、NodeFunctions、CheckpointManager、FencedAsyncPostgresSaver |
+| 设计原则 | 状态不可变更新；节点纯函数化；副作用隔离到 Tool 层；执行侧 Checkpoint 写入必须与租约 fence 原子 |
 
 ### 2.4 Planner
 
@@ -216,7 +216,7 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
 | 模块路径 | LangGraph 内置 + `backend/app/agent/checkpoint.py` |
 | 核心职责 | Agent 执行状态持久化、Checkpoint 保存与加载 |
 | 存储后端 | PostgreSQL（通过 LangGraph PostgreSQL Checkpointer） |
-| 设计原则 | 由 LangGraph 管理图状态；业务数据与图状态分离 |
+| 设计原则 | 由 LangGraph 管理图状态；业务数据与图状态分离；初始化通过独立 CLI，普通启动只校验 |
 
 ### 2.12 Artifact Storage
 
@@ -777,8 +777,9 @@ class ExecutionManager:
         if self._shutdown:
             raise RuntimeError("ExecutionManager is shutting down")
 
-        # 超限拒绝：不做数量预检，直接尝试获取信号量
-        if self.semaphore.locked() and self.semaphore._value == 0:
+        # 超限拒绝：由 dispatcher 在创建任务前持有槽位；不得读取 Semaphore 私有属性。
+        # 下方为接口示意，真实实现见 Phase 02 Batch 03。
+        if self.semaphore.locked():
             raise ConcurrencyLimitExceeded("Max concurrent tasks reached")
 
         exec_task = asyncio.create_task(
@@ -1062,7 +1063,7 @@ async def recovery_check(app: FastAPI) -> None:
 - 恢复失败不影响服务启动；恢复过程记录审计日志。
 - 审批超时采用"惰性判定 + 定时扫描"双通道，不依赖进程内定时器。
 
-### 5.8 Checkpoint 协调
+### 5.8 Checkpoint 协调与原子 Fencing
 
 **Checkpoint 与业务数据库的协调**：
 
@@ -1074,11 +1075,27 @@ async def recovery_check(app: FastAPI) -> None:
 | 一致性 | 最终一致 | 强一致（事务） |
 
 **协调机制**：
-- 每个 Run 对应一个 thread_id
-- 业务数据库记录 thread_id 关联
-- 状态变更时同步更新业务数据库
-- Checkpoint 用于恢复执行上下文
-- 业务数据库用于查询和展示
+- 每个 Run 对应一个 thread_id；thread_id 由服务端生成，只从合法 Run 获取。
+- 业务数据库记录 thread_id 关联。
+- Checkpoint 用于恢复执行上下文；业务数据库用于查询和展示。
+- 业务数据库是事实来源；Checkpoint 与业务冲突时以业务表为准。
+
+**原子 Fencing（v1.3.0 修正）**：
+
+仅“先查询租约、再调用官方 Checkpointer”存在 TOCTOU 窗口，禁止使用。执行侧写入必须：
+
+1. 从独立 psycopg `AsyncConnectionPool` 取一个连接；
+2. 开启显式事务，`SELECT ... FROM execution_runs WHERE id=? FOR UPDATE`；
+3. 在同一事务内校验 `execution_owner`、`lease_generation`、`status IN ('running','waiting_approval')`、`lease_expires_at > now()`、`thread_id`；
+4. 将官方 `AsyncPostgresSaver` 绑定到**同一个连接**，调用 `aput`/`aput_writes`；
+5. 事务提交时 Checkpoint 与 fence 校验一起生效，异常时一起回滚。
+
+接管操作（`UPDATE execution_runs ... lease_generation+1`）必须等待该行锁；因此线性化顺序只能是“旧写入 < 接管”或“接管 < 旧写入被拒绝”。`lock_timeout`/`statement_timeout` 必须有界，锁等待超时分类为可重试的 `CheckpointBusyError`。
+
+**初始化**：
+- `checkpoint_*` 表由官方 `AsyncPostgresSaver.setup()` 管理，不写入 Alembic。
+- 使用 `python -m app.agent.checkpoint_cli setup` 独立初始化；advisory lock 防止并发初始化。
+- 普通应用启动只校验表存在，不执行 DDL；`TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP=true` 仅本地开发使用。
 
 ### 5.9 SSE 事件推送
 
@@ -1235,8 +1252,8 @@ Phase 4: 分布式执行 + 服务网格
 |---|---|---|
 | Python | 3.11+ | 核心语言 |
 | FastAPI | 0.109+ | Web 框架 |
-| LangGraph | 0.0.x | Agent 编排 |
-| LangChain Core | 0.1.x | 模型集成 |
+| LangGraph | 1.2.x | Agent 编排（Phase 02 锁定） |
+| LangChain Core | 1.8.x | 由 LangGraph 传递依赖 |
 | SQLAlchemy | 2.0+ | ORM |
 | Pydantic | 2.x | 数据校验 |
 | PostgreSQL | 15+ | 主数据库 |

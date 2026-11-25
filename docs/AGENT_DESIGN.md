@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1.0 |
+| 文档版本 | v1.2.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-007~009、P2-002（pending_steps 覆盖式 reducer、执行预算扩展、重规划工作流修正、Checkpoint 序列化约定） |
+| 修订记录 | v1.2.0：Phase 02 Batch 01 校准——AsyncPostgresSaver 实际导入、“同连接/同事务”原子 fencing、工具结果 attempt/uncertain、审批 interrupt 真实语义、未知成本与 State 基础类型。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI Agent Runtime 架构、状态设计、执行工作流、工具协议、Checkpoint 与恢复机制 |
 
 ---
@@ -109,15 +109,18 @@ class ExecutionPlan(BaseModel):
 
 
 class ToolCallRecord(BaseModel):
-    """工具调用记录"""
+    """工具调用记录（State 摘要，不是审计事实来源）"""
     id: str
+    logical_call_id: str
+    model_tool_call_id: str | None = None
     tool_name: str
     params: dict
     idempotency_key: str
-    status: Literal["pending", "running", "completed", "failed"]
+    status: Literal["pending", "running", "completed", "failed", "timeout", "uncertain"]
     result: dict | None = None
     error: str | None = None
     execution_time_ms: int | None = None
+    attempt_number: int = 0
 
 
 class VerificationResult(BaseModel):
@@ -743,8 +746,9 @@ class ToolDefinition(BaseModel):
 
 
 class ToolResult(BaseModel):
-    """工具执行结果"""
-    success: bool
+    """工具单次物理尝试结果"""
+    outcome: Literal["succeeded", "failed", "uncertain"]
+    attempt_number: int = Field(ge=1)
     data: Any = None
     error_type: str | None = None
     error_message: str | None = None
@@ -1114,10 +1118,11 @@ LangGraph PostgreSQL Checkpointer 自动保存以下内容：
 **不保存的内容**（由业务数据库管理）：
 - 任务基本信息（tasks 表）
 - 执行实例信息（execution_runs 表）
-- 工具调用详情（tool_calls 表）
+- 工具调用详情（tool_calls / tool_results 表；每次 attempt 独立）
 - 任务事件（task_events 表）
+- 成本状态（tasks.cost_status；未知成本为 NULL，不写 0）
 
-**Checkpoint 序列化约定（P2-002）**：
+**Checkpoint 序列化约定（P2-002，v1.2.0 补充）**：
 
 LangGraph PostgreSQL Checkpointer 默认使用 JSON 序列化。AgentState 中包含 Pydantic 对象（ExecutionPlan、TokenUsage、VerificationResult 等），必须保证可逆序列化：
 
@@ -1192,42 +1197,35 @@ Checkpoint 有效？
 
 ### 8.5 人工审批 Interrupt / Resume
 
-**LangGraph Interrupt 机制**：
+**LangGraph Interrupt 机制（v1.2.0 实际 API）**：
 
 ```python
-# 在需要审批的节点中
-def approval_node(state: AgentState) -> AgentState:
-    if requires_approval(state):
-        # 创建审批请求
-        approval = create_approval_request(state)
+from langgraph.types import interrupt, Command
 
-        # 返回中断状态
-        return {
-            **state,
-            "status": "waiting_approval",
-            "approval_request": approval,
-            "next_action": "wait_approval",
-        }
-    return state
+def approval_gate(state: AgentState) -> dict:
+    approval = get_or_create_pending_approval(state)  # 幂等；同一 (run_id, tool_call_id, type) 唯一
+    if approval.status == "pending":
+        # 第一次调用抛出 GraphInterrupt；恢复后本节点从头重执行，
+        # interrupt() 返回 Command(resume=...) 的值。
+        decision = interrupt({
+            "approval_id": approval.id,
+            "tool_name": approval.tool_name,
+            "risk_level": approval.risk_level,
+        })
+        return {"approval_request": {**approval.to_dict(), "decision": decision}}
+    return {"approval_request": approval.to_dict()}
 
-# 审批通过后恢复
-async def resume_after_approval(
-    run_id: str,
-    approval_result: ApprovalResult,
-) -> None:
-    # 更新审批状态
-    await update_approval(approval_result)
-
-    # 加载 Checkpoint
-    state = await load_checkpoint(run_id)
-
-    # 更新状态
-    state["status"] = "running"
-    state["approval_request"]["status"] = approval_result.status
-
-    # 继续执行
-    await resume_execution(run_id, state)
+# 审批 API 提交后，Coordinator 获取租约并恢复：
+await graph.ainvoke(
+    Command(resume={"approval_id": approval_id, "status": "approved"}),
+    {"configurable": {"thread_id": run.thread_id}},
+)
 ```
+
+关键约束：
+- 节点在 `interrupt()` 前不得执行工具或产生不可重复副作用；恢复会从节点开头重执行。
+- 审批创建必须幂等；审批表通过 `(run_id, tool_call_id, approval_type)` 唯一与 `request_hash` 绑定参数。
+- 审批通过/拒绝后，Coordinator 必须先获取租约，再提交 resume。
 
 ### 8.6 重复工具调用防护
 
@@ -1375,9 +1373,15 @@ def create_agent_graph() -> StateGraph:
     return graph
 
 
-def get_checkpointer() -> PostgresSaver:
-    """获取 Checkpointer"""
-    return PostgresSaver.from_conn_string(DATABASE_URL)
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+async def get_checkpointer() -> AsyncPostgresSaver:
+    """获取异步 Checkpointer（真实实现由 CheckpointManager 管理连接池）。
+
+    执行侧不得直接使用该原始 Saver 写 Checkpoint；必须使用
+    FencedAsyncPostgresSaver，使 fence 校验与写入处于同一事务。
+    """
+    ...
 ```
 
 ### 9.2 参考文档

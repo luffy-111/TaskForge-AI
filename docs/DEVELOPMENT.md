@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1.0 |
+| 文档版本 | v1.2.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
 | 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
@@ -75,25 +75,22 @@ task-forge-ai/
 │   │   │   ├── base.py
 │   │   │   ├── user.py
 │   │   │   ├── task.py
+│   │   │   ├── execution_step.py
+│   │   │   ├── tool_call.py
+│   │   │   ├── tool_result.py
+│   │   │   ├── approval.py
 │   │   │   └── ...
 │   │   │
 │   │   ├── agent/              # Agent Runtime
 │   │   │   ├── __init__.py
-│   │   │   ├── graph.py        # LangGraph 定义
-│   │   │   ├── state.py        # Agent State
+│   │   │   ├── graph.py        # LangGraph 定义（Batch 03）
+│   │   │   ├── state.py        # Agent State 基础类型
+│   │   │   ├── checkpoint.py   # CheckpointManager + FencedAsyncPostgresSaver
+│   │   │   ├── checkpoint_cli.py  # setup/check 独立命令
 │   │   │   ├── nodes/
-│   │   │   │   ├── __init__.py
-│   │   │   │   ├── analyzer.py
-│   │   │   │   ├── planner.py
-│   │   │   │   ├── validator.py
-│   │   │   │   ├── executor.py
-│   │   │   │   ├── observer.py
-│   │   │   │   ├── verifier.py
-│   │   │   │   └── replanner.py
-│   │   │   ├── memory/
-│   │   │   │   ├── __init__.py
-│   │   │   │   └── manager.py
-│   │   │   └── checkpoint.py
+│   │   │   │   └── __init__.py
+│   │   │   └── memory/
+│   │   │       └── __init__.py
 │   │   │
 │   │   ├── tools/              # 工具层
 │   │   │   ├── __init__.py
@@ -503,6 +500,18 @@ TASKFORGE_REDIS_PASSWORD=<REDIS_PASSWORD>
 - 后端**只读取 `TASKFORGE_REDIS_PASSWORD`**，不读取通用 `REDIS_PASSWORD`。
 - 原因：共享开发机/VM 环境常已为其他项目设置 `REDIS_PASSWORD`（环境变量优先级高于 `.env`），若使用通用名会静默连接错误实例并在认证时失败。
 - `deploy/vm/.env` 中的 `REDIS_PASSWORD` 仅用于容器 `--requirepass`，与后端变量值必须一致。
+
+**Checkpointer 初始化（独立命令，不在每次启动执行 DDL）**：
+
+```bash
+cd backend
+uv run python -m app.agent.checkpoint_cli setup   # 幂等；advisory lock 防并发
+uv run python -m app.agent.checkpoint_cli check   # 只读校验
+```
+
+`checkpoint_*` 表由 LangGraph 官方 `setup()` 管理，不写入 Alembic。应用启动默认只校验表存在；本地开发可显式设置 `TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP=true`。
+
+**Windows 测试注意**：psycopg 异步模式不支持 `ProactorEventLoop`；测试/CLI 在 Windows 上使用 `WindowsSelectorEventLoopPolicy`。生产 Linux 不受影响。
 
 **验收分层**（不可将 TCP 可达等同于连接成功）：
 

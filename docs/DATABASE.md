@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.2.0 |
+| 文档版本 | v1.3.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.2.0：Phase 01 Batch 01 实施对齐——事件序号改为 Run 级（execution_runs.last_event_sequence，UNIQUE(run_id, sequence_number)）；新增 execution_runs.lease_generation 作为租约 fencing token。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-001~005/010、P2-001/006。 |
+| 修订记录 | v1.3.0：Phase 02 Batch 01 设计校准——未知成本语义（total_cost NULL + cost_status）、幂等指纹、Runtime 领域表与组合外键、工具结果 attempt 历史、审批参数绑定、活动 Run 部分唯一索引。v1.2.0：Run 级事件序号与 lease_generation。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI PostgreSQL 数据库设计、Milvus 向量存储设计、数据关系与索引设计 |
 
 ---
@@ -121,6 +121,7 @@
 | 任务记录 | 永久 | 用户主动删除 |
 | 执行事件 | 90 天 | 定期归档清理 |
 | 工具调用日志 | 90 天 | 定期归档清理 |
+| LangGraph Checkpoint | 30 天 | `adelete_thread`/`aprune` 清理，不手写删除 |
 | Refresh Token | 过期后 7 天 | 定期清理 |
 | 临时文件 | 30 天 | 定期清理 |
 
@@ -255,8 +256,9 @@ users 1───* conversations 1───* messages
 | 字段名 | 类型 | NULL | 默认值 | 约束 | 说明 |
 |---|---|---|---|---|---|
 | id | UUID | NO | gen_random_uuid() | PK | 消息唯一标识 |
-| conversation_id | UUID | NO | - | FK(conversations.id) | 关联会话 |
+| conversation_id | UUID | NO | - | 组合 FK(conversations.id, user_id) | 关联会话 |
 | user_id | UUID | NO | - | FK(users.id) | 归属用户（冗余） |
+| task_id | UUID | YES | NULL | 组合 FK(tasks.id, user_id) | 关联 Task（任务创建/最终回答消息） |
 | role | VARCHAR(20) | NO | - | CHECK | 角色：user/assistant/system |
 | content | TEXT | NO | - | NOT NULL | 消息内容 |
 | content_type | VARCHAR(20) | NO | 'text' | CHECK | 内容类型：text/markdown |
@@ -267,15 +269,21 @@ users 1───* conversations 1───* messages
 **索引**：
 - idx_messages_conversation_id ON (conversation_id)
 - idx_messages_conversation_created ON (conversation_id, created_at ASC)
+- idx_messages_conversation_created_id ON (conversation_id, created_at ASC, id ASC)
 - idx_messages_user_id ON (user_id)
+- idx_messages_task_id ON (task_id) WHERE task_id IS NOT NULL
+- uk_messages_task_user_message ON (task_id) UNIQUE WHERE task_id IS NOT NULL AND role = 'user'
 
 **约束**：
 - CHECK (role IN ('user', 'assistant', 'system'))
 - CHECK (content_type IN ('text', 'markdown'))
+- FOREIGN KEY (conversation_id, user_id) REFERENCES conversations(id, user_id) ON DELETE CASCADE
+- FOREIGN KEY (task_id, user_id) REFERENCES tasks(id, user_id) ON DELETE SET NULL (task_id)
 
-**user_id 一致性（P2-001）**：
-- `messages.user_id` 为冗余字段（可通过 conversation 关联），创建消息时应用层必须强制赋值 `message.user_id = conversation.user_id`，禁止接受外部传入。
-- 该冗余用于用户级查询索引优化，不作为权限判定唯一依据；权限判定仍以 conversation 归属为准。
+**一致性说明（v1.3.0）**：
+- `messages.user_id` 必须等于 `conversations.user_id`，由组合外键强制，不再只靠应用层。
+- 一个 Task 最多一条 `role='user'` 消息，由 `uk_messages_task_user_message` 强制；历史消息 `task_id` 为 NULL，不静默删除。
+- task 被物理删除时只清空 `messages.task_id`，消息正文保留；会话删除仍级联删除消息。
 
 ---
 
@@ -285,18 +293,20 @@ users 1───* conversations 1───* messages
 |---|---|---|---|---|---|
 | id | UUID | NO | gen_random_uuid() | PK | 任务唯一标识 |
 | user_id | UUID | NO | - | FK(users.id) | 归属用户 |
-| conversation_id | UUID | YES | NULL | FK(conversations.id) | 关联会话（可选） |
+| conversation_id | UUID | YES | NULL | 组合 FK(conversations.id, user_id) | 关联会话（可选） |
 | title | VARCHAR(500) | YES | NULL | - | 任务标题 |
 | objective | TEXT | NO | - | NOT NULL | 任务目标描述 |
 | status | VARCHAR(20) | NO | 'pending' | CHECK | 任务状态 |
-| priority | INTEGER | NO | 0 | - | 优先级（数字越大越高） |
-| config | JSONB | YES | NULL | - | 执行配置（超时、预算等） |
+| priority | INTEGER | NO | 0 | - | 优先级 |
+| config | JSONB | YES | NULL | - | 执行配置 |
 | acceptance_criteria | JSONB | YES | NULL | - | 验收标准 |
 | final_answer | TEXT | YES | NULL | - | 最终答案 |
 | failure_reason | TEXT | YES | NULL | - | 失败原因 |
-| total_tokens | INTEGER | NO | 0 | - | 总 Token 消耗 |
-| total_cost | DECIMAL(10,6) | NO | 0 | - | 总成本估算 |
-| idempotency_key | VARCHAR(255) | YES | NULL | - | 客户端幂等键（创建去重） |
+| total_tokens | INTEGER | NO | 0 | CHECK >= 0 | 总 Token 消耗 |
+| total_cost | DECIMAL(10,6) | YES | NULL | CHECK NULL OR >= 0 | 总成本；NULL 表示未知 |
+| cost_status | VARCHAR(20) | NO | 'unknown' | CHECK | unknown/unpriced/estimated/actual |
+| idempotency_key | VARCHAR(255) | YES | NULL | - | 客户端幂等键 |
+| idempotency_fingerprint | VARCHAR(64) | YES | NULL | CHECK 长度 64 | 规范化请求 SHA-256 |
 | version | INTEGER | NO | 0 | - | 乐观锁版本号 |
 | started_at | TIMESTAMPTZ | YES | NULL | - | 开始执行时间 |
 | completed_at | TIMESTAMPTZ | YES | NULL | - | 完成时间 |
@@ -309,63 +319,67 @@ users 1───* conversations 1───* messages
 - idx_tasks_user_status ON (user_id, status) WHERE deleted_at IS NULL
 - idx_tasks_user_created ON (user_id, created_at DESC) WHERE deleted_at IS NULL
 - idx_tasks_status ON (status) WHERE deleted_at IS NULL
+- uk_tasks_id_user ON (id, user_id) UNIQUE —— 供 messages/approvals 组合外键引用
 
 **约束**：
 - CHECK (status IN ('pending', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled'))
 - CHECK (total_tokens >= 0)
-- CHECK (total_cost >= 0)
-- UNIQUE (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL —— 创建任务幂等去重（P2-006）
+- CHECK (total_cost IS NULL OR total_cost >= 0)
+- CHECK (cost_status IN ('unknown', 'unpriced', 'estimated', 'actual'))
+- CHECK (idempotency_fingerprint IS NULL OR length(idempotency_fingerprint) = 64)
+- UNIQUE (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+- FOREIGN KEY (conversation_id, user_id) REFERENCES conversations(id, user_id) ON DELETE SET NULL (conversation_id)
 
-**并发控制说明**：
-- `version`：乐观锁。状态变更使用 `UPDATE ... SET status=?, version=version+1 WHERE id=? AND version=?`，影响行数为 0 时表示并发冲突，需重新加载并评估状态机（P1-002）。
-- 事件序号分配器位于 execution_runs.last_event_sequence（Run 级，见 3.6 与 6.2）。
+**成本语义（v1.3.0）**：
+- `total_cost IS NULL, cost_status='unknown'`：尚未计算或 Provider 未返回 usage。
+- `total_cost IS NULL, cost_status='unpriced'`：无价格配置。
+- `total_cost >= 0, cost_status='estimated'`：按价格配置估算。
+- `total_cost >= 0, cost_status='actual'`：平台实际计费；实际为 0 时必须为 0，不得用 NULL 表示 0。
+- 金额一律 NUMERIC/Decimal，不使用 float。
+
+**幂等语义（v1.3.0）**：
+- `idempotency_fingerprint` 覆盖 objective、conversation_id、最终 config（含附件引用），键排序、紧凑 JSON、SHA-256。
+- 同 key 不同指纹必须拒绝，不能静默复用旧 Task。
 
 ---
 
 ### 3.6 execution_runs（执行实例表）
 
+字段与 v1.2.0 相同，新增以下约束/索引：
+
 | 字段名 | 类型 | NULL | 默认值 | 约束 | 说明 |
 |---|---|---|---|---|---|
 | id | UUID | NO | gen_random_uuid() | PK | 执行实例唯一标识 |
 | task_id | UUID | NO | - | FK(tasks.id) | 关联任务 |
-| run_number | INTEGER | NO | 1 | NOT NULL | 执行序号（第几次运行） |
+| run_number | INTEGER | NO | 1 | NOT NULL | 执行序号 |
 | thread_id | VARCHAR(255) | NO | - | UK, NOT NULL | LangGraph Thread ID |
 | status | VARCHAR(20) | NO | 'pending' | CHECK | 执行状态 |
 | current_step_id | UUID | YES | NULL | - | 当前执行步骤 ID |
-| retry_count | INTEGER | NO | 0 | - | 重试次数 |
-| replan_count | INTEGER | NO | 0 | - | 重规划次数 |
+| retry_count | INTEGER | NO | 0 | CHECK >= 0 | 重试次数 |
+| replan_count | INTEGER | NO | 0 | CHECK >= 0 | 重规划次数 |
 | token_usage | JSONB | YES | NULL | - | Token 使用统计 |
 | error_message | TEXT | YES | NULL | - | 错误信息 |
-| execution_owner | VARCHAR(100) | YES | NULL | - | 执行权持有实例 ID（租约） |
-| lease_expires_at | TIMESTAMPTZ | YES | NULL | - | 执行租约过期时间 |
-| heartbeat_at | TIMESTAMPTZ | YES | NULL | - | 最近心跳时间 |
-| lease_generation | INTEGER | NO | 0 | - | 租约栅栏令牌（每次获取递增） |
-| last_event_sequence | INTEGER | NO | 0 | - | 本 Run 事件序号分配器（原子递增） |
-| version | INTEGER | NO | 0 | - | 乐观锁版本号 |
-| started_at | TIMESTAMPTZ | YES | NULL | - | 开始时间 |
-| completed_at | TIMESTAMPTZ | YES | NULL | - | 完成时间 |
-| created_at | TIMESTAMPTZ | NO | now() | - | 创建时间 |
-| updated_at | TIMESTAMPTZ | NO | now() | - | 更新时间 |
+| execution_owner | VARCHAR(100) | YES | NULL | - | 执行权持有实例 ID |
+| lease_expires_at | TIMESTAMPTZ | YES | NULL | - | 租约过期时间 |
+| heartbeat_at | TIMESTAMPTZ | YES | NULL | - | 最近心跳 |
+| lease_generation | INTEGER | NO | 0 | CHECK >= 0 | 栅栏令牌 |
+| last_event_sequence | INTEGER | NO | 0 | CHECK >= 0 | Run 级事件序号分配器 |
+| version | INTEGER | NO | 0 | - | 乐观锁 |
+| started_at / completed_at | TIMESTAMPTZ | YES | NULL | - | 时间 |
+| created_at / updated_at | TIMESTAMPTZ | NO | now() | - | 时间 |
 
-**索引**：
-- uk_execution_runs_thread_id ON (thread_id)
-- idx_execution_runs_task_id ON (task_id)
-- idx_execution_runs_task_number ON (task_id, run_number DESC)
-- idx_execution_runs_status ON (status)
-
-**约束**：
-- CHECK (status IN ('pending', 'running', 'waiting_approval', 'completed', 'failed', 'cancelled'))
-- CHECK (retry_count >= 0)
-- CHECK (replan_count >= 0)
+**约束/索引（v1.3.0 增量）**：
 - UNIQUE (task_id, run_number)
+- UNIQUE (thread_id)
+- UNIQUE (id, task_id) —— 供 approvals/task_events 组合外键引用
+- `uk_execution_runs_active_task`：UNIQUE (task_id) WHERE status IN ('pending','running','waiting_approval')
+- `idx_execution_runs_recovery`：(status, lease_expires_at) WHERE status IN ('pending','running','waiting_approval')
+- 活动状态严格为 `pending/running/waiting_approval`；不存在 planning/verifying/replanning/cancelling 等额外状态。
 
-**执行所有权说明（P0-002）**：
-- `execution_owner` + `lease_expires_at` 构成执行租约，防止同一 Run 被多个执行上下文重复接管。
-- 获取执行权使用条件 UPDATE：`WHERE id=? AND (execution_owner IS NULL OR lease_expires_at < now())`，`rowcount=1` 表示获取成功。
-- 每次获取租约递增 `lease_generation`（fencing token）。这是防止"旧执行者复活写入"的关键：所有执行侧写入（状态变更、事件追加）必须校验 `execution_owner = :me AND lease_generation = :my_generation`，仅凭 `version` 字段不足以提供栅栏语义。
-- 执行期间每 15 秒心跳续约（`heartbeat_at` + `lease_expires_at` 顺延）；执行结束或优雅停机时释放租约（owner 置 NULL）。
-- 启动恢复检查只接管租约已过期的 Run。
-- `version` 乐观锁用于读取-修改-写入模式下的并发状态控制（P1-002）。
+**执行所有权说明（P0-002，v1.3.0 补充）**：
+- 获取租约必须同时限制活动状态；终态 Run 不可重新获取。
+- `lease_generation` 在每次获取时递增；执行侧所有写入必须校验 `(execution_owner, lease_generation)`。
+- Checkpoint 写入的 fence 校验与写入必须在同一 psycopg 连接/事务内，并对 execution_runs 行 `FOR UPDATE`；详见 ARCHITECTURE.md 5.8 与 PHASE_02_DESIGN 9.4。
 
 ---
 
@@ -375,32 +389,36 @@ users 1───* conversations 1───* messages
 |---|---|---|---|---|---|
 | id | UUID | NO | gen_random_uuid() | PK | 步骤唯一标识 |
 | run_id | UUID | NO | - | FK(execution_runs.id) | 关联执行实例 |
-| step_index | INTEGER | NO | - | NOT NULL | 步骤序号 |
+| logical_id | VARCHAR(100) | NO | - | - | 逻辑步骤 ID（如 step_1） |
+| plan_version | INTEGER | NO | 1 | CHECK >= 1 | 计划版本 |
+| step_index | INTEGER | NO | - | CHECK >= 0 | 步骤序号 |
 | step_type | VARCHAR(50) | NO | - | NOT NULL | 步骤类型 |
 | name | VARCHAR(200) | NO | - | NOT NULL | 步骤名称 |
 | description | TEXT | YES | NULL | - | 步骤描述 |
-| status | VARCHAR(20) | NO | 'pending' | CHECK | 步骤状态 |
+| status | VARCHAR(20) | NO | 'pending' | CHECK | pending/running/completed/failed/skipped |
 | input_data | JSONB | YES | NULL | - | 输入数据 |
 | output_data | JSONB | YES | NULL | - | 输出数据 |
-| depends_on | UUID[] | YES | NULL | - | 依赖的步骤 ID 数组 |
+| depends_on | UUID[] | YES | NULL | - | 依赖步骤 ID 数组 |
+| attempt_count | INTEGER | NO | 0 | CHECK >= 0 | 物理尝试次数 |
+| last_attempt_at | TIMESTAMPTZ | YES | NULL | - | 最近尝试时间 |
 | error_message | TEXT | YES | NULL | - | 错误信息 |
 | started_at | TIMESTAMPTZ | YES | NULL | - | 开始时间 |
 | completed_at | TIMESTAMPTZ | YES | NULL | - | 完成时间 |
 | created_at | TIMESTAMPTZ | NO | now() | - | 创建时间 |
 | updated_at | TIMESTAMPTZ | NO | now() | - | 更新时间 |
 
-**索引**：
-- idx_execution_steps_run_id ON (run_id)
-- idx_execution_steps_run_index ON (run_id, step_index ASC)
-- idx_execution_steps_status ON (status)
+**索引/约束**：
+- UNIQUE (run_id, plan_version, step_index)
+- UNIQUE (run_id, plan_version, logical_id)
+- UNIQUE (id, run_id) —— 供 tool_calls 组合外键引用
+- idx_execution_steps_run_status ON (run_id, status)
+- idx_execution_steps_run_plan ON (run_id, plan_version)
+- CHECK (status IN ('pending','running','completed','failed','skipped'))
 
-**约束**：
-- CHECK (status IN ('pending', 'running', 'completed', 'failed', 'skipped'))
-- UNIQUE (run_id, step_index)
-
-**depends_on 引用完整性（P1-004）**：
-- PostgreSQL 数组无法建立外键约束，`depends_on` 的引用完整性由**应用层 Plan Validator 强制保证**：校验依赖步骤 ID 存在、属于同一 Run、且不形成环。
-- 重规划重建步骤时必须同步重建依赖关系，禁止保留指向已失效步骤的引用。
+**逻辑步骤与物理尝试**：
+- 一行代表一个逻辑步骤的某个计划版本；`attempt_count` 记录物理尝试次数，`last_attempt_at` 记录最近一次尝试。
+- 重规划创建新 `plan_version` 的行，旧版本保留并置 skipped；禁止覆盖旧行。
+- `depends_on` 无数据库外键（数组限制），由 Plan Validator 校验：同一 Run、同一 plan_version、存在、无环。
 
 ---
 
@@ -408,44 +426,50 @@ users 1───* conversations 1───* messages
 
 | 字段名 | 类型 | NULL | 默认值 | 约束 | 说明 |
 |---|---|---|---|---|---|
-| id | UUID | NO | gen_random_uuid() | PK | 调用唯一标识 |
+| id | UUID | NO | gen_random_uuid() | PK | 逻辑调用 ID |
 | run_id | UUID | NO | - | FK(execution_runs.id) | 关联执行实例 |
-| step_id | UUID | YES | NULL | FK(execution_steps.id) | 关联执行步骤 |
+| step_id | UUID | YES | NULL | 组合 FK(execution_steps.id, run_id) | 关联执行步骤 |
+| logical_call_id | VARCHAR(100) | NO | - | - | 同一 Run 内稳定的逻辑调用 ID |
+| model_tool_call_id | VARCHAR(255) | YES | NULL | - | 模型返回调用 ID（非全局唯一） |
 | tool_name | VARCHAR(100) | NO | - | NOT NULL | 工具名称 |
 | tool_version | VARCHAR(20) | YES | NULL | - | 工具版本 |
-| idempotency_key | VARCHAR(255) | YES | NULL | UK | Run 内幂等键 |
-| cross_run_idempotency_key | VARCHAR(255) | YES | NULL | - | 跨 Run 幂等键（重试去重） |
+| request_hash | VARCHAR(64) | NO | - | CHECK 长度 64 | 工具名+版本+参数 SHA-256 |
+| idempotency_key | VARCHAR(255) | YES | NULL | - | Run 内幂等键 |
+| cross_run_idempotency_key | VARCHAR(255) | YES | NULL | - | 跨 Run 幂等键 |
 | input_params | JSONB | NO | - | NOT NULL | 输入参数 |
 | status | VARCHAR(20) | NO | 'pending' | CHECK | 调用状态 |
-| retry_count | INTEGER | NO | 0 | - | 重试次数 |
-| max_retries | INTEGER | NO | 3 | - | 最大重试次数 |
-| retry_policy | JSONB | YES | NULL | - | 重试策略（退避/可重试错误） |
-| timeout_seconds | INTEGER | NO | 60 | - | 超时时间 |
+| retry_count | INTEGER | NO | 0 | CHECK 0 <= retry_count <= max_retries | 重试次数 |
+| max_retries | INTEGER | NO | 3 | CHECK >= 0 | 最大重试 |
+| retry_policy | JSONB | YES | NULL | - | 重试策略 |
+| timeout_seconds | INTEGER | NO | 60 | CHECK > 0 | 超时 |
+| risk_level | VARCHAR(20) | NO | 'low' | CHECK | 调用时快照 |
+| requires_approval | BOOLEAN | NO | false | - | 调用时快照 |
+| supports_idempotency | BOOLEAN | NO | true | - | 调用时快照 |
+| lease_generation | INTEGER | NO | 0 | CHECK >= 0 | 创建时 generation（审计） |
 | started_at | TIMESTAMPTZ | YES | NULL | - | 开始时间 |
 | completed_at | TIMESTAMPTZ | YES | NULL | - | 完成时间 |
 | created_at | TIMESTAMPTZ | NO | now() | - | 创建时间 |
+| updated_at | TIMESTAMPTZ | NO | now() | - | 更新时间 |
 
-**索引**：
-- uk_tool_calls_idempotency_key ON (idempotency_key) WHERE idempotency_key IS NOT NULL
+**索引/约束**：
+- uk_tool_calls_idempotency_key ON (idempotency_key) UNIQUE WHERE idempotency_key IS NOT NULL
+- uk_tool_calls_run_logical ON (run_id, logical_call_id) UNIQUE
+- uk_tool_calls_id_run_hash ON (id, run_id, request_hash) UNIQUE —— 供 approvals 绑定参数
 - idx_tool_calls_cross_run_key ON (cross_run_idempotency_key) WHERE cross_run_idempotency_key IS NOT NULL
-- idx_tool_calls_run_id ON (run_id)
-- idx_tool_calls_step_id ON (step_id)
-- idx_tool_calls_tool_name ON (tool_name)
-- idx_tool_calls_status ON (status)
+- idx_tool_calls_run_id / step_id / tool_name / status
+- CHECK (status IN ('pending','running','completed','failed','timeout','uncertain'))
+- CHECK (risk_level IN ('low','medium','high','critical'))
+- CHECK (length(request_hash) = 64)
 
-**约束**：
-- CHECK (status IN ('pending', 'running', 'completed', 'failed', 'timeout', 'uncertain'))
-- CHECK (retry_count >= 0)
-- CHECK (retry_count <= max_retries)
+**标识与幂等作用域（v1.3.0）**：
+- `model_tool_call_id` 来自模型，可能重复/为空，不能作为数据库唯一键。
+- `logical_call_id` 由服务端生成，同一逻辑调用在重试时稳定；参数变化必须新建调用行与幂等键。
+- `idempotency_key = sha256(run_id + step.logical_id + tool_name + canonical_params)`。
+- `cross_run_idempotency_key = sha256(task_id + step.logical_id + tool_name + canonical_params)`，仅幂等工具生成。
+- 历史调用只增不改；不允许覆盖旧 input_params/status 证据。
 
-**状态语义（P0-003/P1-006）**：
-- `completed`/`failed`：收到明确成功/失败响应，状态确定。
-- `uncertain`：结果未知（执行成功但记录失败、客户端超时、崩溃时 running）。按工具幂等性分流恢复，禁止对非幂等工具盲目重试。
-
-**幂等键作用域（P1-003）**：
-- `idempotency_key` = hash(run_id + step_id + tool_name + params)：Run 内防重复调度。
-- `cross_run_idempotency_key` = hash(task_id + step_logical_id + tool_name + params)：跨 Run 重试/重规划时去重，仅对 supports_idempotency=true 的工具启用。
-- running 状态僵尸回收：`started_at` 超过 `timeout_seconds + 缓冲（如 60s）` 未更新即允许回收，转入 uncertain 处理，不阻塞恢复。
+**组合外键**：
+- FOREIGN KEY (step_id, run_id) REFERENCES execution_steps(id, run_id) ON DELETE SET NULL (step_id)
 
 ---
 
@@ -454,18 +478,27 @@ users 1───* conversations 1───* messages
 | 字段名 | 类型 | NULL | 默认值 | 约束 | 说明 |
 |---|---|---|---|---|---|
 | id | UUID | NO | gen_random_uuid() | PK | 结果唯一标识 |
-| tool_call_id | UUID | NO | - | FK(tool_calls.id), UK | 关联工具调用 |
-| success | BOOLEAN | NO | - | NOT NULL | 是否成功 |
+| tool_call_id | UUID | NO | - | FK(tool_calls.id) | 关联逻辑调用 |
+| attempt_number | INTEGER | NO | - | CHECK >= 1 | 第几次物理尝试 |
+| outcome | VARCHAR(20) | NO | - | CHECK | succeeded/failed/uncertain |
 | output_data | JSONB | YES | NULL | - | 输出数据 |
 | error_type | VARCHAR(50) | YES | NULL | - | 错误类型 |
 | error_message | TEXT | YES | NULL | - | 错误信息 |
-| execution_time_ms | INTEGER | YES | NULL | - | 执行耗时（毫秒） |
+| execution_time_ms | INTEGER | YES | NULL | CHECK >= 0 | 执行耗时（毫秒） |
 | raw_response | JSONB | YES | NULL | - | 原始响应 |
 | created_at | TIMESTAMPTZ | NO | now() | - | 创建时间 |
 
-**索引**：
-- uk_tool_results_tool_call_id ON (tool_call_id)
-- idx_tool_results_success ON (success)
+**索引/约束**：
+- UNIQUE (tool_call_id, attempt_number) —— 每次尝试独立一行
+- idx_tool_results_outcome ON (outcome)
+- idx_tool_results_created ON (created_at)
+- CHECK (outcome IN ('succeeded','failed','uncertain'))
+
+**语义（v1.3.0）**：
+- `succeeded`：明确成功。
+- `failed`：明确失败；不代表外部副作用一定未发生。
+- `uncertain`：结果未知（超时、崩溃、记录失败、网络中断）；必须保留，不得统一归为 failed。
+- 重试不得覆盖旧结果；后续 attempt 使用新的 `attempt_number`。
 
 ---
 
@@ -474,32 +507,41 @@ users 1───* conversations 1───* messages
 | 字段名 | 类型 | NULL | 默认值 | 约束 | 说明 |
 |---|---|---|---|---|---|
 | id | UUID | NO | gen_random_uuid() | PK | 审批唯一标识 |
-| task_id | UUID | NO | - | FK(tasks.id) | 关联任务 |
-| run_id | UUID | NO | - | FK(execution_runs.id) | 关联执行实例 |
-| user_id | UUID | NO | - | FK(users.id) | 审批人 |
-| tool_call_id | UUID | YES | NULL | FK(tool_calls.id) | 关联工具调用 |
+| task_id | UUID | NO | - | 组合 FK | 关联任务 |
+| run_id | UUID | NO | - | 组合 FK | 关联执行实例 |
+| user_id | UUID | NO | - | 组合 FK | 审批人/任务所有者 |
+| tool_call_id | UUID | YES | NULL | 组合 FK | 关联工具调用 |
 | approval_type | VARCHAR(50) | NO | - | NOT NULL | 审批类型 |
 | title | VARCHAR(200) | NO | - | NOT NULL | 审批标题 |
 | description | TEXT | YES | NULL | - | 审批描述 |
 | risk_level | VARCHAR(20) | NO | - | CHECK | 风险等级 |
-| request_data | JSONB | YES | NULL | - | 请求数据 |
-| status | VARCHAR(20) | NO | 'pending' | CHECK | 审批状态 |
+| request_data | JSONB | YES | NULL | - | 请求数据快照 |
+| request_hash | VARCHAR(64) | NO | - | CHECK 长度 64 | 参数绑定哈希 |
+| status | VARCHAR(20) | NO | 'pending' | CHECK | pending/approved/rejected/expired |
 | decision_reason | TEXT | YES | NULL | - | 审批意见 |
-| expires_at | TIMESTAMPTZ | NO | - | NOT NULL | 审批过期时间 |
-| decided_at | TIMESTAMPTZ | YES | NULL | - | 审批决定时间 |
+| expires_at | TIMESTAMPTZ | NO | - | CHECK > created_at | 过期时间 |
+| decided_at | TIMESTAMPTZ | YES | NULL | - | 决策时间 |
+| version | INTEGER | NO | 0 | CHECK >= 0 | 乐观锁 |
 | created_at | TIMESTAMPTZ | NO | now() | - | 创建时间 |
 | updated_at | TIMESTAMPTZ | NO | now() | - | 更新时间 |
 
-**索引**：
-- idx_approvals_task_id ON (task_id)
-- idx_approvals_run_id ON (run_id)
-- idx_approvals_user_id ON (user_id)
+**索引/约束**：
+- UNIQUE (run_id, tool_call_id, approval_type) WHERE tool_call_id IS NOT NULL
+- FOREIGN KEY (run_id, task_id) REFERENCES execution_runs(id, task_id) ON DELETE CASCADE
+- FOREIGN KEY (task_id, user_id) REFERENCES tasks(id, user_id) ON DELETE CASCADE
+- FOREIGN KEY (tool_call_id, run_id, request_hash) REFERENCES tool_calls(id, run_id, request_hash)
+- CHECK (risk_level IN ('low','medium','high','critical'))
+- CHECK (status IN ('pending','approved','rejected','expired'))
+- CHECK ((status='pending' AND decided_at IS NULL) OR (status IN ('approved','rejected','expired') AND decided_at IS NOT NULL))
+- CHECK (expires_at > created_at)
+- CHECK (length(request_hash) = 64)
+- idx_approvals_task_id / run_id / user_id
 - idx_approvals_user_status ON (user_id, status)
 - idx_approvals_status_expires ON (status, expires_at)
 
-**约束**：
-- CHECK (risk_level IN ('low', 'medium', 'high', 'critical'))
-- CHECK (status IN ('pending', 'approved', 'rejected', 'expired'))
+**参数绑定（v1.3.0）**：
+- `request_hash` 必须等于对应 `tool_calls.request_hash`；参数变化后旧审批因组合外键不匹配而不能插入/生效。
+- 审批必须绑定具体 ToolCall、Run、Task、User；跨 Run/跨用户关联由组合外键阻止。
 
 ---
 
@@ -525,6 +567,7 @@ users 1───* conversations 1───* messages
 
 **约束**：
 - UNIQUE (run_id, sequence_number) —— Run 级事件序号唯一（Batch 01 起）
+- FOREIGN KEY (run_id, task_id) REFERENCES execution_runs(id, task_id) ON DELETE CASCADE —— 事件不得把 Run 与 Task 错配；`run_id` 为空的新事件在 Phase 02 禁止写入
 
 **序号作用域（v1.2.0）**：
 - `sequence_number` 为 **Run 级**单调递增序号，由 `execution_runs.last_event_sequence` 原子分配。
@@ -680,8 +723,8 @@ tool_results（结果记录）
 
 **两级幂等键（P1-003）**：
 ```
-Run 内：idempotency_key = hash(run_id + step_id + tool_name + input_params)
-跨 Run：cross_run_idempotency_key = hash(task_id + step_logical_id + tool_name + input_params)
+Run 内：idempotency_key = hash(run_id + step.logical_id + tool_name + canonical_params)
+跨 Run：cross_run_idempotency_key = hash(task_id + step.logical_id + tool_name + canonical_params)
         （仅对 supports_idempotency=true 的工具启用，用于重试/重规划去重）
 ```
 
@@ -703,7 +746,8 @@ Run 内：idempotency_key = hash(run_id + step_id + tool_name + input_params)
                 明确响应：completed / failed
                 结果未知：uncertain（超时、记录失败、崩溃）
                     ↓
-                记录 tool_results 并更新 tool_calls 状态（同一事务）
+                插入本次 attempt 的 tool_results 并更新 tool_calls 状态（同一事务）
+                每次尝试独立 attempt_number，不覆盖旧结果
 ```
 
 **工具重试策略（P1-005）**：
@@ -735,8 +779,9 @@ Run 内：idempotency_key = hash(run_id + step_id + tool_name + input_params)
    - 如果插入失败，不执行工具
 
 2. **执行后记录**：
-   - 工具返回明确结果后，在同一事务中写入 tool_results 并更新 tool_calls 状态
-   - 明确成功 → completed；明确失败 → failed
+   - 工具返回明确结果后，在同一事务中写入本次 attempt 的 tool_results 并更新 tool_calls 状态
+   - 明确成功 → outcome=succeeded、status=completed；明确失败 → outcome=failed、status=failed
+   - 结果未知 → outcome=uncertain、status=uncertain；不得归为 failed
 
 3. **结果未知的处理**：
    - 崩溃/超时/记录失败导致结果未知的调用标记为 `uncertain`，**而非 failed**
@@ -751,10 +796,14 @@ Run 内：idempotency_key = hash(run_id + step_id + tool_name + input_params)
        stale_calls = await find_stale_running_calls()
 
        for call in stale_calls:
-           result = await get_tool_result(call.id)
+           result = await get_latest_tool_result(call.id)
            if result:
-               # 已有结果：修复状态为确定状态
-               call.status = 'completed' if result.success else 'failed'
+               # 已有结果：按 outcome 修复状态
+               call.status = {
+                   "succeeded": "completed",
+                   "failed": "failed",
+                   "uncertain": "uncertain",
+               }[result.outcome]
            else:
                # 结果未知：转 uncertain，按幂等性分流
                call.status = 'uncertain'
@@ -1002,11 +1051,11 @@ ORDER BY created_at DESC;
 **查询场景**：查询某次执行的工具调用记录
 
 ```sql
-SELECT tc.*, tr.success, tr.output_data, tr.execution_time_ms
+SELECT tc.*, tr.attempt_number, tr.outcome, tr.output_data, tr.execution_time_ms
 FROM tool_calls tc
 LEFT JOIN tool_results tr ON tc.id = tr.tool_call_id
 WHERE tc.run_id = :run_id
-ORDER BY tc.created_at ASC;
+ORDER BY tc.created_at ASC, tr.attempt_number ASC;
 ```
 
 **使用索引**：idx_tool_calls_run_id + uk_tool_results_tool_call_id
@@ -1124,6 +1173,7 @@ erDiagram
         uuid id PK
         uuid conversation_id FK
         uuid user_id FK
+        uuid task_id FK
         varchar role
         text content
         varchar content_type
@@ -1146,6 +1196,9 @@ erDiagram
         text failure_reason
         int total_tokens
         decimal total_cost
+        varchar cost_status
+        varchar idempotency_key
+        varchar idempotency_fingerprint
         timestamptz started_at
         timestamptz completed_at
         timestamptz created_at
@@ -1173,6 +1226,8 @@ erDiagram
     execution_steps {
         uuid id PK
         uuid run_id FK
+        varchar logical_id
+        int plan_version
         int step_index
         varchar step_type
         varchar name
@@ -1181,6 +1236,8 @@ erDiagram
         jsonb input_data
         jsonb output_data
         uuid_array depends_on
+        int attempt_count
+        timestamptz last_attempt_at
         text error_message
         timestamptz started_at
         timestamptz completed_at
@@ -1192,10 +1249,17 @@ erDiagram
         uuid id PK
         uuid run_id FK
         uuid step_id FK
+        varchar logical_call_id
+        varchar model_tool_call_id
         varchar tool_name
         varchar tool_version
+        varchar request_hash
         varchar idempotency_key UK
+        varchar cross_run_idempotency_key
         jsonb input_params
+        varchar risk_level
+        boolean requires_approval
+        boolean supports_idempotency
         varchar status
         int retry_count
         int max_retries
@@ -1208,7 +1272,8 @@ erDiagram
     tool_results {
         uuid id PK
         uuid tool_call_id FK
-        boolean success
+        int attempt_number
+        varchar outcome
         jsonb output_data
         varchar error_type
         text error_message
@@ -1224,14 +1289,17 @@ erDiagram
         uuid user_id FK
         uuid tool_call_id FK
         varchar approval_type
+        varchar request_hash
         varchar title
         text description
         varchar risk_level
         jsonb request_data
+        varchar request_hash
         varchar status
         text decision_reason
         timestamptz expires_at
         timestamptz decided_at
+        int version
         timestamptz created_at
         timestamptz updated_at
     }
