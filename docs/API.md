@@ -1,0 +1,1187 @@
+# TaskForge AI API 接口规范文档
+
+| 项目 | 内容 |
+|---|---|
+| 文档版本 | v1.1.0 |
+| 文档状态 | 正式基线（经架构审查修订） |
+| 编制日期 | 2026-11-25 |
+| 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-013、P2-005（SSE 重连丢失窗口、Run 级事件序号语义） |
+| 适用范围 | TaskForge AI REST API 和 SSE 接口规范 |
+
+---
+
+## 一、通用规范
+
+### 1.1 基础信息
+
+| 项目 | 内容 |
+|---|---|
+| Base URL | `/api/v1` |
+| 请求格式 | JSON（Content-Type: application/json） |
+| 响应格式 | JSON |
+| 认证方式 | Bearer Token（JWT） |
+| 时间格式 | ISO 8601（UTC） |
+| 字符编码 | UTF-8 |
+
+### 1.2 通用响应格式
+
+**成功响应**：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": { ... }
+}
+```
+
+**错误响应**：
+
+```json
+{
+  "code": 40001,
+  "message": "Invalid request parameters",
+  "details": {
+    "field": "email",
+    "reason": "Invalid email format"
+  }
+}
+```
+
+### 1.3 错误码规范
+
+| 错误码范围 | 说明 |
+|---|---|
+| 0 | 成功 |
+| 40000-40099 | 客户端请求错误 |
+| 40100-40199 | 认证错误 |
+| 40300-40399 | 权限错误 |
+| 40400-40499 | 资源不存在 |
+| 40900-40999 | 资源冲突 |
+| 42200-42299 | 参数校验错误 |
+| 42900-42999 | 请求限流 |
+| 50000-50099 | 服务器内部错误 |
+| 50300-50399 | 服务不可用 |
+
+**详细错误码**：
+
+| 错误码 | 说明 |
+|---|---|
+| 40001 | 请求参数无效 |
+| 40002 | 请求体格式错误 |
+| 40101 | 未提供认证 Token |
+| 40102 | Token 已过期 |
+| 40103 | Token 无效 |
+| 40104 | Refresh Token 已过期 |
+| 40105 | 账号已被锁定 |
+| 40301 | 无权访问该资源 |
+| 40401 | 资源不存在 |
+| 40901 | 资源已存在（如邮箱已注册） |
+| 40902 | 任务状态不允许该操作 |
+| 42201 | 参数校验失败 |
+| 42901 | 请求过于频繁 |
+| 50001 | 服务器内部错误 |
+| 50301 | 服务暂时不可用 |
+
+### 1.4 分页规范
+
+**请求参数**：
+
+| 参数 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| page | int | 1 | 页码，从 1 开始 |
+| page_size | int | 20 | 每页数量，最大 100 |
+
+**响应格式**：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [...],
+    "total": 100,
+    "page": 1,
+    "page_size": 20,
+    "total_pages": 5
+  }
+}
+```
+
+### 1.5 认证 Header
+
+```
+Authorization: Bearer <access_token>
+```
+
+---
+
+## 二、认证接口
+
+### 2.1 用户注册
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/auth/register` |
+| 认证要求 | 无需认证 |
+| 幂等要求 | 非幂等（重复注册返回冲突错误） |
+
+**Request Schema**：
+
+```json
+{
+  "email": "user@example.com",
+  "password": "Password123",
+  "nickname": "用户名"
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| email | string | 是 | 邮箱地址，需符合格式 |
+| password | string | 是 | 密码，8-128 位，含字母和数字 |
+| nickname | string | 否 | 昵称，最大 100 字符 |
+
+**Response Schema**（201 Created）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "email": "user@example.com",
+    "nickname": "用户名",
+    "created_at": "2026-11-25T10:00:00Z"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 201 | 注册成功 |
+| 400 | 参数无效 |
+| 409 | 邮箱已注册 |
+| 422 | 参数校验失败 |
+
+**错误码**：
+- 40901：邮箱已注册
+- 42201：参数校验失败
+
+### 2.2 用户登录
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/auth/login` |
+| 认证要求 | 无需认证 |
+| 幂等要求 | 幂等 |
+
+**Request Schema**：
+
+```json
+{
+  "email": "user@example.com",
+  "password": "Password123"
+}
+```
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "access_token": "eyJhbGciOiJIUzI1NiIs...",
+    "refresh_token": "dGhpcyBpcyBhIHJlZnJlc2g...",
+    "token_type": "Bearer",
+    "expires_in": 900,
+    "user": {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "email": "user@example.com",
+      "nickname": "用户名"
+    }
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 登录成功 |
+| 400 | 参数无效 |
+| 401 | 邮箱或密码错误 |
+| 403 | 账号被锁定 |
+
+**错误码**：
+- 40105：账号已被锁定
+- 40106：邮箱或密码错误
+
+### 2.3 刷新 Token
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/auth/refresh` |
+| 认证要求 | 无需认证（使用 Refresh Token） |
+| 幂等要求 | 非幂等（Refresh Token 轮换） |
+
+**Request Schema**：
+
+```json
+{
+  "refresh_token": "dGhpcyBpcyBhIHJlZnJlc2g..."
+}
+```
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "access_token": "eyJhbGciOiJIUzI1NiIs...",
+    "refresh_token": "bmV3IHJlZnJlc2ggdG9rZW4...",
+    "token_type": "Bearer",
+    "expires_in": 900
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 刷新成功 |
+| 401 | Refresh Token 无效或过期 |
+
+**错误码**：
+- 40103：Token 无效
+- 40104：Refresh Token 已过期
+
+### 2.4 用户登出
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/auth/logout` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+
+**Request Schema**：
+
+```json
+{
+  "refresh_token": "dGhpcyBpcyBhIHJlZnJlc2g..."
+}
+```
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": null
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 登出成功 |
+| 401 | 未认证 |
+
+---
+
+## 三、会话接口
+
+### 3.1 获取会话列表
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/conversations` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| page | int | 否 | 页码，默认 1 |
+| page_size | int | 否 | 每页数量，默认 20 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "550e8400-e29b-41d4-a716-446655440000",
+        "title": "对话标题",
+        "message_count": 10,
+        "last_message_at": "2026-11-25T10:00:00Z",
+        "created_at": "2026-11-25T09:00:00Z",
+        "updated_at": "2026-11-25T10:00:00Z"
+      }
+    ],
+    "total": 50,
+    "page": 1,
+    "page_size": 20,
+    "total_pages": 3
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 成功 |
+| 401 | 未认证 |
+
+### 3.2 创建会话
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/conversations` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 非幂等 |
+
+**Request Schema**：
+
+```json
+{
+  "title": "新对话"
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| title | string | 否 | 会话标题，默认"新对话" |
+
+**Response Schema**（201 Created）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "title": "新对话",
+    "created_at": "2026-11-25T10:00:00Z"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 201 | 创建成功 |
+| 401 | 未认证 |
+
+### 3.3 获取会话详情
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/conversations/{id}` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有会话 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "550e8400-e29b-41d4-a716-446655440000",
+    "title": "对话标题",
+    "message_count": 10,
+    "created_at": "2026-11-25T09:00:00Z",
+    "updated_at": "2026-11-25T10:00:00Z"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 成功 |
+| 401 | 未认证 |
+| 403 | 无权访问 |
+| 404 | 会话不存在 |
+
+### 3.4 获取会话消息
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/conversations/{id}/messages` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有会话 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| page | int | 否 | 页码，默认 1 |
+| page_size | int | 否 | 每页数量，默认 50 |
+| before | string | 否 | 游标：获取此时间之前的消息 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "660e8400-e29b-41d4-a716-446655440001",
+        "role": "user",
+        "content": "你好",
+        "content_type": "text",
+        "created_at": "2026-11-25T09:30:00Z"
+      },
+      {
+        "id": "770e8400-e29b-41d4-a716-446655440002",
+        "role": "assistant",
+        "content": "你好！有什么可以帮助你的？",
+        "content_type": "markdown",
+        "created_at": "2026-11-25T09:30:05Z"
+      }
+    ],
+    "total": 100,
+    "page": 1,
+    "page_size": 50,
+    "total_pages": 2
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 成功 |
+| 401 | 未认证 |
+| 403 | 无权访问 |
+| 404 | 会话不存在 |
+
+---
+
+## 四、任务接口
+
+### 4.1 创建任务
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/tasks` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 支持幂等（通过 Idempotency-Key Header） |
+
+**Request Headers**：
+
+```
+Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
+```
+
+**Request Schema**：
+
+```json
+{
+  "objective": "分析销售数据并生成报告",
+  "conversation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "attachment_ids": ["770e8400-e29b-41d4-a716-446655440002"],
+  "config": {
+    "max_tokens": 100000,
+    "max_time_seconds": 1800
+  }
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| objective | string | 是 | 任务目标描述，最大 16000 字符 |
+| conversation_id | string | 否 | 关联会话 ID |
+| attachment_ids | list | 否 | 附件 ID 列表 |
+| config | object | 否 | 执行配置 |
+| config.max_tokens | int | 否 | 最大 Token 预算 |
+| config.max_time_seconds | int | 否 | 最大执行时间 |
+
+**Response Schema**（201 Created）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "880e8400-e29b-41d4-a716-446655440003",
+    "objective": "分析销售数据并生成报告",
+    "status": "pending",
+    "created_at": "2026-11-25T10:00:00Z"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 201 | 创建成功 |
+| 400 | 参数无效 |
+| 401 | 未认证 |
+| 429 | 并发任务超限 |
+
+**错误码**：
+- 42902：并发任务数超限
+
+### 4.2 获取任务列表
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/tasks` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| status | string | 否 | 状态过滤 |
+| page | int | 否 | 页码 |
+| page_size | int | 否 | 每页数量 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "880e8400-e29b-41d4-a716-446655440003",
+        "objective": "分析销售数据并生成报告",
+        "status": "completed",
+        "total_tokens": 5000,
+        "created_at": "2026-11-25T10:00:00Z",
+        "completed_at": "2026-11-25T10:05:00Z"
+      }
+    ],
+    "total": 30,
+    "page": 1,
+    "page_size": 20,
+    "total_pages": 2
+  }
+}
+```
+
+### 4.3 获取任务详情
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/tasks/{id}` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有任务 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "880e8400-e29b-41d4-a716-446655440003",
+    "objective": "分析销售数据并生成报告",
+    "status": "completed",
+    "final_answer": "报告已生成...",
+    "total_tokens": 5000,
+    "total_cost": 0.05,
+    "created_at": "2026-11-25T10:00:00Z",
+    "started_at": "2026-11-25T10:00:05Z",
+    "completed_at": "2026-11-25T10:05:00Z"
+  }
+}
+```
+
+### 4.4 取消任务
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/tasks/{id}/cancel` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可取消自有任务 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "880e8400-e29b-41d4-a716-446655440003",
+    "status": "cancelled"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 取消成功 |
+| 401 | 未认证 |
+| 403 | 无权操作 |
+| 404 | 任务不存在 |
+| 409 | 任务已结束，无法取消 |
+
+**错误码**：
+- 40902：任务状态不允许取消
+
+---
+
+## 五、执行接口
+
+### 5.1 获取任务执行历史
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/tasks/{id}/runs` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有任务 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "990e8400-e29b-41d4-a716-446655440004",
+        "run_number": 1,
+        "status": "completed",
+        "retry_count": 0,
+        "replan_count": 1,
+        "started_at": "2026-11-25T10:00:05Z",
+        "completed_at": "2026-11-25T10:05:00Z"
+      }
+    ],
+    "total": 1
+  }
+}
+```
+
+### 5.2 获取执行详情
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/runs/{id}` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有执行 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "990e8400-e29b-41d4-a716-446655440004",
+    "task_id": "880e8400-e29b-41d4-a716-446655440003",
+    "run_number": 1,
+    "status": "completed",
+    "retry_count": 0,
+    "replan_count": 1,
+    "token_usage": {
+      "prompt_tokens": 3000,
+      "completion_tokens": 2000,
+      "total_tokens": 5000
+    },
+    "started_at": "2026-11-25T10:00:05Z",
+    "completed_at": "2026-11-25T10:05:00Z"
+  }
+}
+```
+
+### 5.3 获取执行事件
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/runs/{id}/events` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有执行 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| after_sequence | int | 否 | 获取此序号之后的事件 |
+| limit | int | 否 | 返回数量限制 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "aa0e8400-e29b-41d4-a716-446655440005",
+        "event_type": "step_started",
+        "event_source": "executor",
+        "sequence_number": 5,
+        "event_data": {"step_id": "step_1"},
+        "created_at": "2026-11-25T10:01:00Z"
+      }
+    ],
+    "total": 20
+  }
+}
+```
+
+### 5.4 SSE 实时事件流
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/runs/{id}/stream` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有执行 |
+
+**Request Headers**：
+
+```
+Accept: text/event-stream
+Last-Event-ID: 10
+```
+
+**Response**：
+
+```
+Content-Type: text/event-stream
+Cache-Control: no-cache
+Connection: keep-alive
+
+id: 1
+event: task_started
+data: {"task_id": "...", "timestamp": "2026-11-25T10:00:00Z"}
+
+id: 2
+event: step_started
+data: {"step_id": "step_1", "name": "读取数据"}
+
+id: 3
+event: step_completed
+data: {"step_id": "step_1", "result": {...}}
+
+id: 4
+event: task_completed
+data: {"final_answer": "..."}
+```
+
+**SSE 事件类型**：
+
+| 事件类型 | 说明 | 数据格式 |
+|---|---|---|
+| task_started | 任务开始 | {task_id, timestamp} |
+| task_completed | 任务完成 | {final_answer, artifacts} |
+| task_failed | 任务失败 | {error_message} |
+| task_cancelled | 任务取消 | {reason} |
+| step_started | 步骤开始 | {step_id, name} |
+| step_completed | 步骤完成 | {step_id, result} |
+| step_failed | 步骤失败 | {step_id, error} |
+| tool_call_started | 工具调用开始 | {tool_name, params} |
+| tool_call_completed | 工具调用完成 | {tool_name, result} |
+| approval_requested | 审批请求 | {approval_id, tool_name, risk_level} |
+| approval_approved | 审批通过 | {approval_id} |
+| approval_rejected | 审批拒绝 | {approval_id, reason} |
+| plan_created | 计划创建 | {plan} |
+| plan_updated | 计划更新 | {plan} |
+| error | 错误发生 | {error_type, message} |
+| heartbeat | 心跳 | {timestamp} |
+
+**断线重连**：
+
+客户端重连时通过 `Last-Event-ID` Header 传递最后接收的事件 ID：
+
+```
+Last-Event-ID: 10
+```
+
+**重连流程（P1-013 修复：先订阅、再补历史、后切实时，消除丢失窗口）**：
+
+```
+1. 先建立实时订阅（Queue），此后产生的新事件全部入队
+2. 按 Last-Event-ID 查询历史事件并推送（sequence_number > last_event_id）
+3. 切换到实时队列继续推送；与历史事件重复的按 sequence_number 去重
+4. 客户端以事件 ID 去重作为最后防线
+```
+
+若采用"先查历史、再建订阅"的顺序，两步之间产生的新事件会既不在历史结果中、也未被订阅捕获，导致丢失，故禁止该顺序。
+
+```python
+async def stream_events(
+    run_id: str,
+    task_id: str,
+    last_event_id: int | None,
+) -> AsyncIterator[ServerSentEvent]:
+    # 1. 先建立订阅，新事件即刻入队
+    queue = await sse_manager.subscribe(run_id)
+    delivered = set()
+
+    try:
+        # 2. 补推历史事件（序号 > last_event_id）
+        if last_event_id is not None:
+            missed = await get_events_after(task_id, last_event_id, run_id=run_id)
+            for event in missed:
+                delivered.add(event.sequence_number)
+                yield to_sse(event)
+
+        # 3. 切换到实时队列，按序号去重
+        while True:
+            event = await queue.get()
+            if event.sequence_number in delivered:
+                continue
+            delivered.add(event.sequence_number)
+            yield to_sse(event)
+    finally:
+        await sse_manager.unsubscribe(run_id, queue)
+```
+
+**事件序号语义（P2-005 澄清）**：
+- `task_events.sequence_number` 按 **task_id** 单调递增（全任务统一序号空间）。
+- Run 级 SSE（`/runs/{id}/stream`）推送**该 Run 产生的事件**，事件 ID 使用任务级序号，因此**序号允许不连续**（其他 Run 的事件不占本 Run 推送流）。
+- 客户端不得假设序号连续，只能依赖"序号递增 + 事件 ID 去重"保证顺序与完整性；查询历史时使用 `task_id = ? AND run_id = ? AND sequence_number > ?`。
+- 若需完整任务级事件流，使用 `/runs/{id}/events` 按序号分页查询。
+
+**心跳机制**：
+- 每 30 秒发送一次心跳事件
+- 保持连接活跃
+- 客户端可据此检测连接状态
+
+---
+
+## 六、审批接口
+
+### 6.1 获取待审批列表
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/approvals` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| status | string | 否 | 状态过滤，默认 pending |
+| page | int | 否 | 页码 |
+| page_size | int | 否 | 每页数量 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "bb0e8400-e29b-41d4-a716-446655440006",
+        "task_id": "880e8400-e29b-41d4-a716-446655440003",
+        "title": "执行 Python 代码",
+        "description": "Agent 请求执行以下代码...",
+        "risk_level": "critical",
+        "request_data": {"code": "print('hello')"},
+        "status": "pending",
+        "expires_at": "2026-11-25T10:30:00Z",
+        "created_at": "2026-11-25T10:00:00Z"
+      }
+    ],
+    "total": 5,
+    "page": 1,
+    "page_size": 20
+  }
+}
+```
+
+### 6.2 批准审批
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/approvals/{id}/approve` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可审批自有任务 |
+
+**Request Schema**：
+
+```json
+{
+  "reason": "代码安全，同意执行"
+}
+```
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "bb0e8400-e29b-41d4-a716-446655440006",
+    "status": "approved",
+    "decided_at": "2026-11-25T10:05:00Z"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 批准成功 |
+| 401 | 未认证 |
+| 403 | 无权操作 |
+| 404 | 审批不存在 |
+| 409 | 审批已处理或已过期 |
+
+### 6.3 拒绝审批
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/approvals/{id}/reject` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可审批自有任务 |
+
+**Request Schema**：
+
+```json
+{
+  "reason": "代码存在风险，拒绝执行"
+}
+```
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "bb0e8400-e29b-41d4-a716-446655440006",
+    "status": "rejected",
+    "decided_at": "2026-11-25T10:05:00Z"
+  }
+}
+```
+
+---
+
+## 七、文件接口
+
+### 7.1 上传文件
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | POST |
+| Path | `/api/v1/files` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 非幂等 |
+| Content-Type | multipart/form-data |
+
+**Request**：
+
+```
+POST /api/v1/files
+Content-Type: multipart/form-data
+
+file: <binary>
+```
+
+**Response Schema**（201 Created）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "cc0e8400-e29b-41d4-a716-446655440007",
+    "filename": "data.csv",
+    "file_size": 10240,
+    "mime_type": "text/csv",
+    "created_at": "2026-11-25T10:00:00Z"
+  }
+}
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 201 | 上传成功 |
+| 400 | 文件无效 |
+| 401 | 未认证 |
+| 413 | 文件过大 |
+
+**错误码**：
+- 41301：文件超过大小限制
+
+### 7.2 获取文件信息
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/artifacts/{id}` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有文件 |
+
+**Response Schema**（200 OK）：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "id": "cc0e8400-e29b-41d4-a716-446655440007",
+    "filename": "data.csv",
+    "file_size": 10240,
+    "mime_type": "text/csv",
+    "artifact_type": "upload",
+    "download_count": 0,
+    "created_at": "2026-11-25T10:00:00Z"
+  }
+}
+```
+
+### 7.3 下载文件
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/artifacts/{id}/download` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可下载自有文件 |
+
+**Response**：
+
+```
+HTTP/1.1 200 OK
+Content-Type: text/csv
+Content-Disposition: attachment; filename="data.csv"
+Content-Length: 10240
+
+<binary content>
+```
+
+**状态码**：
+
+| 状态码 | 说明 |
+|---|---|
+| 200 | 下载成功 |
+| 401 | 未认证 |
+| 403 | 无权访问 |
+| 404 | 文件不存在 |
+
+---
+
+## 八、接口汇总
+
+| 模块 | Method | Path | 认证 | 说明 |
+|---|---|---|---|---|
+| 认证 | POST | /api/v1/auth/register | 否 | 用户注册 |
+| 认证 | POST | /api/v1/auth/login | 否 | 用户登录 |
+| 认证 | POST | /api/v1/auth/refresh | 否 | 刷新 Token |
+| 认证 | POST | /api/v1/auth/logout | 是 | 用户登出 |
+| 会话 | GET | /api/v1/conversations | 是 | 会话列表 |
+| 会话 | POST | /api/v1/conversations | 是 | 创建会话 |
+| 会话 | GET | /api/v1/conversations/{id} | 是 | 会话详情 |
+| 会话 | GET | /api/v1/conversations/{id}/messages | 是 | 会话消息 |
+| 任务 | POST | /api/v1/tasks | 是 | 创建任务 |
+| 任务 | GET | /api/v1/tasks | 是 | 任务列表 |
+| 任务 | GET | /api/v1/tasks/{id} | 是 | 任务详情 |
+| 任务 | POST | /api/v1/tasks/{id}/cancel | 是 | 取消任务 |
+| 执行 | GET | /api/v1/tasks/{id}/runs | 是 | 执行历史 |
+| 执行 | GET | /api/v1/runs/{id} | 是 | 执行详情 |
+| 执行 | GET | /api/v1/runs/{id}/events | 是 | 执行事件 |
+| 执行 | GET | /api/v1/runs/{id}/stream | 是 | SSE 事件流 |
+| 审批 | GET | /api/v1/approvals | 是 | 待审批列表 |
+| 审批 | POST | /api/v1/approvals/{id}/approve | 是 | 批准审批 |
+| 审批 | POST | /api/v1/approvals/{id}/reject | 是 | 拒绝审批 |
+| 文件 | POST | /api/v1/files | 是 | 上传文件 |
+| 文件 | GET | /api/v1/artifacts/{id} | 是 | 文件信息 |
+| 文件 | GET | /api/v1/artifacts/{id}/download | 是 | 下载文件 |
+
+---
+
+## 九、附录
+
+### 9.1 Rate Limiting
+
+| 接口类型 | 限制 |
+|---|---|
+| 认证接口 | 5 次/分钟/IP |
+| 常规 API | 60 次/分钟/用户 |
+| 文件上传 | 10 次/分钟/用户 |
+| SSE 连接 | 5 个并发连接/用户 |
+
+### 9.2 请求大小限制
+
+| 类型 | 限制 |
+|---|---|
+| 请求体 | 1MB |
+| 文件上传 | 50MB |
+| 消息内容 | 32000 字符 |
+| 任务描述 | 16000 字符 |
+
+### 9.3 参考文档
+
+- REQUIREMENTS.md - 产品需求规格
+- ARCHITECTURE.md - 系统架构设计
+- DATABASE.md - 数据库设计
+- AGENT_DESIGN.md - Agent 详细设计
+- SECURITY.md - 安全设计
+- DEVELOPMENT.md - 开发规范
+- DECISIONS.md - 架构决策记录
