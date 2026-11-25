@@ -108,6 +108,12 @@ class LeaseConflictError(AppError):
     message = "Execution lease conflict"
 
 
+class TaskConcurrencyLimitError(AppError):
+    status_code = 429
+    code = 42902
+    message = "Concurrent task limit exceeded"
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     code = 50301

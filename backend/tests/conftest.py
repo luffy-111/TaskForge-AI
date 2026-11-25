@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import (
 from app.core.config import Settings
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-TABLES = "task_events, execution_runs, tasks, conversations, refresh_sessions, users"
+TABLES = "task_events, execution_runs, messages, tasks, conversations, refresh_sessions, users"
 
 TEST_SECRET = "test-secret-key-0123456789abcdef0123456789abcdef"
 

@@ -1,0 +1,39 @@
+"""会话业务逻辑。"""
+
+from __future__ import annotations
+
+import uuid
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import ConflictError, NotFoundError
+from app.models.conversation import Conversation
+from app.repositories.conversation import DEFAULT_TITLE, ConversationRepository
+
+MAX_CONVERSATIONS_PER_USER = 100
+
+
+class ConversationService:
+    def __init__(self, session: AsyncSession, user_id: uuid.UUID) -> None:
+        self.session = session
+        self.user_id = user_id
+        self.repo = ConversationRepository(session, user_id)
+
+    async def create(self, title: str | None) -> Conversation:
+        if await self.repo.count_active() >= MAX_CONVERSATIONS_PER_USER:
+            raise ConflictError("Conversation limit reached")
+        # 服务层兜底规范化：去空白，空标题回落默认值
+        normalized = title.strip() if title is not None else ""
+        return await self.repo.create(normalized or None)
+
+    async def list_page(self, *, page: int, page_size: int) -> tuple[list[Conversation], int]:
+        return await self.repo.list_page(page=page, page_size=page_size)
+
+    async def get(self, conversation_id: uuid.UUID) -> Conversation:
+        conversation = await self.repo.get_by_id(conversation_id)
+        if conversation is None:
+            raise NotFoundError("Conversation not found")
+        return conversation
+
+
+__all__ = ["ConversationService", "DEFAULT_TITLE", "MAX_CONVERSATIONS_PER_USER"]
