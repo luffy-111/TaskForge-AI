@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_SECRET = "change-me-please-use-a-long-random-secret"
@@ -18,6 +18,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        populate_by_name=True,
     )
 
     # Application
@@ -36,7 +37,11 @@ class Settings(BaseSettings):
 
     # Redis
     redis_url: str = "redis://localhost:6379/0"
-    redis_password: str = ""
+    # Namespaced on purpose: the shared host/VM environment already defines a
+    # global REDIS_PASSWORD for other projects. Reading the generic name would
+    # silently authenticate TaskForge against the wrong instance. Only
+    # TASKFORGE_REDIS_PASSWORD is honored.
+    redis_password: str = Field(default="", validation_alias="TASKFORGE_REDIS_PASSWORD")
 
     # JWT
     jwt_secret_key: str = _DEFAULT_SECRET

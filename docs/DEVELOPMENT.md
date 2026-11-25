@@ -479,6 +479,39 @@ class Settings(BaseSettings):
 settings = Settings()
 ```
 
+### 2.8 Linux VM 开发环境连接
+
+开发机的 PostgreSQL 与 Redis 由 Linux 虚拟机（`192.168.82.100`）提供，使用**独立实例**，与 VM 上其他项目隔离。
+
+| 组件 | 容器 | 地址 | 凭据来源 |
+|---|---|---|---|
+| PostgreSQL | `taskforge-postgres`（postgres:16） | `192.168.82.100:5432`，库/用户 `taskforge` | `deploy/vm/.env` 的 `POSTGRES_PASSWORD` |
+| Redis | `taskforge-redis`（redis:7） | `192.168.82.100:6383` | `deploy/vm/.env` 的 `REDIS_PASSWORD` |
+
+部署与运维见 `deploy/vm/README.md`（启动、停止、健康检查、备份）。
+
+`backend/.env`（**不提交**）关键配置：
+
+```dotenv
+DATABASE_URL=postgresql+asyncpg://taskforge:<POSTGRES_PASSWORD>@192.168.82.100:5432/taskforge
+REDIS_URL=redis://192.168.82.100:6383/0
+TASKFORGE_REDIS_PASSWORD=<REDIS_PASSWORD>
+```
+
+**变量命名约束（重要）**：
+
+- 后端**只读取 `TASKFORGE_REDIS_PASSWORD`**，不读取通用 `REDIS_PASSWORD`。
+- 原因：共享开发机/VM 环境常已为其他项目设置 `REDIS_PASSWORD`（环境变量优先级高于 `.env`），若使用通用名会静默连接错误实例并在认证时失败。
+- `deploy/vm/.env` 中的 `REDIS_PASSWORD` 仅用于容器 `--requirepass`，与后端变量值必须一致。
+
+**验收分层**（不可将 TCP 可达等同于连接成功）：
+
+1. 容器健康：`docker inspect ... .State.Health.Status` 为 `healthy`。
+2. 端口映射：容器仅绑定 `192.168.82.100:5432/6383`。
+3. Windows TCP：`Test-NetConnection 192.168.82.100 -Port 5432/6383`。
+4. 应用认证：`uv run alembic upgrade head` 成功。
+5. 运行时：`GET /health/ready` 返回 `postgres: ok` 与 `redis: ok`。
+
 ---
 
 ## 三、数据库规范

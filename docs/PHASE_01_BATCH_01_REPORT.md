@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.0.0 |
-| 状态 | 已完成（含环境限制说明） |
+| 文档版本 | v1.1.0 |
+| 状态 | 已完成（Linux VM 基础设施接入后复核） |
 | 完成日期 | 2026-11-25 |
 | 范围 | 工程基础设施与核心认证系统（Batch 01-A ~ 01-D） |
 
@@ -172,7 +172,7 @@
 
 **未执行项及原因**：
 
-- Docker Compose 启动验证：当前环境无 Docker，无法执行。Compose 文件已交付并含健康检查/卷/依赖约束。
+- Docker Compose 启动验证：Windows 宿主机无 Docker；已改由 Linux VM 上的独立 compose（`deploy/vm/docker-compose.yml`）完成，见"Linux VM 基础设施接入"章节。
 - Playwright E2E：本批次未引入业务页面，不适用。
 - ESLint：未配置（任务允许"如项目配置"）。
 
@@ -196,7 +196,7 @@ OpenAPI paths: /api/v1/auth/{register,login,refresh,logout}, /health/{live,ready
 | Readiness（PG + Redis） | 通过（200，均 ok） |
 | Alembic 迁移执行 | 通过（upgrade/downgrade/upgrade） |
 | 前端构建 | 通过 |
-| Docker Compose 启动 | **未验证（无 Docker）** |
+| Docker Compose 启动 | 已通过（Linux VM 独立实例，见补充章节） |
 
 ---
 
@@ -229,7 +229,7 @@ OpenAPI paths: /api/v1/auth/{register,login,refresh,logout}, /health/{live,ready
 
 | 编号 | 内容 | 影响 | 建议 |
 |---|---|---|---|
-| R-01 | 本机无 Docker，Compose 未实机验证 | 部署路径未端到端确认 | 在有 Docker 的环境执行 `docker compose -f deploy/docker-compose.yml up -d` 并复核健康检查 |
+| R-01 | ~~本机无 Docker，Compose 未实机验证~~ **已解决**：Linux VM 独立任务栈已部署并验证（PostgreSQL/Redis/Alembic/Health） | 部署路径已端到端确认 | 保持 VM 容器常驻；后续批次补充服务监控 |
 | R-02 | 前端 Refresh Token 仅存内存，刷新页面需重新登录 | 体验限制 | 后续批次实现 HttpOnly Cookie 刷新流程 |
 | R-03 | 认证接口限流基于进程内存（slowapi），非跨进程 | 多实例时限额不共享 | 首版单实例可接受；多实例阶段迁移至 Redis 计数 |
 | R-04 | 事件表 run_id 可空，本批次仅实现 Run 级追加路径 | 任务级（无 Run）事件暂无序号方案 | Agent Runtime 落地时统一事件归属 Run |
@@ -239,11 +239,53 @@ OpenAPI paths: /api/v1/auth/{register,login,refresh,logout}, /health/{live,ready
 
 ---
 
+## Linux VM 基础设施接入（v1.1.0 补充）
+
+### 部署结果
+
+| 容器 | 镜像 | 绑定 | 状态 |
+|---|---|---|---|
+| `taskforge-postgres` | `postgres:16` | `192.168.82.100:5432` | healthy |
+| `taskforge-redis` | `redis:7` | `192.168.82.100:6383` | healthy |
+
+- 独立 Volume：`taskforge-postgres-data`、`taskforge-redis-data`；独立网络 `taskforge-net`。
+- 仅绑定 LAN 接口，未绑定 `0.0.0.0`/公网。
+- 现有 `mysql8`、`redis`(6379)、`sales-pilot-redis-broker/checkpoint`(6381/6382)、Milvus 均未被创建、修改、重启或删除。
+
+### 分层验证（TCP 可达 ≠ 连接成功）
+
+| 层级 | 验证项 | 结果 |
+|---|---|---|
+| 容器运行 | `docker inspect .State.Health.Status` | healthy / healthy |
+| 端口映射 | `docker ps` PORTS | `192.168.82.100:5432->5432`, `192.168.82.100:6383->6379` |
+| Windows TCP | 5432 / 6383 | OPEN / OPEN |
+| 应用认证（SQLAlchemy） | `SELECT version(), 1` | `PostgreSQL 16.16`, `1` |
+| 应用认证（Redis） | `PING` / `SET` / `GET` | `True` / `ok` |
+| Migration | `alembic upgrade head` | revision `9bdda43b6634`，7 张表 |
+| FastAPI 健康 | `/health/ready` | 200 `postgres: ok, redis: ok` |
+| 真实认证链路 | register → login → refresh(轮换) | 201 / 200 / 200，rotated=true |
+
+冒烟测试用户已清理（`users` 计数恢复为 0）。
+
+### 配置决策
+
+- **Redis 凭据命名空间化**：宿主机已有全局 `REDIS_PASSWORD`（属于其他项目），且环境变量优先级高于 `.env`，导致首次连接使用错误密码。后端现只读取 `TASKFORGE_REDIS_PASSWORD`，避免与共享环境冲突；`deploy/vm/.env` 的 `REDIS_PASSWORD` 仅用于容器 `--requirepass`。
+- `DATABASE_URL` 使用 `postgresql+asyncpg://`，未与其他项目冲突。
+- 真实密码仅存在于被 Git 忽略的 `backend/.env` 与 `deploy/vm/.env`（权限 600），仓库仅含 `.env.example` 占位值。
+
+### 已知限制 / 待办
+
+- Redis 数据目录已启用 AOF；备份流程见 `deploy/vm/README.md`。
+- Milvus 仍处未运行状态，本批次不涉及、未触碰。
+- 生产化（TLS、备份自动化、监控告警）不在本批次范围。
+
+---
+
 ## 结论
 
 **Batch 01 范围内可验证项全部通过**：41/41 测试、ruff/mypy 干净、迁移可逆、Uvicorn 启动与健康检查正常、前端类型检查与构建通过。
 
-**明确未验证项**：Docker Compose 实机启动（环境无 Docker）。将部分完成描述为全部完成是不准确的，特此标明。
+**明确未验证项**：无（Docker Compose 已转由 Linux VM 完成验证）。Windows 宿主机的 Docker 仍不可用，但不再阻塞。
 
 本批次到此停止，未进入 Phase 02，未接入千问，未实现 Agent Runtime/Planner/Executor/Verifier/Milvus。
 

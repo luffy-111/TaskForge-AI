@@ -1,0 +1,73 @@
+# TaskForge AI — Linux VM infrastructure (independent instances)
+#
+# Dedicated PostgreSQL and Redis for TaskForge AI ONLY. This file is isolated
+# from the shared VM services (mysql8, redis:7 on 6379, sales-pilot redis on
+# 6381/6382, milvus). It never references or modifies those containers/volumes.
+#
+# All containers, volumes and networks are prefixed with "taskforge" so they can
+# be audited and removed without touching other projects.
+#
+# Bind address: by default only the VM LAN interface (192.168.82.100), not the
+# public/wildcard interface. Override VM_BIND_IP if the VM address changes.
+
+name: taskforge-vm
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: taskforge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-taskforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-taskforge}
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "${VM_BIND_IP:-192.168.82.100}:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - taskforge-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-taskforge} -d ${POSTGRES_DB:-taskforge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - taskforge-net
+
+  redis:
+    image: redis:7
+    container_name: taskforge-redis
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    ports:
+      - "${VM_BIND_IP:-192.168.82.100}:${REDIS_PORT:-6383}:6379"
+    volumes:
+      - taskforge-redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    networks:
+      - taskforge-net
+
+volumes:
+  taskforge-postgres-data:
+    name: taskforge-postgres-data
+  taskforge-redis-data:
+    name: taskforge-redis-data
+
+networks:
+  taskforge-net:
+    name: taskforge-net
+    driver: bridge
