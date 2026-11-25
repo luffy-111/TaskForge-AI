@@ -1,0 +1,54 @@
+# TaskForge AI — development infrastructure
+# PostgreSQL + Redis only. Milvus is intentionally NOT included in Batch 01.
+# Secrets come from the shell environment / .env file; never hardcode real passwords here.
+
+name: taskforge-ai
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: taskforge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-taskforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-taskforge}
+      TZ: UTC
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-taskforge} -d ${POSTGRES_DB:-taskforge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: taskforge-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Application service is added in a later batch once the image build is validated.
+  # compose `--profile app` keeps it opt-in and avoids implying in-process execution
+  # is anything other than single-instance/single-worker.
+
+volumes:
+  postgres_data:
+    name: taskforge_postgres_data
+  redis_data:
+    name: taskforge_redis_data
