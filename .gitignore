@@ -16,6 +16,7 @@ build/
 node_modules/
 frontend/dist/
 frontend/.vite/
+.npm-cache/
 *.log
 npm-debug.log*
 pnpm-debug.log*

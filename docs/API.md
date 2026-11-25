@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1.0 |
+| 文档版本 | v1.2.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-013、P2-005（SSE 重连丢失窗口、Run 级事件序号语义） |
+| 修订记录 | v1.2.0：Phase 01 Batch 01 实施对齐——事件序号改为 Run 级连续序号（与 DATABASE.md v1.2.0 一致）。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-013、P2-005。 |
 | 适用范围 | TaskForge AI REST API 和 SSE 接口规范 |
 
 ---
@@ -857,7 +857,6 @@ Last-Event-ID: 10
 ```python
 async def stream_events(
     run_id: str,
-    task_id: str,
     last_event_id: int | None,
 ) -> AsyncIterator[ServerSentEvent]:
     # 1. 先建立订阅，新事件即刻入队
@@ -865,9 +864,9 @@ async def stream_events(
     delivered = set()
 
     try:
-        # 2. 补推历史事件（序号 > last_event_id）
+        # 2. 补推历史事件（Run 级序号 > last_event_id）
         if last_event_id is not None:
-            missed = await get_events_after(task_id, last_event_id, run_id=run_id)
+            missed = await get_events_after(run_id, last_event_id)
             for event in missed:
                 delivered.add(event.sequence_number)
                 yield to_sse(event)
@@ -883,11 +882,11 @@ async def stream_events(
         await sse_manager.unsubscribe(run_id, queue)
 ```
 
-**事件序号语义（P2-005 澄清）**：
-- `task_events.sequence_number` 按 **task_id** 单调递增（全任务统一序号空间）。
-- Run 级 SSE（`/runs/{id}/stream`）推送**该 Run 产生的事件**，事件 ID 使用任务级序号，因此**序号允许不连续**（其他 Run 的事件不占本 Run 推送流）。
-- 客户端不得假设序号连续，只能依赖"序号递增 + 事件 ID 去重"保证顺序与完整性；查询历史时使用 `task_id = ? AND run_id = ? AND sequence_number > ?`。
-- 若需完整任务级事件流，使用 `/runs/{id}/events` 按序号分页查询。
+**事件序号语义（v1.2.0）**：
+- `task_events.sequence_number` 为 **Run 级**单调递增序号（由 `execution_runs.last_event_sequence` 原子分配），同一 Run 内连续且唯一。
+- Run 级 SSE（`/runs/{id}/stream`）推送该 Run 的事件，事件 ID 使用 Run 级序号，序号连续。
+- 断线重连查询使用 `run_id = ? AND sequence_number > ?`。
+- 客户端仍应以"序号递增 + 事件 ID 去重"保证顺序与幂等。
 
 **心跳机制**：
 - 每 30 秒发送一次心跳事件

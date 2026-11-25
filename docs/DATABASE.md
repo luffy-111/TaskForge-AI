@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1.0 |
+| 文档版本 | v1.2.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-001~005/010、P2-001/006（事件序号原子分配、乐观锁、执行租约、幂等键作用域、工具重试、记忆同步状态、任务幂等键） |
+| 修订记录 | v1.2.0：Phase 01 Batch 01 实施对齐——事件序号改为 Run 级（execution_runs.last_event_sequence，UNIQUE(run_id, sequence_number)）；新增 execution_runs.lease_generation 作为租约 fencing token。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P1-001~005/010、P2-001/006。 |
 | 适用范围 | TaskForge AI PostgreSQL 数据库设计、Milvus 向量存储设计、数据关系与索引设计 |
 
 ---
@@ -297,7 +297,6 @@ users 1───* conversations 1───* messages
 | total_tokens | INTEGER | NO | 0 | - | 总 Token 消耗 |
 | total_cost | DECIMAL(10,6) | NO | 0 | - | 总成本估算 |
 | idempotency_key | VARCHAR(255) | YES | NULL | - | 客户端幂等键（创建去重） |
-| last_event_sequence | INTEGER | NO | 0 | - | 事件序号分配器（原子递增） |
 | version | INTEGER | NO | 0 | - | 乐观锁版本号 |
 | started_at | TIMESTAMPTZ | YES | NULL | - | 开始执行时间 |
 | completed_at | TIMESTAMPTZ | YES | NULL | - | 完成时间 |
@@ -319,7 +318,7 @@ users 1───* conversations 1───* messages
 
 **并发控制说明**：
 - `version`：乐观锁。状态变更使用 `UPDATE ... SET status=?, version=version+1 WHERE id=? AND version=?`，影响行数为 0 时表示并发冲突，需重新加载并评估状态机（P1-002）。
-- `last_event_sequence`：事件序号分配器。通过 `UPDATE tasks SET last_event_sequence = last_event_sequence + 1 WHERE id=? RETURNING last_event_sequence` 原子分配，数据库行锁保证并发安全（P1-001）。
+- 事件序号分配器位于 execution_runs.last_event_sequence（Run 级，见 3.6 与 6.2）。
 
 ---
 
@@ -340,6 +339,8 @@ users 1───* conversations 1───* messages
 | execution_owner | VARCHAR(100) | YES | NULL | - | 执行权持有实例 ID（租约） |
 | lease_expires_at | TIMESTAMPTZ | YES | NULL | - | 执行租约过期时间 |
 | heartbeat_at | TIMESTAMPTZ | YES | NULL | - | 最近心跳时间 |
+| lease_generation | INTEGER | NO | 0 | - | 租约栅栏令牌（每次获取递增） |
+| last_event_sequence | INTEGER | NO | 0 | - | 本 Run 事件序号分配器（原子递增） |
 | version | INTEGER | NO | 0 | - | 乐观锁版本号 |
 | started_at | TIMESTAMPTZ | YES | NULL | - | 开始时间 |
 | completed_at | TIMESTAMPTZ | YES | NULL | - | 完成时间 |
@@ -361,9 +362,10 @@ users 1───* conversations 1───* messages
 **执行所有权说明（P0-002）**：
 - `execution_owner` + `lease_expires_at` 构成执行租约，防止同一 Run 被多个执行上下文重复接管。
 - 获取执行权使用条件 UPDATE：`WHERE id=? AND (execution_owner IS NULL OR lease_expires_at < now())`，`rowcount=1` 表示获取成功。
+- 每次获取租约递增 `lease_generation`（fencing token）。这是防止"旧执行者复活写入"的关键：所有执行侧写入（状态变更、事件追加）必须校验 `execution_owner = :me AND lease_generation = :my_generation`，仅凭 `version` 字段不足以提供栅栏语义。
 - 执行期间每 15 秒心跳续约（`heartbeat_at` + `lease_expires_at` 顺延）；执行结束或优雅停机时释放租约（owner 置 NULL）。
 - 启动恢复检查只接管租约已过期的 Run。
-- `version` 乐观锁用于状态变更并发控制（P1-002）。
+- `version` 乐观锁用于读取-修改-写入模式下的并发状态控制（P1-002）。
 
 ---
 
@@ -522,7 +524,11 @@ users 1───* conversations 1───* messages
 - idx_task_events_created ON (created_at)
 
 **约束**：
-- UNIQUE (task_id, sequence_number)
+- UNIQUE (run_id, sequence_number) —— Run 级事件序号唯一（Batch 01 起）
+
+**序号作用域（v1.2.0）**：
+- `sequence_number` 为 **Run 级**单调递增序号，由 `execution_runs.last_event_sequence` 原子分配。
+- Run 级 SSE 使用该序号，连续且无空洞（事务内分配与插入）。
 
 **事件类型枚举**：
 - task_created、task_started、task_completed、task_failed、task_cancelled
@@ -772,40 +778,35 @@ Run 内：idempotency_key = hash(run_id + step_id + tool_name + input_params)
 
 ### 6.2 事件顺序保证
 
-**sequence_number 生成策略（P1-001 修复：原子分配）**：
-- 每个任务独立计数，从 1 开始递增
+**sequence_number 生成策略（v1.2.0：Run 级原子分配）**：
+- 每个 Run 独立计数，从 1 开始递增
 - **禁止使用 SELECT MAX + 1**（并发竞争）
-- 通过 tasks.last_event_sequence 字段原子分配：
+- 通过锁定 execution_runs 行并递增 `last_event_sequence` 原子分配：
 
 ```python
-async def create_task_event(
-    task_id: UUID,
-    event_type: str,
-    event_data: dict,
-) -> TaskEvent:
-    # 原子分配序号：数据库行锁保证并发安全
-    result = await session.execute(
-        update(Task)
-        .where(Task.id == task_id)
-        .values(last_event_sequence=Task.last_event_sequence + 1)
-        .returning(Task.last_event_sequence)
+async def append_run_event(run_id, event_type, event_source, event_data, fence=None):
+    # 行锁串行化同一 Run 的并发追加
+    run = await session.execute(
+        select(ExecutionRun).where(ExecutionRun.id == run_id).with_for_update()
     )
-    next_seq = result.scalar_one()
+    # 栅栏校验：旧执行者不得写入
+    if fence and (run.execution_owner != fence.owner
+                  or run.lease_generation != fence.generation):
+        raise LeaseConflictError()
 
-    # 插入事件（(task_id, sequence_number) 唯一约束兜底）
-    event = TaskEvent(
-        task_id=task_id,
-        event_type=event_type,
-        sequence_number=next_seq,
-        event_data=event_data,
-    )
-    await save(event)
+    run.last_event_sequence += 1
+    seq = run.last_event_sequence
+
+    event = TaskEvent(run_id=run_id, sequence_number=seq, ...)
+    session.add(event)
+    await session.flush()   # 同事务内分配与插入
     return event
 ```
 
 **说明**：
-- 序号分配与事件插入应在同一事务中，避免序号空洞。
-- 若事务回滚导致序号空洞，SSE 按 `sequence_number > last_event_id` 查询不受影响（允许空洞，不允许重复与乱序）。
+- 序号分配与事件插入在同一事务中，Run 级序号连续无空洞。
+- UNIQUE(run_id, sequence_number) 作为最终兜底约束。
+- 并发测试需证明两写者不会获得相同序号（见 tests/integration/test_event_sequence.py）。
 
 ### 6.3 事件类型与关联对象
 
@@ -1012,17 +1013,17 @@ ORDER BY tc.created_at ASC;
 
 ### 8.6 任务事件查询
 
-**查询场景**：查询任务的事件流，支持 SSE 断线重连
+**查询场景**：查询某个 Run 的事件流，支持 SSE 断线重连
 
 ```sql
 SELECT * FROM task_events
-WHERE task_id = :task_id
+WHERE run_id = :run_id
   AND sequence_number > :last_event_id
 ORDER BY sequence_number ASC
 LIMIT :limit;
 ```
 
-**使用索引**：idx_task_events_task_sequence
+**使用索引**：idx_task_events_run_id + UNIQUE(run_id, sequence_number)（Run 级序号连续）
 
 ### 8.7 长期记忆检索
 

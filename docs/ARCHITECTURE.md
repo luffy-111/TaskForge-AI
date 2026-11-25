@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1.0 |
+| 文档版本 | v1.2.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P0-001~004、P1-006/015/016（执行所有权与租约、全状态恢复、工具模糊结果、并发控制、优雅停机） |
+| 修订记录 | v1.2.0：Phase 01 Batch 01 实施对齐——租约获取递增 lease_generation 作为 fencing token。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P0-001~004、P1-006/015/016。 |
 | 适用范围 | TaskForge AI 系统总体架构、模块职责、执行架构、模型接入架构 |
 
 ---
@@ -829,12 +829,16 @@ execution_runs 表新增字段（见 DATABASE.md 3.6）：
 - `execution_owner`：当前持有执行权的实例 ID
 - `lease_expires_at`：租约过期时间
 - `heartbeat_at`：最近心跳时间
+- `lease_generation`：栅栏令牌，每次获取租约递增
+- `last_event_sequence`：Run 级事件序号分配器
 
 ```python
-async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) -> bool:
+async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) -> LeaseFence | None:
     """原子获取执行权。只有租约空闲（无 owner 或已过期）才能获取成功。
 
-    返回 False 表示该 Run 正被其他执行上下文持有，禁止重复执行。
+    返回 None 表示该 Run 正被其他执行上下文持有，禁止重复执行。
+    每次获取递增 lease_generation（fencing token）：旧执行者的后续写入
+    必须携带 (owner, generation) 校验，从而在接管后被迫失效。
     """
     result = await session.execute(
         update(ExecutionRun)
@@ -842,6 +846,7 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
         .where(
             or_(
                 ExecutionRun.execution_owner.is_(None),
+                ExecutionRun.lease_expires_at.is_(None),
                 ExecutionRun.lease_expires_at < func.now(),
             )
         )
@@ -849,10 +854,15 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
             execution_owner=instance_id,
             lease_expires_at=func.now() + timedelta(seconds=ttl_seconds),
             heartbeat_at=func.now(),
+            lease_generation=ExecutionRun.lease_generation + 1,
         )
+        .returning(ExecutionRun.lease_generation)
     )
-    return result.rowcount == 1  # 条件 UPDATE 原子保证只有一个执行者成功
+    generation = result.scalar_one_or_none()
+    return LeaseFence(instance_id, generation) if generation is not None else None
 ```
+
+**栅栏校验（fencing）**：所有执行侧写入（`update_status_fenced`、`renew_lease`、事件追加）都必须以 `execution_owner = :me AND lease_generation = :my_generation` 为条件。仅存在 `version` 字段**不足以**提供该保证：旧执行者可以持有旧 `version` 并在接管后以新读取值写入；而 `lease_generation` 在接管时单调递增，使旧执行者的栅栏条件永久失败。
 
 **优雅停机（P1-016 修复）**：
 
