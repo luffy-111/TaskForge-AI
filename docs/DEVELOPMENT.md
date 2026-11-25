@@ -20,6 +20,7 @@ task-forge-ai/
 │   ├── app/
 │   │   ├── __init__.py
 │   │   ├── main.py             # FastAPI 应用入口
+│   │   ├── run.py              # Windows 本地开发入口（selector event loop）
 │   │   ├── config.py           # 配置管理
 │   │   ├── dependencies.py     # 依赖注入
 │   │   │
@@ -511,7 +512,7 @@ uv run python -m app.agent.checkpoint_cli check   # 只读校验
 
 `checkpoint_*` 表由 LangGraph 官方 `setup()` 管理，不写入 Alembic。应用启动默认只校验表存在；本地开发可显式设置 `TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP=true`。
 
-**Windows 测试注意**：psycopg 异步模式不支持 `ProactorEventLoop`；测试/CLI 在 Windows 上使用 `WindowsSelectorEventLoopPolicy`。生产 Linux 不受影响。
+**Windows 测试注意**：psycopg 异步模式不支持 `ProactorEventLoop`；测试/CLI 在 Windows 上使用 `WindowsSelectorEventLoopPolicy`。Windows 本地启动后端请使用 `uv run python -m app.run`（在创建事件循环前设置策略）；Linux 生产使用标准 `uvicorn app.main:app`。
 
 **验收分层**（不可将 TCP 可达等同于连接成功）：
 

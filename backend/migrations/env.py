@@ -20,6 +20,31 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
+# LangGraph owns these tables through AsyncPostgresSaver.setup(); they are not
+# ORM models and must not appear as autogenerate removals.
+CHECKPOINT_TABLES = {
+    "checkpoints",
+    "checkpoint_blobs",
+    "checkpoint_writes",
+    "checkpoint_migrations",
+}
+
+
+def include_object(
+    obj: object,
+    name: str | None,
+    type_: str,
+    reflected: bool,
+    compare_to: object | None,
+) -> bool:
+    if type_ == "table" and name in CHECKPOINT_TABLES:
+        return False
+    if type_ == "index":
+        table = getattr(obj, "table", None)
+        if table is not None and getattr(table, "name", None) in CHECKPOINT_TABLES:
+            return False
+    return True
+
 
 def get_url() -> str:
     return get_settings().database_url
@@ -32,13 +57,19 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_object=include_object,
     )
     with context.begin_transaction():
         context.run_migrations()
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        compare_type=True,
+        include_object=include_object,
+    )
     with context.begin_transaction():
         context.run_migrations()
 

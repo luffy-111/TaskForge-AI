@@ -88,13 +88,20 @@ export interface TaskListItem {
   completed_at: string | null
 }
 
+export type CostStatus =
+  | 'unknown'
+  | 'unpriced'
+  | 'estimated'
+  | 'actual'
+
 export interface TaskDetail {
   id: string
   objective: string
   status: TaskStatus
   final_answer: string | null
   total_tokens: number
-  total_cost: number
+  total_cost: string | null
+  cost_status: CostStatus
   created_at: string
   started_at: string | null
   completed_at: string | null

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, func, select, update
@@ -34,6 +33,7 @@ class TaskRepository:
         conversation_id: uuid.UUID | None = None,
         config: dict[str, object] | None = None,
         idempotency_key: str | None = None,
+        idempotency_fingerprint: str | None = None,
     ) -> Task:
         task = Task(
             user_id=user_id,
@@ -41,7 +41,10 @@ class TaskRepository:
             conversation_id=conversation_id,
             config=config,
             idempotency_key=idempotency_key,
+            idempotency_fingerprint=idempotency_fingerprint,
             status="pending",
+            total_cost=None,
+            cost_status="unknown",
         )
         self.session.add(task)
         await self.session.flush()
@@ -68,6 +71,7 @@ class TaskRepository:
         conversation_id: uuid.UUID | None,
         config: dict[str, object] | None,
         idempotency_key: str,
+        idempotency_fingerprint: str,
     ) -> tuple[Task, bool]:
         """基于唯一约束的幂等创建。返回 (任务, 是否新建)。"""
         now = _now()
@@ -81,10 +85,12 @@ class TaskRepository:
                 conversation_id=conversation_id,
                 config=config,
                 idempotency_key=idempotency_key,
+                idempotency_fingerprint=idempotency_fingerprint,
                 status="pending",
                 priority=0,
                 total_tokens=0,
-                total_cost=Decimal("0"),
+                total_cost=None,
+                cost_status="unknown",
                 version=0,
                 created_at=now,
                 updated_at=now,

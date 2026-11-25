@@ -90,6 +90,12 @@ class InvalidStateError(AppError):
     message = "Operation not allowed in current state"
 
 
+class IdempotencyConflictError(AppError):
+    status_code = 409
+    code = 40904
+    message = "Idempotency key reused with a different request"
+
+
 class ValidationAppError(AppError):
     status_code = 422
     code = 42201

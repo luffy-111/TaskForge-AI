@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 
+from app.agent.checkpoint import CheckpointManager
 from app.api.health import router as health_router
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
@@ -35,18 +36,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = app_settings
         app.state.db = Database(app_settings)
         app.state.redis = RedisClient(app_settings)
-        logger.info(
-            "application_started",
-            extra={
-                "extra_fields": {
-                    "environment": app_settings.environment,
-                    "execution_mode": "single-instance/single-worker",
-                }
-            },
-        )
+        app.state.checkpoints = CheckpointManager(app_settings)
         try:
+            await app.state.checkpoints.start()
+            logger.info(
+                "application_started",
+                extra={
+                    "extra_fields": {
+                        "environment": app_settings.environment,
+                        "execution_mode": "single-instance/single-worker",
+                    }
+                },
+            )
             yield
         finally:
+            await app.state.checkpoints.close()
             await app.state.redis.close()
             await app.state.db.dispose()
             logger.info("application_stopped")

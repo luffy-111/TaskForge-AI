@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_SECRET = "change-me-please-use-a-long-random-secret"
@@ -64,6 +64,46 @@ class Settings(BaseSettings):
     task_timeout_seconds: int = 1800
     lease_ttl_seconds: int = 60
     lease_heartbeat_seconds: int = 15
+
+    # LangGraph PostgreSQL checkpointer. Namespaced to avoid shared-host clashes.
+    checkpoint_enabled: bool = Field(default=True, validation_alias="TASKFORGE_CHECKPOINT_ENABLED")
+    checkpoint_pool_min_size: int = Field(
+        default=1, validation_alias="TASKFORGE_CHECKPOINT_POOL_MIN_SIZE"
+    )
+    checkpoint_pool_max_size: int = Field(
+        default=4, validation_alias="TASKFORGE_CHECKPOINT_POOL_MAX_SIZE"
+    )
+    checkpoint_pool_timeout_seconds: float = Field(
+        default=10.0, validation_alias="TASKFORGE_CHECKPOINT_POOL_TIMEOUT_SECONDS"
+    )
+    checkpoint_lock_timeout_seconds: int = Field(
+        default=5, validation_alias="TASKFORGE_CHECKPOINT_LOCK_TIMEOUT_SECONDS"
+    )
+    checkpoint_statement_timeout_seconds: int = Field(
+        default=30, validation_alias="TASKFORGE_CHECKPOINT_STATEMENT_TIMEOUT_SECONDS"
+    )
+    checkpoint_setup_on_startup: bool = Field(
+        default=False, validation_alias="TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP"
+    )
+    checkpoint_retention_days: int = Field(
+        default=30, validation_alias="TASKFORGE_CHECKPOINT_RETENTION_DAYS"
+    )
+
+    @model_validator(mode="after")
+    def _validate_checkpoint_settings(self) -> Settings:
+        if self.checkpoint_pool_min_size < 1:
+            raise ValueError("checkpoint_pool_min_size must be >= 1")
+        if self.checkpoint_pool_max_size < self.checkpoint_pool_min_size:
+            raise ValueError("checkpoint_pool_max_size must be >= checkpoint_pool_min_size")
+        if self.checkpoint_pool_timeout_seconds <= 0:
+            raise ValueError("checkpoint_pool_timeout_seconds must be > 0")
+        if self.checkpoint_lock_timeout_seconds <= 0:
+            raise ValueError("checkpoint_lock_timeout_seconds must be > 0")
+        if self.checkpoint_statement_timeout_seconds <= 0:
+            raise ValueError("checkpoint_statement_timeout_seconds must be > 0")
+        if self.checkpoint_retention_days <= 0:
+            raise ValueError("checkpoint_retention_days must be > 0")
+        return self
 
     @property
     def cors_origins_list(self) -> list[str]:

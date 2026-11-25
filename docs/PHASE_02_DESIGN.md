@@ -855,12 +855,14 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
 Phase 02 Batch 01 建议锁定：
 
 ```toml
+"langchain-core>=1.4.7,<2",
 "langgraph>=1.2,<1.3",
 "langgraph-checkpoint-postgres>=3.2,<3.3",
 "psycopg[binary,pool]>=3.2,<3.4",
 ```
 
 - `langgraph-checkpoint-postgres` 会带入 `langgraph-checkpoint`、`langchain-core`、`orjson`、`psycopg-pool`。
+- 业务代码直接导入 `langchain_core.runnables.RunnableConfig`，因此 `langchain-core>=1.4.7,<2` 也显式列为直接依赖，不依赖传递声明。
 - 不在业务代码中直接依赖 `langchain` 全量包；只使用 `langgraph` 与 `langchain-core` 的必要类型。
 - 升级必须重新执行 checkpoint 往返与恢复测试；不得跨大版本静默升级。
 
@@ -1392,6 +1394,7 @@ QwenProvider
 
 - 每次调用后原子累加 `execution_runs.token_usage` 与 `tasks.total_tokens`；使用 SQL `+=` 或 JSONB 合并，不做读-改-写覆盖。
 - 成本：只有配置了价格且 Provider 返回 usage 时才计算 `total_cost`（NUMERIC/Decimal）并置 `cost_status='estimated'`；实际为 0 时 `total_cost=0` 且 `cost_status='actual'`；无价格配置时 `total_cost=NULL`、`cost_status='unpriced'`；Provider 未返回 usage 或尚未计算时 `total_cost=NULL`、`cost_status='unknown'`。禁止用 0 表示未知。
+- 数据库 CHECK 约束绑定成本状态与值：`unknown/unpriced` 必须为 NULL，`estimated/actual` 必须非 NULL；金额只使用 NUMERIC/Decimal，接口序列化为 decimal 字符串。
 - 能力校验：
   - 启动时只读取配置，不发请求；
   - 提供显式命令（后续批次）执行一次最小 Tool Calling 探测；

@@ -639,6 +639,8 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 }
 ```
 
+> 金额字段：`total_cost` 为 decimal 字符串（例如 `"0.123456"`）或 `null`，避免 JSON float 精度损失。`null` 必须结合 `cost_status` 解读；实际成本为 0 时返回 `"0.000000"` 且 `cost_status="actual"`，不得用 `null` 表示 0。
+
 ### 4.4 取消任务
 
 | 项目 | 内容 |

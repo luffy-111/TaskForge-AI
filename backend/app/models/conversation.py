@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -15,6 +15,7 @@ from app.models.base import Base, utcnow
 class Conversation(Base):
     __tablename__ = "conversations"
     __table_args__ = (
+        UniqueConstraint("id", "user_id", name="uk_conversations_id_user"),
         Index("idx_conversations_user_id", "user_id", postgresql_where="deleted_at IS NULL"),
         Index(
             "idx_conversations_user_updated",

@@ -44,6 +44,7 @@ class MessageService:
         content_type: str = "text",
         token_count: int | None = None,
         metadata: dict[str, object] | None = None,
+        task_id: uuid.UUID | None = None,
     ) -> tuple[Message, Conversation]:
         """写入消息并原子维护会话统计。
 
@@ -74,6 +75,7 @@ class MessageService:
             token_count=token_count,
             metadata=metadata,
             created_at=now,
+            task_id=task_id,
         )
 
         conversation.message_count += 1

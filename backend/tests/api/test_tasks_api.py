@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from httpx import AsyncClient
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.models.execution_run import ExecutionRun
@@ -43,7 +43,7 @@ async def test_requires_authentication(client: AsyncClient) -> None:
     assert (await client.post(f"{TASKS}/{uuid.uuid4()}/cancel")).status_code == 401
 
 
-async def test_create_task_pending_without_run(
+async def test_create_task_creates_one_pending_run(
     client: AsyncClient, session_factory: async_sessionmaker
 ) -> None:
     headers, _ = await _auth(client)
@@ -52,10 +52,19 @@ async def test_create_task_pending_without_run(
     assert data["objective"] == "生成季度报告"
 
     async with session_factory() as session:
-        run_count = (
-            await session.execute(select(func.count()).select_from(ExecutionRun))
-        ).scalar_one()
-    assert run_count == 0
+        runs = (await session.execute(select(ExecutionRun))).scalars().all()
+    # Phase 02 Batch 01: Task creation also creates exactly one pending Run.
+    # It does not start execution; Coordinator/heartbeat are later batches.
+    assert len(runs) == 1
+    assert runs[0].task_id == uuid.UUID(str(data["id"]))
+    assert runs[0].status == "pending"
+    assert runs[0].run_number == 1
+    assert runs[0].thread_id.startswith(f"tf-{data['id']}-")
+
+    detail = await client.get(f"{TASKS}/{data['id']}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["data"]["total_cost"] is None
+    assert detail.json()["data"]["cost_status"] == "unknown"
 
 
 async def test_create_task_validation(client: AsyncClient) -> None:

@@ -7,15 +7,20 @@ import uuid
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
+    IdempotencyConflictError,
     InvalidStateError,
     NotFoundError,
     TaskConcurrencyLimitError,
     ValidationAppError,
 )
+from app.core.idempotency import build_request_fingerprint
 from app.models.task import Task
 from app.repositories.conversation import ConversationRepository
+from app.repositories.execution_run import ExecutionRunRepository
 from app.repositories.task import TaskRepository
+from app.repositories.task_event import TaskEventRepository
 from app.schemas.task import TaskCreate
+from app.services.message import MessageService
 
 MAX_EXECUTING_TASKS = 3
 VALID_STATUSES = {
@@ -34,6 +39,9 @@ class TaskService:
         self.user_id = user_id
         self.tasks = TaskRepository(session, user_id)
         self.conversations = ConversationRepository(session, user_id)
+        self.runs = ExecutionRunRepository(session, user_id)
+        self.events = TaskEventRepository(session)
+        self.messages = MessageService(session, user_id)
 
     async def create(self, payload: TaskCreate, idempotency_key: str | None) -> tuple[Task, bool]:
         if payload.conversation_id is not None:
@@ -51,22 +59,51 @@ class TaskService:
                 str(attachment_id) for attachment_id in payload.attachment_ids
             ]
 
+        # 幂等指纹覆盖最终请求语义；config 键顺序不影响结果。
+        fingerprint = build_request_fingerprint(
+            objective=payload.objective,
+            conversation_id=payload.conversation_id,
+            config=config,
+        )
+
         if idempotency_key:
-            return await self.tasks.create_idempotent(
+            task, created = await self.tasks.create_idempotent(
                 user_id=self.user_id,
                 objective=payload.objective,
                 conversation_id=payload.conversation_id,
                 config=config or None,
                 idempotency_key=idempotency_key,
+                idempotency_fingerprint=fingerprint,
+            )
+            if not created:
+                if task.idempotency_fingerprint != fingerprint:
+                    raise IdempotencyConflictError()
+                # 历史/既有任务不在此处补建 Run，避免隐式触发执行。
+                return task, False
+        else:
+            task = await self.tasks.create(
+                user_id=self.user_id,
+                objective=payload.objective,
+                conversation_id=payload.conversation_id,
+                config=config or None,
+            )
+            created = True
+
+        # Task → 首个 Run：同一事务；提交由调用方负责。
+        await self.runs.create_initial(task_id=task.id)
+
+        # USER Message 与 Task/Run 同事务；数据库唯一索引保证一个 Task 只有一条。
+        if payload.conversation_id is not None:
+            await self.messages.create_message(
+                conversation_id=payload.conversation_id,
+                role="user",
+                content=payload.objective,
+                content_type="text",
+                metadata={"task_id": str(task.id), "source": "task_creation"},
+                task_id=task.id,
             )
 
-        task = await self.tasks.create(
-            user_id=self.user_id,
-            objective=payload.objective,
-            conversation_id=payload.conversation_id,
-            config=config or None,
-        )
-        return task, True
+        return task, created
 
     async def list_page(
         self, *, status: str | None, page: int, page_size: int
@@ -83,10 +120,22 @@ class TaskService:
 
     async def cancel(self, task_id: uuid.UUID) -> Task:
         cancelled = await self.tasks.cancel_if_cancellable(task_id)
-        if cancelled is not None:
-            return cancelled
-        # 未更新成功：区分不存在与状态不允许
-        existing = await self.tasks.get_by_id(task_id)
-        if existing is None:
-            raise NotFoundError("Task not found")
-        raise InvalidStateError("Task cannot be cancelled in its current state")
+        if cancelled is None:
+            # 未更新成功：区分不存在与状态不允许
+            existing = await self.tasks.get_by_id(task_id)
+            if existing is None:
+                raise NotFoundError("Task not found")
+            raise InvalidStateError("Task cannot be cancelled in its current state")
+
+        run = await self.runs.cancel_active_for_task(task_id)
+        if run is not None:
+            # 用户侧取消事件在 Run 刚进入终态的同一事务中追加；
+            # 执行侧写入仍必须带 fence 且不得写终态 Run。
+            await self.events.append_run_event(
+                run_id=run.id,
+                event_type="run_cancelled",
+                event_source="system",
+                event_data={"reason": "user_cancelled"},
+                allow_terminal=True,
+            )
+        return cancelled

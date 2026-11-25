@@ -6,21 +6,20 @@
 
 ## 当前阶段
 
-**Phase 01 · Batch 01** — 工程基础设施与核心认证系统。
+**Phase 02 · Batch 01** — 运行时领域与 PostgreSQL Checkpointer 基础设施。
 
 本批次交付：
 
-- Monorepo 工程骨架（backend / frontend / deploy / docs / scripts）
-- Python 工程环境（uv + Ruff + mypy + pytest）
-- FastAPI 基础框架（配置、异常、统一响应、健康检查、结构化日志）
-- PostgreSQL + SQLAlchemy 2.x Async + Alembic
-- 核心数据表：users、refresh_sessions、tasks、execution_runs、task_events
-- 执行租约（execution_owner / lease_expires_at / heartbeat_at）+ 乐观锁（version）+ 原子事件序号
-- JWT 双 Token 认证（注册 / 登录 / 刷新轮换 / 登出 / 撤销 / token_version）
-- Vue 3 + Vite + TypeScript 前端骨架
-- Docker Compose 开发环境（PostgreSQL + Redis）
+- 运行时数据模型：execution_steps、tool_calls、tool_results、approvals
+- Task 创建时在同一事务创建首个 pending Run、USER Message；运行号与 thread_id 由服务端生成
+- 活动 Run 唯一、跨表归属组合外键、工具多次 attempt 历史、审批参数哈希绑定
+- 未知成本语义（`total_cost IS NULL` + `cost_status=unknown`），不伪造 0
+- LangGraph 官方 `AsyncPostgresSaver` + 独立 psycopg 池
+- 原子 Fence Checkpointer：租约校验与 `aput`/`aput_writes` 同连接同事务，并以 `execution_runs` 行锁串行化
+- Agent State 基础类型（无租约、无密钥、无连接对象）
+- 独立 `checkpoint_cli setup/check`；启动默认只校验、不执行 DDL
 
-**本批次不包含**：Agent Runtime、Tool Registry、Tool Calling、Milvus、Embedding、Checkpoint 恢复流程、千问接入。
+**本批次不包含**：Coordinator/执行循环、真实千问调用、Tool Registry、完整 Agent Graph、SSE、审批 API、Milvus/Embedding、Python 执行、多 Agent、独立 Worker、消息队列、前端页面。任务创建后仍保持 pending，不自动执行。
 
 ## 文档
 
@@ -35,6 +34,8 @@
 - [开发规范](docs/DEVELOPMENT.md)
 - [架构决策](docs/DECISIONS.md)
 - [架构审查](docs/ARCHITECTURE_REVIEW.md)
+- [Phase 02 设计](docs/PHASE_02_DESIGN.md)
+- [Phase 02 Batch 01 报告](docs/PHASE_02_BATCH_01_REPORT.md)
 
 ## 快速开始
 
@@ -42,16 +43,18 @@
 
 ```bash
 cd backend
-uv sync                      # 安装依赖（含 dev）
-cp ../.env.example ../.env   # 按需修改
-uv run alembic upgrade head  # 执行迁移
-uv run uvicorn app.main:app --reload
+uv sync --locked --extra dev   # 安装锁定依赖（含 dev）
+cp ../.env.example ../.env     # 按需修改
+uv run alembic upgrade head    # 业务表迁移
+uv run python -m app.agent.checkpoint_cli setup  # 初始化 LangGraph checkpoint 表
+uv run python -m app.run                       # Windows 本地开发（selector event loop）
+# Linux 生产/开发也可使用：uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 健康检查：
 
 - `GET /health/live` — 进程存活
-- `GET /health/ready` — 依赖就绪（PostgreSQL / Redis）
+- `GET /health/ready` — 依赖就绪（PostgreSQL / Redis / checkpoint schema）
 
 ### 前端
 
@@ -67,7 +70,7 @@ npm run dev
 docker compose -f deploy/docker-compose.yml up -d
 ```
 
-> 说明：本轮实施环境未提供 Docker 与 PostgreSQL 服务，相关验证与已知限制见 `docs/PHASE_01_BATCH_01_REPORT.md`。
+> 说明：开发环境的 PostgreSQL/Redis 由 Linux VM 提供；测试使用 pgserver 的真实 PostgreSQL 16。历史验证见 `docs/PHASE_01_BATCH_01_REPORT.md` 与本批次报告。
 
 ## 架构边界（v1 冻结）
 

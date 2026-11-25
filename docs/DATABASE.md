@@ -326,6 +326,7 @@ users 1───* conversations 1───* messages
 - CHECK (total_tokens >= 0)
 - CHECK (total_cost IS NULL OR total_cost >= 0)
 - CHECK (cost_status IN ('unknown', 'unpriced', 'estimated', 'actual'))
+- CHECK ((cost_status IN ('unknown', 'unpriced') AND total_cost IS NULL) OR (cost_status IN ('estimated', 'actual') AND total_cost IS NOT NULL))
 - CHECK (idempotency_fingerprint IS NULL OR length(idempotency_fingerprint) = 64)
 - UNIQUE (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL
 - FOREIGN KEY (conversation_id, user_id) REFERENCES conversations(id, user_id) ON DELETE SET NULL (conversation_id)

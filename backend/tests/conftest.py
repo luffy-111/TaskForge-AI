@@ -6,6 +6,7 @@ integration tests execute against a genuine PostgreSQL 16 instance.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import subprocess
@@ -27,8 +28,19 @@ from sqlalchemy.ext.asyncio import (
 
 from app.core.config import Settings
 
+# psycopg's async connections require the selector loop on Windows. This must
+# happen before pytest-asyncio creates the session event loop.
+if sys.platform == "win32":
+    _selector_policy = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
+    if _selector_policy is not None:
+        asyncio.set_event_loop_policy(_selector_policy())
+
 BACKEND_DIR = Path(__file__).resolve().parents[1]
-TABLES = "task_events, execution_runs, messages, tasks, conversations, refresh_sessions, users"
+TABLES = (
+    "approvals, tool_results, tool_calls, execution_steps, task_events, "
+    "execution_runs, messages, tasks, conversations, refresh_sessions, users"
+)
+CHECKPOINT_DATA_TABLES = "checkpoints, checkpoint_blobs, checkpoint_writes"
 
 TEST_SECRET = "test-secret-key-0123456789abcdef0123456789abcdef"
 
@@ -65,6 +77,24 @@ def migrated_db(pg_uri: str) -> str:
     return pg_uri
 
 
+@pytest.fixture(scope="session")
+def checkpoint_ready(migrated_db: str) -> str:
+    """Create LangGraph's checkpoint schema once via the real CLI."""
+    env = os.environ.copy()
+    env["DATABASE_URL"] = migrated_db
+    env["JWT_SECRET_KEY"] = TEST_SECRET
+    result = subprocess.run(
+        [sys.executable, "-m", "app.agent.checkpoint_cli", "setup"],
+        cwd=BACKEND_DIR,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"checkpoint setup failed:\n{result.stdout}\n{result.stderr}")
+    return migrated_db
+
+
 @pytest_asyncio.fixture
 async def engine(migrated_db: str) -> AsyncIterator[AsyncEngine]:
     eng = create_async_engine(migrated_db, pool_size=10, max_overflow=10)
@@ -75,12 +105,14 @@ async def engine(migrated_db: str) -> AsyncIterator[AsyncEngine]:
 
 
 @pytest_asyncio.fixture
-async def clean_db(engine: AsyncEngine) -> AsyncIterator[None]:
+async def clean_db(engine: AsyncEngine, checkpoint_ready: str) -> AsyncIterator[None]:
     """Truncate all application tables; used by DB-backed tests for isolation."""
     async with engine.begin() as conn:
         from sqlalchemy import text
 
         await conn.execute(text(f"TRUNCATE {TABLES} RESTART IDENTITY CASCADE"))
+        # checkpoint_migrations is intentionally preserved; data tables are cleared.
+        await conn.execute(text(f"TRUNCATE {CHECKPOINT_DATA_TABLES} CASCADE"))
     yield
 
 
@@ -109,7 +141,7 @@ def settings(migrated_db: str) -> Settings:
 
 @pytest_asyncio.fixture
 async def client(
-    migrated_db: str, settings: Settings, clean_db: None
+    migrated_db: str, settings: Settings, clean_db: None, checkpoint_ready: str
 ) -> AsyncIterator[AsyncClient]:
     from app.main import create_app
 

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 TaskStatus = Literal["pending", "running", "waiting_approval", "completed", "failed", "cancelled"]
+CostStatus = Literal["unknown", "unpriced", "estimated", "actual"]
 
 
 class TaskCreate(BaseModel):
@@ -54,7 +56,8 @@ class TaskDetail(BaseModel):
     status: TaskStatus
     final_answer: str | None
     total_tokens: int
-    total_cost: float
+    total_cost: Decimal | None
+    cost_status: CostStatus
     created_at: datetime
     started_at: datetime | None
     completed_at: datetime | None

@@ -39,6 +39,18 @@ async def readiness(request: Request) -> JSONResponse:
         checks["redis"] = "unavailable"
         healthy = False
 
+    checkpoints = request.app.state.checkpoints
+    if checkpoints.enabled:
+        try:
+            await checkpoints.check()
+            checks["checkpoint"] = "ok"
+        except Exception:  # noqa: BLE001
+            logger.exception("Checkpoint readiness check failed")
+            checks["checkpoint"] = "unavailable"
+            healthy = False
+    else:
+        checks["checkpoint"] = "disabled"
+
     if healthy:
         return JSONResponse(status_code=200, content=success({"status": "ready", "checks": checks}))
     return JSONResponse(

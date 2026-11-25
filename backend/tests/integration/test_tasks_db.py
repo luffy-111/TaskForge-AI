@@ -27,7 +27,7 @@ async def _create_user(session_factory: async_sessionmaker) -> uuid.UUID:
         return user.id
 
 
-async def test_create_task_pending_without_execution_run(
+async def test_create_task_creates_one_pending_execution_run(
     session_factory: async_sessionmaker,
 ) -> None:
     user_id = await _create_user(session_factory)
@@ -45,11 +45,14 @@ async def test_create_task_pending_without_execution_run(
         assert stored.status == "pending"
         assert stored.objective == "分析销售数据"
         assert stored.started_at is None and stored.completed_at is None
-        # 本批次不虚构执行实例
-        run_count = (
-            await session.execute(select(func.count()).select_from(ExecutionRun))
-        ).scalar_one()
-        assert run_count == 0
+        runs = (await session.execute(select(ExecutionRun))).scalars().all()
+        # Phase 02 Batch 01 creates the initial pending Run atomically with Task.
+        # It does not run the graph; execution starts only in later batches.
+        assert len(runs) == 1
+        assert runs[0].task_id == task_id
+        assert runs[0].status == "pending"
+        assert runs[0].run_number == 1
+        assert runs[0].thread_id == f"tf-{task_id}-{runs[0].id}"
 
 
 async def test_create_task_with_owned_conversation(

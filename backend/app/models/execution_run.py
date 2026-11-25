@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -34,10 +35,24 @@ class ExecutionRun(Base):
         CheckConstraint("lease_generation >= 0", name="ck_execution_runs_lease_generation"),
         CheckConstraint("last_event_sequence >= 0", name="ck_execution_runs_last_event_sequence"),
         UniqueConstraint("task_id", "run_number", name="uk_execution_runs_task_run_number"),
+        UniqueConstraint("id", "task_id", name="uk_execution_runs_id_task"),
         Index("uk_execution_runs_thread_id", "thread_id", unique=True),
         Index("idx_execution_runs_task_id", "task_id"),
         Index("idx_execution_runs_task_number", "task_id", "run_number"),
         Index("idx_execution_runs_status", "status"),
+        # 冻结状态机下，一个 Task 同时最多一个活动 Run。
+        Index(
+            "uk_execution_runs_active_task",
+            "task_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'running', 'waiting_approval')"),
+        ),
+        Index(
+            "idx_execution_runs_recovery",
+            "status",
+            "lease_expires_at",
+            postgresql_where=text("status IN ('pending', 'running', 'waiting_approval')"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)

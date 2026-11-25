@@ -26,10 +26,12 @@ class MessageRepository:
         token_count: int | None = None,
         metadata: dict[str, object] | None = None,
         created_at: datetime,
+        task_id: uuid.UUID | None = None,
     ) -> Message:
         message = Message(
             conversation_id=conversation_id,
             user_id=user_id,
+            task_id=task_id,
             role=role,
             content=content,
             content_type=content_type,

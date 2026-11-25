@@ -7,10 +7,10 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import LeaseConflictError, NotFoundError
+from app.core.exceptions import InvalidStateError, LeaseConflictError, NotFoundError
 from app.models.execution_run import ExecutionRun
 from app.models.task_event import TaskEvent
-from app.repositories.execution_run import LeaseFence
+from app.repositories.execution_run import TERMINAL_RUN_STATUSES, LeaseFence
 
 
 class TaskEventRepository:
@@ -25,6 +25,7 @@ class TaskEventRepository:
         event_source: str,
         event_data: dict[str, object] | None = None,
         fence: LeaseFence | None = None,
+        allow_terminal: bool = False,
     ) -> TaskEvent:
         """Allocate the next per-run sequence and append the event atomically.
 
@@ -43,6 +44,8 @@ class TaskEventRepository:
             run.execution_owner != fence.owner or run.lease_generation != fence.generation
         ):
             raise LeaseConflictError("Lease fence no longer valid")
+        if not allow_terminal and run.status in TERMINAL_RUN_STATUSES:
+            raise InvalidStateError("Cannot append execution events to a terminal run")
 
         run.last_event_sequence += 1
         sequence_number = run.last_event_sequence
