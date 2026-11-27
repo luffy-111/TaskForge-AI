@@ -64,7 +64,17 @@ class Settings(BaseSettings):
     max_user_concurrent: int = 3
     task_timeout_seconds: int = 1800
     lease_ttl_seconds: int = 60
-    lease_heartbeat_seconds: int = 15
+    lease_heartbeat_seconds: float = 15.0
+
+    # Batch 03-A Runtime 控制面。默认关闭：没有 ExecutionHandler 时，
+    # Coordinator 必须 fail-closed，绝不领取任务。
+    runtime_enabled: bool = Field(default=False, validation_alias="TASKFORGE_RUNTIME_ENABLED")
+    dispatcher_interval_seconds: float = Field(
+        default=1.0, gt=0, validation_alias="TASKFORGE_DISPATCHER_INTERVAL_SECONDS"
+    )
+    shutdown_timeout_seconds: float = Field(
+        default=30.0, gt=0, validation_alias="TASKFORGE_SHUTDOWN_TIMEOUT_SECONDS"
+    )
 
     # LangGraph PostgreSQL checkpointer. Namespaced to avoid shared-host clashes.
     checkpoint_enabled: bool = Field(default=True, validation_alias="TASKFORGE_CHECKPOINT_ENABLED")

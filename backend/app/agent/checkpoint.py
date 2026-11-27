@@ -256,8 +256,7 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
                             await conn.execute(
                                 """
                                 SELECT execution_owner, lease_generation, status, thread_id,
-                                       (lease_expires_at IS NOT NULL
-                                        AND lease_expires_at > now()) AS lease_valid
+                                       lease_expires_at
                                 FROM execution_runs
                                 WHERE id = %s
                                 FOR UPDATE
@@ -265,7 +264,14 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
                                 (self._run_id,),
                             )
                         ).fetchone()
-                        self._assert_fence_row(row)
+                        # FOR UPDATE 已获得行锁；锁后的 clock_timestamp() 才是
+                        # 有效的租约判断基准，事务开始时间 now() 可能早于锁等待。
+                        clock_row = await (
+                            await conn.execute("SELECT clock_timestamp() AS db_now")
+                        ).fetchone()
+                        if clock_row is None:
+                            raise CheckpointFenceError("Unable to sample database time")
+                        self._assert_fence_row(row, clock_row["db_now"])
                         if self._fence_hook is not None:
                             hook_result = self._fence_hook()
                             if asyncio.iscoroutine(hook_result):
@@ -278,7 +284,7 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
         except PoolTimeout as exc:
             raise CheckpointBusyError("Checkpoint connection pool timed out") from exc
 
-    def _assert_fence_row(self, row: dict[str, Any] | None) -> None:
+    def _assert_fence_row(self, row: dict[str, Any] | None, db_now: Any) -> None:
         if row is None:
             raise CheckpointFenceError("Execution run does not exist")
         if row["thread_id"] != self._thread_id:
@@ -289,7 +295,8 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
             raise CheckpointFenceError("Execution lease generation changed")
         if row["status"] not in {"running", "waiting_approval"}:
             raise CheckpointFenceError(f"Execution run is not active: {row['status']}")
-        if not row["lease_valid"]:
+        lease_expires_at = row["lease_expires_at"]
+        if lease_expires_at is None or lease_expires_at <= db_now:
             raise CheckpointFenceError("Execution lease has expired")
 
     # ---- fail-closed administrative / synchronous writes -------------------

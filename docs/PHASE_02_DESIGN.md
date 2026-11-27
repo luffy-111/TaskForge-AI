@@ -568,7 +568,7 @@ flowchart TD
 | `observation` | 解析工具结果、更新步骤 | `tool_results`、`tool_calls` 终态、`execution_steps` | `tool_call_completed/failed`、`step_completed` |
 | `verification` | 验证结果；预算检查 | 更新 verification 相关字段 | `step_completed` / `error_occurred` |
 | `replanning` | 调 Provider 生成新计划 | 旧步骤标记 skipped；新 plan_version | `plan_updated` |
-| 终态处理 | 写 Task/Run 终态、最终消息 | `tasks`、`execution_runs`、`messages` | `run_completed/failed/cancelled` |
+| 终态处理（图外 Runtime） | `finalize` 只生成答案；Runtime 在最后一次 checkpoint 后写 Task/Run 终态（Batch 03 不写最终消息） | `tasks`、`execution_runs` | `run_completed/failed/cancelled` |
 
 ### 8.5 为什么首版不用 ToolNode
 
@@ -1524,6 +1524,8 @@ Dispatcher 每轮除 pending 外，还执行：
 ```
 
 - 停机不强行把 Run 标记 failed/completed；保持 running/pending，由下次启动恢复。
+- **Batch 03 冻结决策 D05 覆盖本节步骤 4**：停机不得调用 `release_leases_by_owner`
+  提前释放仍可能被旧执行者使用的租约；租约由 TTL 自然过期，恢复扫描凭新 generation 接管。
 - 被取消的工具调用按 uncertain 处理，不盲目标 failed。
 - 与进程崩溃走同一恢复路径，不设计两套语义。
 
@@ -2049,7 +2051,7 @@ uv run pytest -q
 | 目标 | 单实例调度、有界并发、DB 租约/心跳、图节点、审批 interrupt/resume、取消、超时/预算、启动恢复、优雅停机 |
 | 涉及文件 | `app/agent/{coordinator,manager,graph,state,recovery,budget}.py`；`app/agent/nodes/*.py`；`app/services/run.py`；`app/repositories/execution_run.py`/`task_event.py` 扩展；`app/main.py`；测试 `tests/integration/test_{lease_recovery,approval_flow,cancel}.py`、`tests/agent/` |
 | Migration | 无（除非 Batch 01 表结构需修正，必须新迁移，不改历史） |
-| API | 可选：审批 GET/approve/reject（按 API.md） |
+| API | 无；Batch 03 只做 ApprovalService/interrupt/resume，审批 HTTP 留 Batch 04 |
 | 核心类 | `ExecutionCoordinator`、`ExecutionManager`、`AgentRuntime`、`CompiledGraphFactory`、`RecoveryService`、`ExecutionBudget`、`ApprovalService` |
 | 测试 | 两执行者竞争租约仅一成功；心跳过期接管；旧 fence 写入拒绝；checkpoint 恢复；中断后审批 approve/reject/expire；取消 pending/running/waiting；停机不断言终态；预算/超时；图节点幂等 |
 | 验收 | 单个 pending Run 能完整执行（Fake Provider）；崩溃模拟后从 checkpoint 恢复；不重复执行 completed 工具；waiting_approval 可恢复；无 Worker/MQ；Semaphore 文档明确非跨进程 |

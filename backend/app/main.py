@@ -13,6 +13,9 @@ from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
 
 from app.agent.checkpoint import CheckpointManager
+from app.agent.coordinator import ExecutionCoordinator
+from app.agent.errors import RuntimeNotConfiguredError
+from app.agent.manager import ExecutionHandler
 from app.api.health import router as health_router
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
@@ -26,7 +29,11 @@ from app.core.responses import failure
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    execution_handler: ExecutionHandler | None = None,
+) -> FastAPI:
     app_settings = settings or get_settings()
     configure_logging(app_settings.log_level)
 
@@ -37,19 +44,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db = Database(app_settings)
         app.state.redis = RedisClient(app_settings)
         app.state.checkpoints = CheckpointManager(app_settings)
+        app.state.coordinator = None
         try:
             await app.state.checkpoints.start()
+            if app_settings.runtime_enabled:
+                if execution_handler is None:
+                    raise RuntimeNotConfiguredError(
+                        "runtime_enabled requires an ExecutionHandler; refusing to start"
+                    )
+                coordinator = ExecutionCoordinator(
+                    settings=app_settings,
+                    session_factory=app.state.db.session_factory,
+                    handler=execution_handler,
+                )
+                await coordinator.start()
+                app.state.coordinator = coordinator
             logger.info(
                 "application_started",
                 extra={
                     "extra_fields": {
                         "environment": app_settings.environment,
                         "execution_mode": "single-instance/single-worker",
+                        "runtime_enabled": app_settings.runtime_enabled,
                     }
                 },
             )
             yield
         finally:
+            if app.state.coordinator is not None:
+                coordinator = app.state.coordinator
+                app.state.coordinator = None
+                report = await coordinator.stop()
+                if not report.clean:
+                    # 仍有 Handler 未确认退出或 Dispatcher 未停止时，不得关闭
+                    # 它可能仍在使用的 DB/Checkpointer 资源，也不得报告干净退出。
+                    logger.critical(
+                        "application_shutdown_incomplete",
+                        extra={
+                            "extra_fields": {
+                                "dispatcher_stopped": report.dispatcher_stopped,
+                                "unconfirmed_run_ids": sorted(
+                                    str(run_id) for run_id in report.unconfirmed_run_ids
+                                ),
+                            }
+                        },
+                    )
+                    raise RuntimeError(
+                        "Execution shutdown incomplete; refusing to close runtime resources"
+                    )
             await app.state.checkpoints.close()
             await app.state.redis.close()
             await app.state.db.dispose()

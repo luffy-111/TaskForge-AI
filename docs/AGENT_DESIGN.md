@@ -159,10 +159,9 @@ class ExecutionBudget(BaseModel):
     """执行预算"""
     max_tokens: int = 100000
     max_time_seconds: int = 1800
-    max_retries: int = 3
     max_replans: int = 3
     max_steps: int = 50        # 全局最大执行步数（P1-008）
-    max_llm_calls: int = 100   # 全局最大 LLM 调用次数（P1-008）
+    max_llm_calls: int = 30    # 全局最大 LLM 请求次数；含 Provider 重试（Batch 03 D01）
 
 
 # ============ LangGraph State ============
@@ -383,9 +382,16 @@ flowchart TD
 
 **工作流修正说明（P1-009）**：REPLANNING 之后必须经过 PLAN_VALIDATION 再进入 EXECUTION，禁止重规划结果绕过校验直接执行。所有节点入口均执行全局预算检查（见 2.2 节）。
 
+**Batch 03 校准（D09）**：`task_analysis` 合并入 `PLANNING`，由一次结构化规划完成目标理解、
+约束提取、信息整理与 DAG 生成；不设独立 analysis 节点。Batch 03 的节点与路由以
+`docs/PHASE_02_BATCH_03_DESIGN.md` 为准。
+
 ### 3.2 节点详细设计
 
 #### 3.2.1 TASK_ANALYSIS 节点
+
+> Batch 03 校准（D09）：该节点已合并入 PLANNING，以下内容保留为历史设计说明；
+> Batch 03 不单独发起 TASK_ANALYSIS LLM 调用。
 
 **职责**：分析用户任务，提取结构化信息
 
@@ -1404,8 +1410,8 @@ async def get_checkpointer() -> AsyncPostgresSaver:
   请求/响应适配，不执行工具、不修改 Task/Run 状态、不绕过预算、不访问业务数据库。
 - `app/providers/qwen.py` 的 `QwenProvider` 不内置 Base URL、鉴权 Header 或模型 ID；
   具体线上格式只能由已确认的 `ProtocolAdapter` 提供。
-- 当前 `_CONFIRMED_ADAPTERS` 为空，因此没有真实千问请求；`FakeProtocolAdapter` 使用
-  虚构测试协议，只证明适配与错误处理正确。
+- 已确认 `openai_compatible` Adapter 已实现并登记；真实千问 Tool Calling 已通过 Batch 02 验收。
+  `FakeProtocolAdapter` 仅用于虚构测试协议，不注册为生产 Adapter。
 - Token Usage 缺失时 `usage_reported=False` 且所有计数为 `None`；不得用 0 表示未知。
 - 认证失败、非法请求、能力不支持不重试；限流、超时、5xx 在 `max_retries` 有界预算内
   重试，重试可能产生 Token 费用。

@@ -19,6 +19,7 @@ from app.repositories.conversation import ConversationRepository
 from app.repositories.execution_run import ExecutionRunRepository
 from app.repositories.task import TaskRepository
 from app.repositories.task_event import TaskEventRepository
+from app.repositories.user import UserRepository
 from app.schemas.task import TaskCreate
 from app.services.message import MessageService
 
@@ -38,6 +39,7 @@ class TaskService:
         self.session = session
         self.user_id = user_id
         self.tasks = TaskRepository(session, user_id)
+        self.users = UserRepository(session)
         self.conversations = ConversationRepository(session, user_id)
         self.runs = ExecutionRunRepository(session, user_id)
         self.events = TaskEventRepository(session)
@@ -49,6 +51,10 @@ class TaskService:
             if conversation is None:
                 raise NotFoundError("Conversation not found")
 
+        # 与 Dispatcher 的 claim_next_pending 共用同一用户行锁，避免
+        # “先 COUNT 再写入”被并发请求绕过。
+        if not await self.users.lock_user(self.user_id):
+            raise NotFoundError("User not found")
         if await self.tasks.count_executing(self.user_id) >= MAX_EXECUTING_TASKS:
             raise TaskConcurrencyLimitError()
 

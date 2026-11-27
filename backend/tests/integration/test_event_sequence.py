@@ -6,10 +6,11 @@ import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import asyncpg
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from app.core.exceptions import LeaseConflictError
 from app.models.execution_run import ExecutionRun
@@ -136,3 +137,82 @@ async def test_stale_fence_cannot_append_events(
         )
         await session.commit()
         assert event.sequence_number == 1
+
+
+async def _wait_until_row_lock_waiter(engine: AsyncEngine) -> None:
+    for _ in range(500):
+        async with engine.connect() as conn:
+            pid = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT pid FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND wait_event_type = 'Lock'
+                          AND pid <> pg_backend_pid()
+                        LIMIT 1
+                        """
+                    )
+                )
+            ).scalar_one_or_none()
+        if pid is not None:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("event append did not block on the execution run row lock")
+
+
+async def test_event_fence_uses_time_after_row_lock(
+    session_factory: async_sessionmaker,
+    engine: AsyncEngine,
+    migrated_db: str,
+) -> None:
+    """事件写入在行锁等待中跨过租约过期，必须拒绝。"""
+    run_id = await _seed_run(session_factory)
+    async with session_factory() as session:
+        fence = await ExecutionRunRepository(session).acquire_lease(
+            run_id, owner="A", ttl_seconds=60
+        )
+        assert fence is not None
+        await session.commit()
+
+    admin = await asyncpg.connect(migrated_db.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await admin.execute("BEGIN")
+        await admin.execute("SELECT id FROM execution_runs WHERE id = $1 FOR UPDATE", run_id)
+
+        async def append() -> None:
+            async with session_factory() as session:
+                await TaskEventRepository(session).append_run_event(
+                    run_id=run_id,
+                    event_type="run_started",
+                    event_source="runtime",
+                    fence=fence,
+                )
+                await session.commit()
+
+        append_task = asyncio.create_task(append())
+        await _wait_until_row_lock_waiter(engine)
+        await admin.execute(
+            "UPDATE execution_runs "
+            "SET lease_expires_at = clock_timestamp() + interval '0.05 seconds' "
+            "WHERE id = $1",
+            run_id,
+        )
+        for _ in range(500):
+            if await admin.fetchval(
+                "SELECT clock_timestamp() > lease_expires_at FROM execution_runs WHERE id = $1",
+                run_id,
+            ):
+                break
+            await asyncio.sleep(0.005)
+        else:
+            raise AssertionError("lease did not expire while event append was blocked")
+        await admin.execute("COMMIT")
+        with pytest.raises(LeaseConflictError):
+            await asyncio.wait_for(append_task, timeout=10)
+    finally:
+        await admin.close()
+
+    async with session_factory() as session:
+        events = await TaskEventRepository(session).list_for_run(run_id)
+    assert events == []

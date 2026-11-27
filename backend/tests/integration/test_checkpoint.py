@@ -364,6 +364,69 @@ async def test_takeover_first_then_old_writer_rejected(
         await saver.aput(_config(thread_id), _checkpoint(1), {"source": "loop", "step": 0}, {})
 
 
+async def _wait_until_any_row_lock_waiter(engine: AsyncEngine) -> None:
+    for _ in range(500):
+        async with engine.connect() as conn:
+            pid = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT pid FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND wait_event_type = 'Lock'
+                          AND pid <> pg_backend_pid()
+                        LIMIT 1
+                        """
+                    )
+                )
+            ).scalar_one_or_none()
+        if pid is not None:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("checkpoint write did not block on the execution run row lock")
+
+
+async def test_fence_rechecks_lease_after_waiting_for_row_lock(
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine,
+    migrated_db: str,
+) -> None:
+    """Checkpoint 事务在行锁等待中跨过租约过期，必须拒绝写入。"""
+    run_id, thread_id, fence = await _create_run(session_factory)
+    saver = checkpoint_manager.fenced(run_id=run_id, thread_id=thread_id, fence=fence)
+    admin = await asyncpg.connect(migrated_db.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await admin.execute("BEGIN")
+        await admin.execute("SELECT id FROM execution_runs WHERE id = $1 FOR UPDATE", run_id)
+        write_task = asyncio.create_task(
+            saver.aput(_config(thread_id), _checkpoint(21), {"source": "loop", "step": 0}, {})
+        )
+        await _wait_until_any_row_lock_waiter(engine)
+        await admin.execute(
+            "UPDATE execution_runs "
+            "SET lease_expires_at = clock_timestamp() + interval '0.05 seconds' "
+            "WHERE id = $1",
+            run_id,
+        )
+        for _ in range(500):
+            if await admin.fetchval(
+                "SELECT clock_timestamp() > lease_expires_at FROM execution_runs WHERE id = $1",
+                run_id,
+            ):
+                break
+            await asyncio.sleep(0.005)
+        else:
+            raise AssertionError("lease did not expire while checkpoint write was blocked")
+        await admin.execute("COMMIT")
+        with pytest.raises(CheckpointFenceError, match="expired"):
+            await asyncio.wait_for(write_task, timeout=10)
+    finally:
+        await admin.close()
+
+    assert await _count(engine, "checkpoints", thread_id) == 0
+
+
 async def _wait_until_lock_waiting(engine: AsyncEngine, pid: int) -> None:
     for _ in range(500):
         async with engine.connect() as conn:

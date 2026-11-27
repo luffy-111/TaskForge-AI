@@ -591,11 +591,7 @@ class ToolExecutionService:
         fence: LeaseFence,
     ) -> ExecutionRun:
         stmt = (
-            select(
-                ExecutionRun,
-                Task.user_id,
-                (ExecutionRun.lease_expires_at > func.now()).label("lease_valid"),
-            )
+            select(ExecutionRun, Task.user_id)
             .join(Task, Task.id == ExecutionRun.task_id)
             .where(ExecutionRun.id == context.run_id)
             .with_for_update(of=ExecutionRun)
@@ -605,7 +601,6 @@ class ToolExecutionService:
             raise NotFoundError("Execution run not found")
         run: ExecutionRun = row[0]
         task_user_id: uuid.UUID = row[1]
-        lease_valid = row[2]
         # 归属由数据库 JOIN 校验，不信任客户端提供 user_id。
         if run.task_id != context.task_id or task_user_id != context.user_id:
             raise NotFoundError("Execution run not found")
@@ -613,7 +608,9 @@ class ToolExecutionService:
             raise LeaseConflictError("Lease fence no longer valid")
         if run.status not in EXECUTABLE_RUN_STATUSES:
             raise InvalidStateError("Run is not executable (terminal or not started)")
-        if lease_valid is not True:
+        # 行锁已经获取；必须使用锁后的数据库时间判断租约是否过期。
+        db_now = await self._db_now(session)
+        if run.lease_expires_at is None or run.lease_expires_at <= db_now:
             raise LeaseConflictError("Execution lease has expired")
         return run
 
@@ -1103,8 +1100,8 @@ class ToolExecutionService:
         ).scalar_one_or_none()
 
     async def _db_now(self, session: AsyncSession) -> datetime:
-        """使用数据库时间，避免应用节点时钟漂移影响租约与超时判断。"""
-        return (await session.execute(select(func.now()))).scalar_one()
+        """使用数据库真实当前时间，避免事务开始时间/应用时钟漂移影响租约与超时判断。"""
+        return cast(datetime, (await session.execute(select(func.clock_timestamp()))).scalar_one())
 
     @staticmethod
     def _status_for_outcome(outcome: ToolOutcome) -> str:

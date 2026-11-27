@@ -754,7 +754,7 @@ class TokenTracker:
 **设计约束（审查修订）**：
 - 并发控制**只由 Semaphore 负责**，`running_tasks` 字典仅用于取消跟踪，不再做数量预检（避免检查-创建竞争）。
 - 每个执行必须先在数据库**获取执行所有权（租约）**后才能运行，内存状态不作为所有权依据。
-- 提交策略明确为**超限拒绝**：信号量已满时返回并发超限错误，由调用方决定是否稍后重试；不在进程内做无限排队。
+- 提交策略（Batch 03 校准）：Dispatcher 在 Semaphore 槽位可用后领取 pending Run；不因本地槽位暂满而拒绝已持久化的 Run。Semaphore 只约束本进程，不是数据库所有权。
 
 ```python
 class ExecutionManager:
@@ -888,6 +888,9 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 **停机语义说明**：
 - 优雅停机与进程崩溃走**同一套恢复路径**（租约过期 + 启动检查），不区分对待。
 - 停机时被取消的工具调用按 P0-003 的模糊结果策略处理，不盲目重试。
+- **Batch 03 冻结决策 D05 覆盖上文示例中的 `release_leases_by_owner`**：停机不提前释放
+  仍可能被旧执行者使用的租约；Run 保持非终态，租约 TTL 过期后由恢复扫描接管。
+  任何实现都不得把停机路径写成按 owner 批量释放租约。
 
 #### 5.2.2 有界并发控制
 
@@ -900,8 +903,8 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 | tool_timeout | 60 | 单工具调用超时时间（秒） |
 
 **并发控制实现**：
-- 全局并发：asyncio.Semaphore
-- 用户并发：数据库查询 + Redis 计数
+- 全局并发：asyncio.Semaphore（仅本进程）
+- 用户并发：PostgreSQL 用户行锁 + 活动 Run/Task 计数原子准入（Batch 03）；Redis 只做缓存/健康检查，不参与执行权判定
 - 任务超时：asyncio.wait_for
 - 工具超时：httpx timeout + asyncio.wait_for
 

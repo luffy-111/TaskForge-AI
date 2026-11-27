@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import asyncpg
 import pytest
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import select, text, update
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.exceptions import InvalidStateError, LeaseConflictError, NotFoundError
 from app.core.idempotency import build_tool_idempotency_key, build_tool_request_hash
@@ -789,6 +790,68 @@ async def test_expired_lease_rejects_result_write(
             context=_context(fixture),
             fence=fixture.fence,
         )
+
+
+async def _wait_until_row_lock_waiter(engine: AsyncEngine) -> None:
+    for _ in range(500):
+        async with engine.connect() as conn:
+            pid = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT pid FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND wait_event_type = 'Lock'
+                          AND pid <> pg_backend_pid()
+                        LIMIT 1
+                        """
+                    )
+                )
+            ).scalar_one_or_none()
+        if pid is not None:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("tool execution did not block on the execution run row lock")
+
+
+async def test_tool_lock_uses_time_after_row_lock(
+    session_factory: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine,
+    migrated_db: str,
+) -> None:
+    """工具执行的事务若在行锁上等待并跨过租约过期，必须拒绝继续执行。"""
+    fixture = await _create_run(session_factory)
+    service = _service(session_factory)
+    admin = await asyncpg.connect(migrated_db.replace("postgresql+asyncpg://", "postgresql://", 1))
+    try:
+        await admin.execute("BEGIN")
+        await admin.execute(
+            "SELECT id FROM execution_runs WHERE id = $1 FOR UPDATE", fixture.run_id
+        )
+        begin_task = asyncio.create_task(
+            service.begin_call(_provider_call(), context=_context(fixture), fence=fixture.fence)
+        )
+        await _wait_until_row_lock_waiter(engine)
+        await admin.execute(
+            "UPDATE execution_runs "
+            "SET lease_expires_at = clock_timestamp() + interval '0.05 seconds' "
+            "WHERE id = $1",
+            fixture.run_id,
+        )
+        for _ in range(500):
+            if await admin.fetchval(
+                "SELECT clock_timestamp() > lease_expires_at FROM execution_runs WHERE id = $1",
+                fixture.run_id,
+            ):
+                break
+            await asyncio.sleep(0.005)
+        else:
+            raise AssertionError("lease did not expire while tool execution was blocked")
+        await admin.execute("COMMIT")
+        with pytest.raises(LeaseConflictError):
+            await asyncio.wait_for(begin_task, timeout=10)
+    finally:
+        await admin.close()
 
 
 async def test_run_identity_mismatch_is_not_found(

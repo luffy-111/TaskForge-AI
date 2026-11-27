@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import InvalidStateError, LeaseConflictError, NotFoundError
@@ -44,6 +44,11 @@ class TaskEventRepository:
             run.execution_owner != fence.owner or run.lease_generation != fence.generation
         ):
             raise LeaseConflictError("Lease fence no longer valid")
+        if fence is not None:
+            # 行锁已经获取；必须使用锁后的数据库时间，事务开始时间 now() 不可靠。
+            db_now = (await self.session.execute(select(func.clock_timestamp()))).scalar_one()
+            if run.lease_expires_at is None or run.lease_expires_at <= db_now:
+                raise LeaseConflictError("Execution lease has expired")
         if not allow_terminal and run.status in TERMINAL_RUN_STATUSES:
             raise InvalidStateError("Cannot append execution events to a terminal run")
 

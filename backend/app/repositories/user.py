@@ -27,6 +27,17 @@ class UserRepository:
         )
         return result.scalar_one_or_none()
 
+    async def lock_user(self, user_id: uuid.UUID) -> bool:
+        """为并发准入锁定用户行；用户不存在时返回 False。
+
+        任务创建与 Dispatcher 准入必须在同一用户行上串行化，否则两边都可能
+        在 COUNT 之后继续写入，导致超出用户级并发上限。
+        """
+        result = await self.session.execute(
+            select(User.id).where(User.id == user_id, User.deleted_at.is_(None)).with_for_update()
+        )
+        return result.scalar_one_or_none() is not None
+
     async def create(
         self,
         *,

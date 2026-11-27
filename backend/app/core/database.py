@@ -36,6 +36,11 @@ class Database:
     def engine(self) -> AsyncEngine:
         return self._engine
 
+    @property
+    def session_factory(self) -> async_sessionmaker[AsyncSession]:
+        """供后台 Runtime 组件共用的会话工厂。"""
+        return self._session_factory
+
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
         """Transactional session scope. Callers decide commit points via get_db."""
