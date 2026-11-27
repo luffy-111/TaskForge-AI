@@ -1393,3 +1393,61 @@ async def get_checkpointer() -> AsyncPostgresSaver:
 - SECURITY.md - 安全设计
 - DEVELOPMENT.md - 开发规范
 - DECISIONS.md - 架构决策记录
+
+---
+
+## 十、Batch 02 实现校准（2026-11-27）
+
+### 10.1 Provider 边界
+
+- `app/providers/base.py` 定义 `BaseProvider` 与 `ProtocolAdapter`；Provider 只做模型
+  请求/响应适配，不执行工具、不修改 Task/Run 状态、不绕过预算、不访问业务数据库。
+- `app/providers/qwen.py` 的 `QwenProvider` 不内置 Base URL、鉴权 Header 或模型 ID；
+  具体线上格式只能由已确认的 `ProtocolAdapter` 提供。
+- 当前 `_CONFIRMED_ADAPTERS` 为空，因此没有真实千问请求；`FakeProtocolAdapter` 使用
+  虚构测试协议，只证明适配与错误处理正确。
+- Token Usage 缺失时 `usage_reported=False` 且所有计数为 `None`；不得用 0 表示未知。
+- 认证失败、非法请求、能力不支持不重试；限流、超时、5xx 在 `max_retries` 有界预算内
+  重试，重试可能产生 Token 费用。
+
+### 10.2 工具契约
+
+| 工具 | 参数 | 风险 | 审批 | 幂等 | 外部副作用 | 超时 | 重试上限 |
+|---|---|---|---|---|---|---|---|
+| `calculator` | `expression: str`（≤256） | low | 否 | 是 | 否 | 2s | 3 |
+| `get_current_time` | `timezone: str = "UTC"` | low | 否 | 是 | 否 | 2s | 3 |
+
+本轮 `ToolExecutionPolicy.allow_external_side_effects=False`：任何声明
+`has_external_side_effects=true` 的工具一律拒绝执行，即使风险等级为 low。
+
+- 工具能力快照在注册时冻结；模型参数使用 `extra="forbid"`，无法覆盖 `risk_level`、
+  `requires_approval`、`supports_idempotency` 或 `timeout_seconds`。
+- `calculator` 仅解析 AST 白名单：数字常量、`+ - * / // % **`、一元正负号、括号；
+  拒绝名称、属性、下标、函数调用、导入、字符串、布尔、比较、推导式与任意代码执行。
+  限制表达式长度 256、AST 节点 100、深度 20、指数绝对值 100、数值绝对值 1e12；
+  拒绝除零、非有限结果与超大结果。整数运算精确，浮点运算为 IEEE-754 double，
+  不宣称财务级精确计算。
+- `get_current_time` 使用 `zoneinfo`，支持 UTC 与有效 IANA 时区，返回带明确偏移的
+  ISO 8601；拒绝绝对路径与路径穿越。Clock 可注入以保证测试确定性。该工具
+  `supports_idempotency=true` 表示可安全重复调用，不代表返回值恒定；已持久化成功的
+  逻辑调用必须复用原结果，不能无条件重新取当前时间。
+
+### 10.3 工具执行与持久化
+
+1. `begin_call` 在行锁下校验 Run 归属、活动状态、租约有效期与
+   `(execution_owner, lease_generation)`，创建或认领 `tool_calls`，写
+   `tool_call_started` 事件后提交。
+2. 工具在事务之外执行，受 `asyncio.timeout` 约束；超时归类为 `uncertain`。
+3. `complete_call` 重新校验同一 fence，写入一次物理 attempt 的 `tool_results`，
+   更新 `tool_calls` 终态并追加事件，提交。
+4. 幂等键由 Run + 逻辑步骤 + 工具名 + 规范化参数生成；参数变化生成不同键与
+   `request_hash`。若逻辑调用或幂等键命中不同 `request_hash`，抛出冲突，禁止复用。
+5. 已成功的逻辑调用直接返回持久化结果；失败的调用默认返回缓存失败，只有显式
+   `retry_failed=True` 且幂等、重试预算未耗尽时才认领新 attempt。
+6. `uncertain` 与 `failed` 严格区分；独立 attempt 行保留历史，后一次不覆盖前一次。
+7. 旧 generation 的 running 调用由接管者标记为 `uncertain`（`lease_taken_over`），
+   旧执行者的结果写入因 fence 失败而被拒绝。
+8. 未注册工具、非法参数、需要审批的工具、被策略禁止的风险等级均不执行；写入
+   `failed` 审计与 `tool_call_rejected` 事件。本轮没有审批链路，绝不允许模拟审批成功。
+9. 模型返回的 `tool_call_id` 只在单次响应内有效；逻辑调用 ID 由 Run、模型轮次、
+   调用位置与模型 ID 派生，不作为跨 Run 全局标识。

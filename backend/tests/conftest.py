@@ -131,7 +131,7 @@ def make_settings(db_url: str, **overrides: object) -> Settings:
         "debug": False,
     }
     base.update(overrides)
-    return Settings(**base)  # type: ignore[arg-type]
+    return Settings(_env_file=None, **base)  # type: ignore[arg-type]
 
 
 @pytest.fixture

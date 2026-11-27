@@ -93,19 +93,23 @@ task-forge-ai/
 │   │   │   └── memory/
 │   │   │       └── __init__.py
 │   │   │
-│   │   ├── tools/              # 工具层
+│   │   ├── tools/              # 工具层（Batch 02）
 │   │   │   ├── __init__.py
 │   │   │   ├── base.py
 │   │   │   ├── registry.py
-│   │   │   ├── file_tool.py
-│   │   │   ├── http_tool.py
-│   │   │   └── ...
+│   │   │   ├── schemas.py
+│   │   │   ├── exceptions.py
+│   │   │   ├── calculator.py
+│   │   │   └── current_time.py
 │   │   │
-│   │   ├── providers/          # 模型 Provider
+│   │   ├── providers/          # 模型 Provider（Batch 02）
 │   │   │   ├── __init__.py
 │   │   │   ├── base.py
+│   │   │   ├── schemas.py
+│   │   │   ├── exceptions.py
 │   │   │   ├── factory.py
-│   │   │   └── qwen.py
+│   │   │   ├── qwen.py
+│   │   │   └── fake.py
 │   │   │
 │   │   ├── storage/            # 存储
 │   │   │   ├── __init__.py
@@ -127,6 +131,9 @@ task-forge-ai/
 │   │   ├── integration/
 │   │   ├── api/
 │   │   └── agent/
+│   │
+│   ├── scripts/                # 显式 opt-in 验证脚本
+│   │   └── verify_qwen_tool_calling.py
 │   │
 │   ├── pyproject.toml
 │   ├── alembic.ini
@@ -521,6 +528,33 @@ uv run python -m app.agent.checkpoint_cli check   # 只读校验
 3. Windows TCP：`Test-NetConnection 192.168.82.100 -Port 5432/6383`。
 4. 应用认证：`uv run alembic upgrade head` 成功。
 5. 运行时：`GET /health/ready` 返回 `postgres: ok` 与 `redis: ok`。
+
+**Qwen Provider 配置（Batch 02-D，已确认协议）**：
+
+- 所有变量使用 `TASKFORGE_QWEN_*` 专属命名空间，不读取其他项目的 `OPENAI_API_KEY`、
+  `DASHSCOPE_API_KEY` 或 `ANTHROPIC_*`。
+- 已确认接入：
+  - `TASKFORGE_QWEN_API_PROTOCOL=openai_compatible`
+  - `TASKFORGE_QWEN_BASE_URL=https://maas.qianwenaiapi.com/compatible-mode/v1`
+  - `TASKFORGE_QWEN_CHAT_PATH=/chat/completions`
+  - `TASKFORGE_QWEN_MODEL=qwen3.7-plus`
+  - `TASKFORGE_QWEN_TOOL_MODEL=qwen3.7-plus`
+  - `TASKFORGE_QWEN_TOOL_CALLING=true`
+  - `TASKFORGE_QWEN_PARALLEL_TOOL_CALLS=false`
+- 默认 `TASKFORGE_QWEN_ENABLED=false`。本地填写真实
+  `TASKFORGE_QWEN_API_KEY` 后，再将 `TASKFORGE_QWEN_ENABLED=true` 与
+  `TASKFORGE_QWEN_INTEGRATION_TEST_ENABLED=true`，即可执行真实验证。
+- 真实请求只允许发往上述已确认官方端点；HTTP 客户端默认不跟随重定向，避免凭据
+  转发。API Key 只从 `TASKFORGE_QWEN_API_KEY` 读取，不写入日志、异常或数据库。
+- 真实模型验证默认关闭；普通 pytest 不访问外网、不消耗模型余额。
+
+**工具层约定（Batch 02）**：
+
+- Provider 只负责模型调用；工具执行、持久化、幂等与 fencing 在
+  `app/services/tool_execution.py`。
+- 新增工具只需实现 `BaseTool` 并注册到 `ToolRegistry`，不修改 Provider 核心。
+- 工具风险等级、审批要求、超时、幂等能力与外部副作用声明由服务端
+  `ToolDefinition` 冻结定义，模型参数中的同名字段会被 `extra="forbid"` 拒绝。
 
 ---
 

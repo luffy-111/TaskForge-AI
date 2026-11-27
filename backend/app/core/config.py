@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from urllib.parse import urlparse
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_SECRET = "change-me-please-use-a-long-random-secret"
@@ -88,6 +89,77 @@ class Settings(BaseSettings):
     checkpoint_retention_days: int = Field(
         default=30, validation_alias="TASKFORGE_CHECKPOINT_RETENTION_DAYS"
     )
+
+    # 千问运行时 Provider。这里没有任何真实默认值：平台协议、端点、模型 ID 与
+    # 凭据都必须显式提供。默认关闭；未配置时绝不假装模型可用。
+    qwen_enabled: bool = Field(default=False, validation_alias="TASKFORGE_QWEN_ENABLED")
+    qwen_api_protocol: str = Field(default="", validation_alias="TASKFORGE_QWEN_API_PROTOCOL")
+    qwen_base_url: str = Field(default="", validation_alias="TASKFORGE_QWEN_BASE_URL")
+    qwen_chat_path: str = Field(default="", validation_alias="TASKFORGE_QWEN_CHAT_PATH")
+    qwen_api_key: SecretStr = Field(
+        default=SecretStr(""), validation_alias="TASKFORGE_QWEN_API_KEY"
+    )
+    qwen_model: str = Field(default="", validation_alias="TASKFORGE_QWEN_MODEL")
+    qwen_tool_model: str = Field(default="", validation_alias="TASKFORGE_QWEN_TOOL_MODEL")
+    # None 表示“尚未确认”，绝不能被默认视为 True。
+    qwen_tool_calling: bool | None = Field(
+        default=None, validation_alias="TASKFORGE_QWEN_TOOL_CALLING"
+    )
+    qwen_parallel_tool_calls: bool = Field(
+        default=False, validation_alias="TASKFORGE_QWEN_PARALLEL_TOOL_CALLS"
+    )
+    qwen_timeout_seconds: float = Field(
+        default=60.0, validation_alias="TASKFORGE_QWEN_TIMEOUT_SECONDS"
+    )
+    qwen_max_retries: int = Field(default=3, validation_alias="TASKFORGE_QWEN_MAX_RETRIES")
+    qwen_max_output_tokens: int = Field(
+        default=4096, validation_alias="TASKFORGE_QWEN_MAX_OUTPUT_TOKENS"
+    )
+    # 真实模型调用必须显式开启，默认测试绝不执行。
+    qwen_integration_test_enabled: bool = Field(
+        default=False, validation_alias="TASKFORGE_QWEN_INTEGRATION_TEST_ENABLED"
+    )
+
+    @model_validator(mode="after")
+    def _validate_qwen_settings(self) -> Settings:
+        if self.qwen_timeout_seconds <= 0:
+            raise ValueError("qwen_timeout_seconds must be > 0")
+        if self.qwen_max_retries < 0 or self.qwen_max_retries > 10:
+            raise ValueError("qwen_max_retries must be between 0 and 10")
+        if self.qwen_max_output_tokens <= 0:
+            raise ValueError("qwen_max_output_tokens must be > 0")
+        if self.qwen_integration_test_enabled and not self.qwen_enabled:
+            raise ValueError("qwen_integration_test_enabled requires qwen_enabled=true")
+        if self.qwen_parallel_tool_calls and self.qwen_tool_calling is not True:
+            raise ValueError("qwen_parallel_tool_calls requires confirmed qwen_tool_calling=true")
+        if self.qwen_enabled:
+            missing: list[str] = []
+            if not self.qwen_api_protocol.strip():
+                missing.append("TASKFORGE_QWEN_API_PROTOCOL")
+            if not self.qwen_base_url.strip():
+                missing.append("TASKFORGE_QWEN_BASE_URL")
+            if not self.qwen_chat_path.strip():
+                missing.append("TASKFORGE_QWEN_CHAT_PATH")
+            if not self.qwen_api_key.get_secret_value():
+                missing.append("TASKFORGE_QWEN_API_KEY")
+            if not self.qwen_model.strip():
+                missing.append("TASKFORGE_QWEN_MODEL")
+            if self.qwen_tool_calling is None:
+                missing.append("TASKFORGE_QWEN_TOOL_CALLING")
+            if missing:
+                raise ValueError(
+                    "qwen provider enabled but required settings are missing: " + ", ".join(missing)
+                )
+            self._validate_base_url(self.qwen_base_url)
+        return self
+
+    @staticmethod
+    def _validate_base_url(value: str) -> None:
+        parsed = urlparse(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("qwen_base_url must be an absolute http(s) URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("qwen_base_url must not embed credentials")
 
     @model_validator(mode="after")
     def _validate_checkpoint_settings(self) -> Settings:

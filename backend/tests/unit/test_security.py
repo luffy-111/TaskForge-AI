@@ -24,7 +24,7 @@ SECRET = "unit-test-secret-0123456789abcdef0123456789abcdef"
 def _settings(**overrides: object) -> Settings:
     base: dict[str, object] = {"jwt_secret_key": SECRET, "environment": "test"}
     base.update(overrides)
-    return Settings(**base)  # type: ignore[arg-type]
+    return Settings(_env_file=None, **base)  # type: ignore[arg-type]
 
 
 def test_password_hash_roundtrip() -> None:

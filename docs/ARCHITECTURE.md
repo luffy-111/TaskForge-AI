@@ -1273,3 +1273,47 @@ Phase 4: 分布式执行 + 服务网格
 - SECURITY.md - 安全设计
 - DEVELOPMENT.md - 开发规范
 - DECISIONS.md - 架构决策记录
+
+---
+
+## 八、Batch 02 实现补充（2026-11-27）
+
+### 8.1 Provider 分层
+
+```text
+app/providers/
+├── schemas.py       # Provider 中立请求/响应/ToolCall/Usage
+├── exceptions.py    # 错误分类、可重试性与凭据脱敏
+├── base.py          # BaseProvider + ProtocolAdapter
+├── openai_compatible.py  # 已确认的千问 OpenAI Compatible Adapter
+├── qwen.py          # QwenProvider（传输/重试/校验，无内置协议默认值）
+├── factory.py       # 配置诊断与受控 Adapter 注册
+└── fake.py          # 虚构测试协议 + 脚本化 HTTP + 进程内 FakeProvider
+```
+
+- `BaseProvider` 只做模型调用；不执行工具、不修改 Task/Run、不访问业务数据库。
+- `ProtocolAdapter` 是唯一了解平台线上格式的组件。`openai_compatible` 已按确认的
+  千问协议实现并登记；其他未确认协议仍然关闭式失败，`FakeProtocolAdapter` 不登记为
+  生产协议。
+- `QwenProvider` 的端点、鉴权头、模型与能力全部由配置/Adapter 提供；默认连接超时、
+  请求超时、最多 10 次重试、指数退避，并尊重平台返回的 `Retry-After`（受最大退避
+  上限约束）。默认 HTTP 客户端不跟随重定向。
+- 认证失败、非法请求、能力不支持不重试；限流、超时、5xx 可重试，但受有界预算约束。
+
+### 8.2 工具层与执行服务
+
+```text
+app/tools/            # 契约、白名单、Calculator、Current Time
+app/services/tool_execution.py
+                      # 调用开始事务 → 工具执行 → 结果事务
+```
+
+- 工具执行服务复用 Batch 01 的 `tool_calls`、`tool_results`、`task_events`、
+  `execution_runs.lease_generation`，不新增表或 Migration。
+- 执行流程：身份/归属校验 → 租约与 fence 校验 → Registry 查找 → 参数 Schema 校验
+  → 风险/审批策略 → 幂等查询 → 调用开始提交 → 执行 → 结果提交。
+- 工具执行不持有数据库事务；结果写入与事件、调用终态在同一短事务中原子提交。
+- 旧 generation 的 running 调用由接管者标记为 uncertain；旧执行者的写入被 fence
+  拒绝。系统仍只承诺 at-least-once 调度 + 幂等去重，不承诺外部工具副作用
+  exactly-once。
+- 本批次未实现 Coordinator、完整 Agent Graph、审批 API、SSE、恢复扫描或心跳。

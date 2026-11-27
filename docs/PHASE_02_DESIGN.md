@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.1.0 |
-| 状态 | 设计完成；Batch 01 设计校准已纳入，等待实施验证 |
-| 日期 | 2026-11-25 |
+| 文档版本 | v1.2.0 |
+| 状态 | Batch 01、Batch 02 基础实现已完成；真实千问适配等待平台配置确认 |
+| 日期 | 2026-11-27 |
 | 范围 | Agent Runtime、ExecutionRun、LangGraph + PostgreSQL Checkpointer、千问 Provider、工具调用、进程内调度、恢复、事件与 SSE |
-| 本轮性质 | v1.0.0 为设计；v1.1.0 依据 Phase 02 Batch 01 的原子 fencing/成本/历史数据要求校准。仍未接入真实千问 |
+| 本轮性质 | v1.0.0 为设计；v1.1.0 依据 Batch 01 校准原子 fencing/成本/历史数据；v1.2.0 记录 Batch 02 Provider、Tool Registry 与工具执行持久化的实际落地及千问硬门槛 |
 
 ---
 
@@ -1361,7 +1361,8 @@ QwenProvider
 - 解析工具调用时校验：
   - `name` 非空且在 Registry；
   - `arguments` 是对象（若是 JSON 字符串则解析，失败即拒绝）；
-  - 调用 ID 缺失时生成稳定本地 ID，但保留原始响应摘要。
+  - 调用 ID 必须由平台返回且为非空字符串；缺失、空白、首尾空白、非字符串或超长时
+    拒绝响应，不在协议层自行生成 `tool_call_id`。
 - 模型返回多个工具调用：首版顺序执行，不并行。
 - 模型不支持工具调用：配置必须为 false；若任务需要工具，Planner 应生成不依赖工具的答案或任务失败，不得假装调用成功。
 - 不把工具调用结果直接拼入系统提示；使用结构化消息。
@@ -2142,3 +2143,70 @@ uv run pytest -q
 ---
 
 **设计结论**：Phase 02 的实施边界、数据模型、LangGraph/Checkpointer 集成、工具审计、审批、调度与恢复语义已定义；Batch 01 可立即开始，Batch 02 的真实千问部分等待确认。本轮到此停止，不进入实施。
+
+---
+
+## 二十二、Batch 02 实施记录（2026-11-27）
+
+### 22.1 已落地范围
+
+| 模块 | 实际位置 | 说明 |
+|---|---|---|
+| Provider 中立模型 | `app/providers/schemas.py` | `LLMRequest`、`LLMResponse`、`ChatMessage`、`ToolCall`、`ToolResponse`、`TokenUsage`、`ModelCapabilities`、`FinishReason` |
+| Provider 错误体系 | `app/providers/exceptions.py` | 认证/限流/超时/不可用/非法请求/非法响应/能力不支持/重试预算耗尽；明确可重试性 |
+| Provider 接口 | `app/providers/base.py` | `BaseProvider` 与 `ProtocolAdapter`；Provider 不执行工具、不修改业务状态 |
+| 千问 HTTP Provider | `app/providers/qwen.py` | 可配置端点、超时、有界重试、响应校验、Tool Call 解析、Usage；不内置 URL/模型 |
+| Provider 工厂 | `app/providers/factory.py` | 配置诊断；无已确认 Adapter 时关闭式失败 |
+| 测试替身 | `app/providers/fake.py` | 虚构测试协议、脚本化 HTTP；可为虚构协议生成测试 ID，不用于生产 |
+| Tool Registry | `app/tools/registry.py` | 只读白名单、重复注册拒绝、未知工具拒绝、Provider Schema 转换 |
+| Calculator | `app/tools/calculator.py` | AST 白名单；无 eval/exec；长度/节点/深度/指数/数值范围限制 |
+| Current Time | `app/tools/current_time.py` | zoneinfo、UTC/IANA、ISO 8601、可注入 Clock、路径穿越拒绝 |
+| 工具执行服务 | `app/services/tool_execution.py` | 两阶段持久化、幂等、参数指纹冲突、uncertain、attempt 历史、fencing、Run 事件 |
+| 真实验证脚本 | `backend/scripts/verify_qwen_tool_calling.py` | 显式 opt-in；验证数学/时间两场景；默认不运行 |
+
+目录采用 `app/providers/` 与 `app/tools/`，与 `DEVELOPMENT.md` 及本文 21.2 的既有
+规划一致；没有采用 `app/agent/providers/` 的建议路径，以避免与 `app/agent/` 的图
+执行职责混合。
+
+### 22.2 千问硬门槛的实际结论
+
+Batch 02 开工检查确认：
+
+- 当时 `docs/`、`.env.example`、`backend/.env` 与进程环境中均无已确认的千问 API
+  协议、Base URL、聊天路径、模型 ID、Tool Calling 能力或测试凭据。
+- 因此 Batch 02 初期**没有实现任何具体线上协议 Adapter**，`_CONFIRMED_ADAPTERS` 为空；
+  Batch 02-D 已根据架构设计方确认的 OpenAI Compatible 协议实现并登记
+  `openai_compatible` Adapter。真实网络调用仍需用户本地 API Key 与显式验收开关。
+- `QwenProvider` 的传输、重试、错误分类、Usage、能力检查与 Tool Call 解析通过
+  `FakeProtocolAdapter` + `FakeTransport` 完整验证；这不等于真实模型验收。
+- 真实模型验收状态为 **CLOSED**：协议、Base URL、请求路径、模型与能力已由架构
+  设计方在 Batch 02-D 确认；用户本地配置 API Key 并开启验收开关后，Calculator 5187
+  与 Current Time UTC/Asia/Shanghai 两场景均通过，真实 Usage 与持久化证据已记录。
+
+### 22.3 工具执行语义校准
+
+1. 调用开始与结果持久化是两个独立短事务；工具执行不持有数据库事务。
+2. 两个事务都在 `execution_runs` 行锁下校验 `(owner, lease_generation)`、活动状态、
+   数据库租约有效期和 Task/User 归属；旧执行者无法写入新执行者的工具记录。
+3. 旧 generation 的 `running` 调用由接管者通过 `reconcile_stale_running` 标记为
+   `uncertain`，插入独立 `tool_results` 行并写事件；不写成 `failed`。
+4. 同一 generation 且未超时的重复调用直接拒绝；超时或旧 generation 的幂等工具
+   可以在写入 uncertain 后认领新的物理 attempt。
+5. 参数变化会生成不同幂等键；若逻辑调用 ID 或幂等键指向不同 `request_hash`，
+   直接拒绝而不是复用。
+6. 审批工具、high/critical 风险工具在本轮没有审批链路时拒绝执行，并留下
+   `tool_call_rejected` 审计；不模拟审批成功。声明 `has_external_side_effects=true`
+   的工具同样被默认策略拒绝。
+7. 模型返回的 `tool_call_id` 只作为单次响应的关联 ID；逻辑调用 ID 由 Run、模型
+   轮次、调用位置与模型 ID 派生，不能作为跨 Run 全局标识。
+
+### 22.4 与 v1.1.0 的差异
+
+- 未新增 Migration；Batch 01 的表结构已满足本批次需求。
+- 未实现完整 Agent Graph、Coordinator、审批 API、SSE、恢复扫描、租约心跳。
+- Calculator/Current Time 的 `max_retries` 设为 3：确定失败默认不自动重试，但
+  `uncertain` 在幂等工具上允许有界重试。该值与本文默认值一致。
+- 真实千问未接入，因此本文 14.4 的流式接口、14.9 的成本计算与显式能力探测命令
+  仍未实现；不得以“接口已预留”宣称已完成。
+- 跨 Run 幂等复用尚未接入：`tool_calls.cross_run_idempotency_key` 保留 NULL，当前只
+  实现 Run 内复用。该列与索引保留给 Batch 03 在 Coordinator/恢复语义明确后接入。

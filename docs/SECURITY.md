@@ -1144,3 +1144,48 @@ async def validation_exception_handler(
 - API.md - API 接口规范
 - DEVELOPMENT.md - 开发规范
 - DECISIONS.md - 架构决策记录
+
+---
+
+## 十、Batch 02 安全实现补充（2026-11-27）
+
+### 10.1 Provider 凭据与端点
+
+- 千问凭据只从 `TASKFORGE_QWEN_API_KEY` 读取，类型为 `SecretStr`；不读取
+  `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_API_KEY`、`OPENAI_API_KEY` 或
+  `DASHSCOPE_API_KEY`。
+- 不在源码、测试、文档、日志、异常消息或数据库中写入 API Key；测试使用固定假值。
+- Base URL、聊天路径、模型 ID 与 Tool Calling 能力必须显式配置。已确认的
+  `openai_compatible` 协议 Adapter 已登记；未确认协议仍然关闭式失败，不猜测端点。
+- 真实请求只允许发往已确认的千问官方端点；`httpx.AsyncClient` 默认开启 TLS 校验、
+  不跟随重定向，避免凭据被转发到其他主机。Base URL 不允许内嵌用户名或密码，也不
+  接受用户输入作为 URL。
+- 真实模型验证默认关闭；只有显式 opt-in 才执行独立脚本，且脚本不打印密钥。API Key
+  只从本地 `TASKFORGE_QWEN_API_KEY` 读取，不要求用户粘贴到聊天窗口。
+
+### 10.2 工具白名单与 Calculator
+
+- 首版只注册 `calculator` 与 `get_current_time`，无 `python_execute`、Shell、文件、
+  HTTP、数据库或外部副作用工具。
+- 工具注册表运行期只读；未知工具名直接拒绝，绝不根据模型输出动态导入模块。
+- 工具风险等级、审批要求、超时与幂等能力由服务端冻结声明；模型参数使用
+  `extra="forbid"`，覆盖同名能力字段会被拒绝。
+- 工具契约显式声明 `has_external_side_effects`；本轮策略默认
+  `allow_external_side_effects=False`，任何外部副作用工具一律拒绝执行。
+- `calculator` 只解析 AST 白名单节点，不使用 `eval`/`exec`，拒绝名称、属性、下标、
+  函数调用、导入、字符串、布尔、比较与推导式；限制长度 256、节点 100、深度 20、
+  指数 100、数值绝对值 1e12，并拒绝除零、非有限值、超大值与资源消耗表达式。
+- `get_current_time` 拒绝绝对路径、反斜杠与 `..` 路径穿越，避免 `zoneinfo` 被诱导
+  读取时区目录之外的文件。
+
+### 10.3 工具执行安全
+
+- 所有执行侧写入在 `execution_runs` 行锁下校验
+  `(execution_owner, lease_generation)`、活动状态、数据库租约有效期与 Task/User
+  归属；旧执行者不能写入新执行者的工具记录或成功结果。
+- 调用开始与结果持久化是两个短事务；工具执行不持有数据库事务。
+- 已成功逻辑调用复用持久化结果；相同幂等键但不同参数指纹直接拒绝。
+- 工具超时、取消与租约接管归类为 `uncertain`，不得伪装成确定失败或确定成功。
+- 需要审批的工具在本轮没有审批链路时拒绝执行并留下审计；不得模拟审批通过。
+- 工具输出上限 1 MiB，错误信息截断 4 KiB；事件只记录工具名、逻辑调用 ID、
+  attempt、耗时与错误类型，不记录完整参数或 Provider 原始响应。
