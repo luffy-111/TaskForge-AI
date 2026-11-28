@@ -178,6 +178,7 @@ class PreparedToolCall:
     timeout_seconds: int
     max_retries: int
     claim_retry_count: int
+    requires_approval: bool = False
     validated_params: BaseModel | None = None
     terminal: ToolExecutionResponse | None = None
     # prepared: pending 记录已提交但尚未开始；started: 已写 started 事件；
@@ -368,6 +369,7 @@ class ToolExecutionService:
                         timeout_seconds=definition.timeout_seconds,
                         max_retries=definition.max_retries,
                         claim_retry_count=0,
+                        requires_approval=definition.requires_approval,
                         validated_params=validated,
                         phase="started",
                     )
@@ -476,12 +478,96 @@ class ToolExecutionService:
                         timeout_seconds=definition.timeout_seconds,
                         max_retries=definition.max_retries,
                         claim_retry_count=0,
+                        requires_approval=definition.requires_approval,
                         validated_params=validated,
                         phase="prepared",
                     )
             except IntegrityError:
                 continue
         raise ToolConcurrentExecution("并发创建计划工具调用冲突，请稍后重试")
+
+    async def reject_prepared(
+        self,
+        prepared: PreparedToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+        reason: str,
+        error_type: str = "approval_rejected",
+    ) -> ToolExecutionResponse:
+        """Record a controlled, never-executed rejection of a pending call.
+
+        Used when an approval is rejected/expires. No started event or external
+        side effect is produced; the call becomes a terminal ``failed`` audit
+        row so verification cannot mistake it for an unresolved call.
+        """
+        async with self._session_factory() as session:
+            run = await self._lock_run(session, context, fence)
+            await self._check_step(session, context)
+            call_model = (
+                await session.execute(
+                    select(ToolCallModel)
+                    .where(ToolCallModel.id == prepared.tool_call_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if call_model is None or call_model.run_id != context.run_id:
+                raise NotFoundError("Tool call not found for this run")
+            if (
+                call_model.logical_call_id != prepared.logical_call_id
+                or call_model.request_hash != prepared.request_hash
+            ):
+                raise ToolIdempotencyConflict("工具调用记录与已准备请求不一致")
+            latest = await self._latest_result(session, call_model.id)
+            if call_model.status in TERMINAL_CALL_STATUSES:
+                if latest is None:
+                    raise InvalidStateError("终态工具调用缺少结果记录")
+                return self._response_from(
+                    call_model, latest, reused=True, provider_id=prepared.provider_tool_call_id
+                )
+            if call_model.status not in ("pending", "running"):
+                raise InvalidStateError(f"未知的工具调用状态: {call_model.status}")
+            if call_model.status == "running":
+                # Running means a side effect may already have occurred. A
+                # rejection must not be reported as a definite failure.
+                raise InvalidStateError("running tool call cannot be rejected as failed")
+
+            db_now = await self._db_now(session)
+            attempt = (latest.attempt_number + 1) if latest is not None else 1
+            result_model = await self._insert_result(
+                session,
+                tool_call_id=call_model.id,
+                attempt_number=attempt,
+                outcome="failed",
+                output_data=None,
+                error_type=error_type,
+                error_message=reason,
+                execution_time_ms=None,
+                metadata={},
+            )
+            call_model.status = "failed"
+            call_model.completed_at = db_now
+            call_model.updated_at = db_now
+            await self._append_event(
+                session,
+                run,
+                fence,
+                "tool_call_failed",
+                {
+                    "tool_name": call_model.tool_name,
+                    "logical_call_id": call_model.logical_call_id,
+                    "attempt_number": attempt,
+                    "error_type": error_type,
+                },
+            )
+            response = self._response_from(
+                call_model,
+                result_model,
+                reused=False,
+                provider_id=prepared.provider_tool_call_id,
+            )
+            await session.commit()
+            return response
 
     async def execute_prepared(
         self,
@@ -622,10 +708,17 @@ class ToolExecutionService:
         definition = tool.definition
         if definition.has_external_side_effects and not self._policy.allow_external_side_effects:
             raise ToolPolicyViolation("本轮不允许执行具有外部副作用的工具")
-        if definition.risk_level not in self._policy.allowed_risk_levels:
+        if not self._risk_permitted(definition):
             raise ToolPolicyViolation("该工具风险等级不允许自动执行")
         if definition.requires_approval:
             await self._check_approval_requirement(prepared=prepared, context=context, fence=fence)
+
+    def _risk_permitted(self, definition: ToolDefinition) -> bool:
+        if definition.risk_level in self._policy.allowed_risk_levels:
+            return True
+        # A high/critical tool may only pass the policy gate when it is gated by
+        # an explicit, per-call approval that is verified later.
+        return bool(definition.requires_approval and self._policy.approval_supported)
 
     def _resolve_request(
         self,
@@ -709,7 +802,7 @@ class ToolExecutionService:
                 rejection_type="approval_required",
                 rejection_message="该工具需要人工审批，本轮没有审批执行链路，已拒绝执行",
             )
-        if definition.risk_level not in self._policy.allowed_risk_levels:
+        if not self._risk_permitted(definition):
             return _ResolvedRequest(
                 logical_id=logical_id,
                 tool_name=definition.name,
@@ -746,7 +839,7 @@ class ToolExecutionService:
         definition = tool.definition
         if definition.has_external_side_effects and not self._policy.allow_external_side_effects:
             raise ToolPolicyViolation("本轮不允许执行具有外部副作用的工具")
-        if definition.risk_level not in self._policy.allowed_risk_levels:
+        if not self._risk_permitted(definition):
             raise ToolPolicyViolation("该工具风险等级不允许自动执行")
         if definition.requires_approval:
             await self._check_approval_requirement(prepared=prepared, context=context, fence=fence)
@@ -920,6 +1013,7 @@ class ToolExecutionService:
                 timeout_seconds=call_model.timeout_seconds,
                 max_retries=call_model.max_retries,
                 claim_retry_count=call_model.retry_count,
+                requires_approval=call_model.requires_approval,
                 validated_params=prepared.validated_params,
                 phase="started",
             )
@@ -963,9 +1057,15 @@ class ToolExecutionService:
         fence: LeaseFence,
         execution_time_ms: int | None = None,
     ) -> ToolExecutionResponse:
-        """在独立短事务中持久化结果，并更新逻辑调用终态。"""
+        """Persist a completed attempt; a late result can never become success.
+
+        A tool that started before the deadline but finished after it is still a
+        real external fact. Its result is persisted (never discarded), but a
+        late ``succeeded`` is recorded as ``uncertain`` with the reported outcome
+        retained in metadata, and the caller then receives DeadlineExceeded.
+        """
         async with self._session_factory() as session:
-            run = await self._lock_run(session, context, fence)
+            run = await self._lock_run(session, context, fence, enforce_deadline=False)
             call_model = (
                 await session.execute(
                     select(ToolCallModel)
@@ -991,26 +1091,41 @@ class ToolExecutionService:
                 )
 
             db_now = await self._db_now(session)
+            late = self._deadline_exceeded(context, db_now)
+            outcome: ToolOutcome = result.outcome
+            error_type = result.error_type
+            error_message = result.error_message
+            metadata = dict(result.metadata)
+            if late:
+                metadata["late_after_deadline"] = True
+                metadata["reported_outcome"] = result.outcome
+                if result.outcome == "succeeded":
+                    outcome = "uncertain"
+                    error_type = "late_after_deadline"
+                    error_message = "工具在 Deadline 后完成，成功结果不得进入成功路径"
+                elif result.outcome == "uncertain":
+                    error_type = error_type or "tool_result_unknown"
+
             output = _bounded_output(result.data)
             result_model = await self._insert_result(
                 session,
                 tool_call_id=call_model.id,
                 attempt_number=prepared.attempt_number,
-                outcome=result.outcome,
+                outcome=outcome,
                 output_data=output,
-                error_type=result.error_type,
-                error_message=result.error_message,
+                error_type=error_type,
+                error_message=error_message,
                 execution_time_ms=execution_time_ms,
-                metadata=result.metadata,
+                metadata=metadata,
             )
-            call_model.status = self._status_for_outcome(result.outcome)
+            call_model.status = self._status_for_outcome(outcome)
             call_model.completed_at = db_now
             call_model.updated_at = db_now
             event_type = {
                 "succeeded": "tool_call_completed",
                 "failed": "tool_call_failed",
                 "uncertain": "tool_call_uncertain",
-            }[result.outcome]
+            }[outcome]
             await self._append_event(
                 session,
                 run,
@@ -1021,13 +1136,17 @@ class ToolExecutionService:
                     "logical_call_id": call_model.logical_call_id,
                     "attempt_number": prepared.attempt_number,
                     "execution_time_ms": execution_time_ms,
-                    "error_type": result.error_type,
+                    "error_type": error_type,
+                    "late_after_deadline": late,
+                    "reported_outcome": result.outcome if late else None,
                 },
             )
             response = self._response_from(
                 call_model, result_model, reused=False, provider_id=prepared.provider_tool_call_id
             )
             await session.commit()
+            if late:
+                raise DeadlineExceededError("tool result completed after the execution deadline")
             return response
 
     async def reconcile_stale_running(
@@ -1043,7 +1162,7 @@ class ToolExecutionService:
         """
         responses: list[ToolExecutionResponse] = []
         async with self._session_factory() as session:
-            run = await self._lock_run(session, context, fence)
+            run = await self._lock_run(session, context, fence, enforce_deadline=False)
             calls = (
                 (
                     await session.execute(
@@ -1062,6 +1181,41 @@ class ToolExecutionService:
             db_now = await self._db_now(session)
             for call_model in calls:
                 latest = await self._latest_result(session, call_model.id)
+                if latest is not None:
+                    # A tool result committed before the old executor lost its
+                    # lease is a real fact. Reconcile the call status from that
+                    # persisted outcome instead of overwriting it as uncertain.
+                    recovered_status = self._status_for_outcome(cast(ToolOutcome, latest.outcome))
+                    call_model.status = recovered_status
+                    call_model.completed_at = db_now
+                    call_model.updated_at = db_now
+                    event_type = {
+                        "completed": "tool_call_completed",
+                        "failed": "tool_call_failed",
+                        "uncertain": "tool_call_uncertain",
+                    }[recovered_status]
+                    responses.append(
+                        self._response_from(
+                            call_model,
+                            latest,
+                            reused=True,
+                            provider_id=call_model.model_tool_call_id,
+                        )
+                    )
+                    await self._append_event(
+                        session,
+                        run,
+                        fence,
+                        event_type,
+                        {
+                            "tool_name": call_model.tool_name,
+                            "logical_call_id": call_model.logical_call_id,
+                            "attempt_number": latest.attempt_number,
+                            "error_type": latest.error_type,
+                            "reconciled_from_result": True,
+                        },
+                    )
+                    continue
                 attempt = (latest.attempt_number + 1) if latest is not None else 1
                 result_model = await self._insert_result(
                     session,
@@ -1116,6 +1270,8 @@ class ToolExecutionService:
         session: AsyncSession,
         context: ToolExecutionContext,
         fence: LeaseFence,
+        *,
+        enforce_deadline: bool = True,
     ) -> ExecutionRun:
         stmt = (
             select(ExecutionRun, Task.user_id)
@@ -1139,13 +1295,22 @@ class ToolExecutionService:
         db_now = await self._db_now(session)
         if run.lease_expires_at is None or run.lease_expires_at <= db_now:
             raise LeaseConflictError("Execution lease has expired")
-        if context.deadline_at is not None:
-            deadline = context.deadline_at
-            if deadline.tzinfo is None:
-                deadline = deadline.replace(tzinfo=UTC)
-            if db_now >= deadline.astimezone(UTC):
-                raise DeadlineExceededError("execution deadline exceeded before tool operation")
+        if (
+            context.deadline_at is not None
+            and enforce_deadline
+            and self._deadline_exceeded(context, db_now)
+        ):
+            raise DeadlineExceededError("execution deadline exceeded before tool operation")
         return run
+
+    @staticmethod
+    def _deadline_exceeded(context: ToolExecutionContext, db_now: datetime) -> bool:
+        if context.deadline_at is None:
+            return False
+        deadline = context.deadline_at
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=UTC)
+        return db_now >= deadline.astimezone(UTC)
 
     async def _check_tool_budget(
         self,
@@ -1294,6 +1459,7 @@ class ToolExecutionService:
                 timeout_seconds=definition.timeout_seconds,
                 max_retries=definition.max_retries,
                 claim_retry_count=existing.retry_count,
+                requires_approval=definition.requires_approval,
                 validated_params=validated,
                 phase="prepared",
             )
@@ -1444,6 +1610,7 @@ class ToolExecutionService:
                 timeout_seconds=definition.timeout_seconds,
                 max_retries=definition.max_retries,
                 claim_retry_count=existing.retry_count,
+                requires_approval=definition.requires_approval,
                 validated_params=validated,
                 phase="started",
             )
@@ -1583,6 +1750,7 @@ class ToolExecutionService:
             timeout_seconds=existing.timeout_seconds,
             max_retries=existing.max_retries,
             claim_retry_count=existing.retry_count,
+            requires_approval=existing.requires_approval,
             validated_params=None,
             terminal=response,
             phase="terminal",
@@ -1682,6 +1850,7 @@ class ToolExecutionService:
                         timeout_seconds=model.timeout_seconds,
                         max_retries=model.max_retries,
                         claim_retry_count=model.retry_count,
+                        requires_approval=model.requires_approval,
                         validated_params=None,
                         terminal=response,
                         phase="terminal",

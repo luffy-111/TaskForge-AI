@@ -31,6 +31,7 @@ class ApprovalRepository:
         description: str | None = None,
         request_data: dict[str, object] | None = None,
         status: str = "pending",
+        created_at: datetime | None = None,
     ) -> Approval:
         approval = Approval(
             task_id=task_id,
@@ -45,10 +46,40 @@ class ApprovalRepository:
             request_hash=request_hash,
             status=status,
             expires_at=expires_at,
+            **({"created_at": created_at, "updated_at": created_at} if created_at else {}),
         )
         self.session.add(approval)
         await self.session.flush()
         return approval
+
+    async def get_for_tool_call(
+        self,
+        *,
+        run_id: uuid.UUID,
+        tool_call_id: uuid.UUID,
+        approval_type: str = "tool",
+        for_update: bool = False,
+    ) -> Approval | None:
+        stmt = select(Approval).where(
+            Approval.run_id == run_id,
+            Approval.tool_call_id == tool_call_id,
+            Approval.approval_type == approval_type,
+        )
+        if for_update:
+            stmt = stmt.with_for_update()
+        result = await self.session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def latest_for_run(
+        self, run_id: uuid.UUID, *, approval_type: str = "tool"
+    ) -> Approval | None:
+        result = await self.session.execute(
+            select(Approval)
+            .where(Approval.run_id == run_id, Approval.approval_type == approval_type)
+            .order_by(Approval.created_at.desc(), Approval.id.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
 
     async def get_by_id(self, approval_id: uuid.UUID) -> Approval | None:
         stmt = select(Approval).where(Approval.id == approval_id)

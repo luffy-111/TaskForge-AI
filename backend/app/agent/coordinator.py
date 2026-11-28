@@ -11,6 +11,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,15 +22,20 @@ from app.core.config import Settings
 from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository
 from app.services.run import RunStateService
 
+if TYPE_CHECKING:
+    from app.agent.recovery import RecoveryService
+    from app.services.finalization import FinalizationService
+
 logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class CoordinatorShutdownReport:
-    """Coordinator 停机结果；dispatcher 未停止或存在未确认执行都不得视为干净退出。"""
+    """Coordinator 停机结果；任何组件未确认停止都不得视为干净退出。"""
 
     execution: ShutdownReport
     dispatcher_stopped: bool
+    recovery_stopped: bool = True
 
     @property
     def unconfirmed_run_ids(self) -> frozenset[uuid.UUID]:
@@ -37,7 +43,11 @@ class CoordinatorShutdownReport:
 
     @property
     def clean(self) -> bool:
-        return self.dispatcher_stopped and not self.execution.unconfirmed_run_ids
+        return (
+            self.dispatcher_stopped
+            and self.recovery_stopped
+            and not self.execution.unconfirmed_run_ids
+        )
 
 
 class ExecutionCoordinator:
@@ -49,11 +59,14 @@ class ExecutionCoordinator:
         settings: Settings,
         session_factory: async_sessionmaker[AsyncSession],
         handler: ExecutionHandler | None,
+        finalization: FinalizationService | None = None,
     ) -> None:
         self.settings = settings
         self.instance_id = get_instance_id()
         self._session_factory = session_factory
         self._handler = handler
+        self._finalization = finalization
+        self._recovery: RecoveryService | None = None
         self._semaphore = asyncio.Semaphore(settings.max_concurrent_tasks)
         self._stopping = asyncio.Event()
         self._dispatcher_task: asyncio.Task[None] | None = None
@@ -68,7 +81,15 @@ class ExecutionCoordinator:
             instance_id=self.instance_id,
             heartbeat_interval_seconds=settings.lease_heartbeat_seconds,
             lease_ttl_seconds=settings.lease_ttl_seconds,
+            finalization=finalization,
         )
+
+    def attach_recovery(self, recovery: RecoveryService) -> None:
+        if self._shutdown_started:
+            raise CoordinatorStoppedError(
+                "ExecutionCoordinator cannot attach recovery after shutdown"
+            )
+        self._recovery = recovery
 
     @property
     def manager(self) -> ExecutionManager:
@@ -94,9 +115,11 @@ class ExecutionCoordinator:
             return
         self._stopping.clear()
         self._dispatcher_task = asyncio.create_task(self._dispatch_loop(), name="tf-dispatcher")
+        if self._recovery is not None:
+            await self._recovery.start()
 
     async def stop(self) -> CoordinatorShutdownReport:
-        """在统一时间预算内停止调度与本地执行；不写 failed、不释放租约。"""
+        """在统一时间预算内停止调度、恢复与本地执行；不写 failed、不释放租约。"""
         async with self._stop_lock:
             if self._shutdown_report is not None:
                 return self._shutdown_report
@@ -105,6 +128,22 @@ class ExecutionCoordinator:
             self._manager.begin_shutdown()
             budget = max(0.0, self.settings.shutdown_timeout_seconds)
             deadline = time.monotonic() + budget
+
+            recovery_stopped = True
+            if self._recovery is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    recovery_stopped = False
+                else:
+                    try:
+                        await asyncio.wait_for(self._recovery.stop(), timeout=remaining)
+                    except TimeoutError:
+                        recovery_stopped = False
+                    except Exception:  # noqa: BLE001 - 停机结果必须如实报告
+                        logger.exception("recovery_shutdown_failed")
+                        recovery_stopped = False
+                if not recovery_stopped:
+                    logger.warning("recovery_shutdown_unfinished")
 
             dispatcher, self._dispatcher_task = self._dispatcher_task, None
             dispatcher_stopped = True
@@ -134,16 +173,75 @@ class ExecutionCoordinator:
             report = CoordinatorShutdownReport(
                 execution=execution,
                 dispatcher_stopped=dispatcher_stopped,
+                recovery_stopped=recovery_stopped,
             )
             self._shutdown_report = report
             return report
 
+    def cancel_local(self, run_id: uuid.UUID) -> bool:
+        """Best-effort local cancellation; DB state is already authoritative."""
+        return self._manager.cancel_local(run_id)
+
+    async def _acquire_execution_slot(self, *, wait: bool) -> bool:
+        """Acquire the process-local execution slot; never a DB ownership claim.
+
+        ``wait=True`` is used by the Dispatcher (D04: wait for a slot rather than
+        rejecting work). Recovery uses ``wait=False`` so a scan never blocks and
+        never acquires a DB lease when no local execution capacity exists.
+        """
+        if self._stopping.is_set() or self._shutdown_started:
+            return False
+        if not wait and self._semaphore.locked():
+            return False
+        if wait:
+            await self._semaphore.acquire()
+        else:
+            await self._semaphore.acquire()
+        if self._stopping.is_set() or self._shutdown_started:
+            self._semaphore.release()
+            return False
+        return True
+
+    async def try_acquire_execution_slot(self) -> bool:
+        """Non-blocking local slot acquisition for RecoveryService."""
+        return await self._acquire_execution_slot(wait=False)
+
+    def release_execution_slot(self) -> None:
+        """Return exactly one local slot. Caller must have acquired it."""
+        self._semaphore.release()
+
+    async def start_with_slot(self, claimed: ClaimedRun, resume: dict[str, Any] | None) -> bool:
+        """Start a Run whose local slot is already held by the caller.
+
+        Returns True only when the Manager started a task and owns the slot via
+        its done callback. On False the caller still owns exactly one slot and
+        must release it.
+        """
+        if self._stopping.is_set() or self._shutdown_started:
+            return False
+        try:
+            record = (
+                await self._manager.start(claimed)
+                if resume is None
+                else await self._manager.start(claimed, resume=resume)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 启动失败由调用方归还槽位
+            logger.exception(
+                "recovered_start_failed",
+                extra={"extra_fields": {"run_id": str(claimed.run_id)}},
+            )
+            return False
+        if record is None or record.task is None:
+            return False
+        record.task.add_done_callback(lambda _task: self._semaphore.release())
+        return True
+
     async def _dispatch_loop(self) -> None:
         backoff = self.settings.dispatcher_interval_seconds
         while not self._stopping.is_set():
-            await self._semaphore.acquire()
-            if self._stopping.is_set():
-                self._semaphore.release()
+            if not await self._acquire_execution_slot(wait=True):
                 break
             try:
                 claimed = await self._claim_one()
@@ -171,18 +269,12 @@ class ExecutionCoordinator:
 
             backoff = self.settings.dispatcher_interval_seconds
             try:
-                record = await self._manager.start(claimed)
+                started = await self.start_with_slot(claimed, None)
             except asyncio.CancelledError:
                 self._semaphore.release()
                 raise
-            except Exception:  # noqa: BLE001
+            if not started:
                 self._semaphore.release()
-                logger.exception("dispatcher_start_failed")
-                continue
-            if record is None or record.task is None:
-                self._semaphore.release()
-                continue
-            record.task.add_done_callback(lambda _task: self._semaphore.release())
 
     async def _claim_one(self) -> ClaimedRun | None:
         async with self._session_factory() as session:

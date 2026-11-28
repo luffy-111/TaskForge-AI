@@ -14,8 +14,9 @@ from slowapi.errors import RateLimitExceeded
 
 from app.agent.checkpoint import CheckpointManager
 from app.agent.coordinator import ExecutionCoordinator
-from app.agent.errors import RuntimeNotConfiguredError
 from app.agent.manager import ExecutionHandler
+from app.agent.recovery import RecoveryService
+from app.agent.runtime_factory import RuntimeComponents, build_runtime_components
 from app.api.health import router as health_router
 from app.api.router import api_router
 from app.core.config import Settings, get_settings
@@ -25,6 +26,8 @@ from app.core.logging import configure_logging
 from app.core.ratelimit import limiter
 from app.core.redis import RedisClient
 from app.core.responses import failure
+from app.services.approval import ApprovalService
+from app.services.finalization import FinalizationService
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     execution_handler: ExecutionHandler | None = None,
+    runtime_components: RuntimeComponents | None = None,
 ) -> FastAPI:
     app_settings = settings or get_settings()
     configure_logging(app_settings.log_level)
@@ -45,20 +49,52 @@ def create_app(
         app.state.redis = RedisClient(app_settings)
         app.state.checkpoints = CheckpointManager(app_settings)
         app.state.coordinator = None
+        app.state.runtime_components = None
         try:
             await app.state.checkpoints.start()
             if app_settings.runtime_enabled:
-                if execution_handler is None:
-                    raise RuntimeNotConfiguredError(
-                        "runtime_enabled requires an ExecutionHandler; refusing to start"
-                    )
+                components = runtime_components
+                formal_runtime = False
+                if components is None:
+                    if execution_handler is None:
+                        components = build_runtime_components(
+                            settings=app_settings,
+                            session_factory=app.state.db.session_factory,
+                            checkpoints=app.state.checkpoints,
+                        )
+                        formal_runtime = True
+                    else:
+                        components = RuntimeComponents(
+                            handler=execution_handler,
+                            finalization=FinalizationService(app.state.db.session_factory),
+                            approvals=ApprovalService(
+                                session_factory=app.state.db.session_factory,
+                                approval_ttl_seconds=app_settings.approval_ttl_seconds,
+                            ),
+                            owns_provider=False,
+                        )
+                app.state.runtime_components = components
                 coordinator = ExecutionCoordinator(
                     settings=app_settings,
                     session_factory=app.state.db.session_factory,
-                    handler=execution_handler,
+                    handler=components.handler,
+                    finalization=components.finalization,
                 )
-                await coordinator.start()
+                if app_settings.recovery_enabled or formal_runtime:
+                    coordinator.attach_recovery(
+                        RecoveryService(
+                            settings=app_settings,
+                            session_factory=app.state.db.session_factory,
+                            instance_id=coordinator.instance_id,
+                            approvals=components.approvals,
+                            admission=coordinator,
+                        )
+                    )
+                # Install the coordinator before starting it so a partial startup
+                # failure still stops the dispatcher/recovery through the finally
+                # block below.
                 app.state.coordinator = coordinator
+                await coordinator.start()
             logger.info(
                 "application_started",
                 extra={
@@ -83,6 +119,7 @@ def create_app(
                         extra={
                             "extra_fields": {
                                 "dispatcher_stopped": report.dispatcher_stopped,
+                                "recovery_stopped": report.recovery_stopped,
                                 "unconfirmed_run_ids": sorted(
                                     str(run_id) for run_id in report.unconfirmed_run_ids
                                 ),
@@ -92,6 +129,10 @@ def create_app(
                     raise RuntimeError(
                         "Execution shutdown incomplete; refusing to close runtime resources"
                     )
+            components = app.state.runtime_components
+            app.state.runtime_components = None
+            if components is not None:
+                await components.aclose()
             await app.state.checkpoints.close()
             await app.state.redis.close()
             await app.state.db.dispose()

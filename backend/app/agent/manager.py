@@ -12,7 +12,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,9 +21,12 @@ from app.agent.stage import StageOutcome
 from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository, LeaseFence
 from app.services.run import RunStateService
 
+if TYPE_CHECKING:
+    from app.services.finalization import FinalizationService
+
 logger = logging.getLogger(__name__)
 
-ExecutionStatus = Literal["completed", "failed", "stage_completed"]
+ExecutionStatus = Literal["completed", "failed", "stage_completed", "waiting_approval"]
 
 # 停机总预算按单调时间统一分配：先等待安全点，再给取消一个有界宽限。
 _SAFE_POINT_FRACTION = 0.8
@@ -48,6 +51,7 @@ class ExecutionContext:
     instance_id: str
     fence: LeaseFence
     shutdown_event: asyncio.Event
+    resume: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,8 @@ class ExecutionOutcome:
     final_answer: str | None = None
     failure_reason: str | None = None
     stage_outcome: StageOutcome | None = None
+    plan_version: int | None = None
+    approval_id: uuid.UUID | None = None
 
 
 class ExecutionHandler(Protocol):
@@ -104,6 +110,7 @@ class ExecutionManager:
         instance_id: str,
         heartbeat_interval_seconds: float = 15.0,
         lease_ttl_seconds: int = 60,
+        finalization: FinalizationService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._run_state = run_state
@@ -111,6 +118,7 @@ class ExecutionManager:
         self._instance_id = instance_id
         self._heartbeat_interval = heartbeat_interval_seconds
         self._lease_ttl = lease_ttl_seconds
+        self._finalization = finalization
         self._records: dict[uuid.UUID, ExecutionRecord] = {}
         self._shutting_down = False
         self._shutdown_report: ShutdownReport | None = None
@@ -123,8 +131,27 @@ class ExecutionManager:
         """停止接收新的执行；必须与 start 的检查配合，避免停机期间启动 Handler。"""
         self._shutting_down = True
 
-    async def start(self, claimed: ClaimedRun) -> ExecutionRecord | None:
-        """启动一个已领取的 Run；失败时不留下无 Handler 的 RUNNING Run。"""
+    def cancel_local(self, run_id: uuid.UUID) -> bool:
+        """Best-effort local cancellation after the DB cancellation committed.
+
+        This is an optimization only: it is not proof that the handler stopped,
+        and execution-side writes remain fenced by the cancelled Run and lease.
+        """
+        record = self._records.get(run_id)
+        if record is None:
+            return False
+        record.shutdown_event.set()
+        if record.task is not None:
+            record.task.cancel()
+        return True
+
+    async def start(
+        self,
+        claimed: ClaimedRun,
+        *,
+        resume: dict[str, Any] | None = None,
+    ) -> ExecutionRecord | None:
+        """Start or resume an already leased Run; failures leave no orphan handler."""
         if self._shutting_down:
             raise CoordinatorStoppedError("ExecutionManager is shutting down")
         if self._handler is None:
@@ -133,7 +160,10 @@ class ExecutionManager:
             return None
 
         try:
-            started = await self._run_state.start_run(claimed)
+            started = await self._run_state.begin_execution(
+                claimed,
+                resume_reason="resume" if resume is not None else None,
+            )
         except Exception:
             await self._run_state.release_claim(claimed)
             raise
@@ -141,8 +171,8 @@ class ExecutionManager:
             await self._run_state.release_claim(claimed)
             return None
         if self._shutting_down:
-            # 停机在 start_run 提交后到达：Run 已 running，但没有本地 Handler。
-            # 不伪造失败、不提前释放租约；保留给租约过期后的恢复流程。
+            # 停机在 begin_execution 提交后到达：Run 已 running，但没有本地
+            # Handler。不伪造失败、不提前释放租约；保留给恢复流程。
             logger.warning(
                 "execution_started_during_shutdown",
                 extra={"run_id": str(claimed.run_id)},
@@ -157,6 +187,7 @@ class ExecutionManager:
             instance_id=self._instance_id,
             fence=claimed.fence,
             shutdown_event=shutdown_event,
+            resume=resume,
         )
         record = ExecutionRecord(
             claimed=claimed,
@@ -175,8 +206,35 @@ class ExecutionManager:
             if not record.lease_lost and not record.shutdown_timed_out:
                 if outcome.status in ("completed", "failed"):
                     await self._finish(record, outcome)
+                elif outcome.status == "waiting_approval":
+                    # The approval gate already committed Task/Run waiting and
+                    # the graph invocation has stopped. No heartbeat continues,
+                    # so the lease expires and Recovery resumes after a decision.
+                    logger.info(
+                        "execution_waiting_approval",
+                        extra={
+                            "extra_fields": {
+                                "run_id": str(record.claimed.run_id),
+                                "approval_id": str(outcome.approval_id)
+                                if outcome.approval_id
+                                else None,
+                            }
+                        },
+                    )
+                elif self._finalization is not None:
+                    result = await self._finalization.finalize_outcome(record.context, outcome)
+                    logger.info(
+                        "execution_finalization",
+                        extra={
+                            "extra_fields": {
+                                "run_id": str(record.claimed.run_id),
+                                "status": result.status,
+                                "reason": result.reason,
+                                "stage_outcome": outcome.stage_outcome,
+                            }
+                        },
+                    )
                 else:
-                    # 03-B 阶段结果：不写 Task/Run 终态，不把未验证结果当成成功。
                     logger.info(
                         "execution_stage_completed",
                         extra={
@@ -198,13 +256,20 @@ class ExecutionManager:
                 extra={"run_id": str(record.claimed.run_id)},
             )
             if not record.lease_lost and not record.shutdown_timed_out:
-                await self._finish(
-                    record,
-                    ExecutionOutcome(
-                        status="failed",
+                if self._finalization is not None:
+                    await self._finalization.finalize_failure(
+                        record.context,
+                        stage_outcome="execution_blocked",
                         failure_reason=f"{type(exc).__name__}: {str(exc)[:2000]}",
-                    ),
-                )
+                    )
+                else:
+                    await self._finish(
+                        record,
+                        ExecutionOutcome(
+                            status="failed",
+                            failure_reason=f"{type(exc).__name__}: {str(exc)[:2000]}",
+                        ),
+                    )
         finally:
             record.shutdown_event.set()
             await self._stop_heartbeat(record)

@@ -155,6 +155,8 @@ async def execution_node(services: GraphServices, state: Any) -> dict[str, Any]:
     if prepared.terminal is not None:
         update["tool_response"] = tool_summary(prepared.terminal)
         update["next_action"] = "observation"
+    elif prepared.requires_approval:
+        update["next_action"] = "approval"
     else:
         update["next_action"] = "tool_dispatch"
     return update

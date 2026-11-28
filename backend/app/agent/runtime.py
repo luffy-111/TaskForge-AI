@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import uuid
 from dataclasses import dataclass
 from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
+from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -60,7 +62,12 @@ from app.core.execution_errors import (
 )
 from app.models.task import Task
 from app.providers.base import BaseProvider
-from app.services.tool_execution import ToolExecutionPolicy, ToolExecutionService
+from app.services.approval import ApprovalService
+from app.services.tool_execution import (
+    ToolExecutionContext,
+    ToolExecutionPolicy,
+    ToolExecutionService,
+)
 from app.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -98,10 +105,18 @@ class GraphExecutionHandler:
             max_output_tokens=settings.qwen_max_output_tokens,
         )
         self._plan_store = PlanStore(session_factory)
+        self._approvals = ApprovalService(
+            session_factory=session_factory,
+            approval_ttl_seconds=settings.approval_ttl_seconds,
+        )
         self._tool_execution = ToolExecutionService(
             session_factory=session_factory,
             registry=registry,
-            policy=tool_policy or ToolExecutionPolicy(),
+            policy=tool_policy
+            or ToolExecutionPolicy(
+                approval_supported=True,
+                allowed_risk_levels=frozenset({"low", "medium"}),
+            ),
         )
         self._deterministic_verifier = DeterministicVerifier(session_factory)
         self._verification_store = VerificationStore(session_factory)
@@ -168,6 +183,33 @@ class GraphExecutionHandler:
         initial["status"] = "running"
 
         try:
+            # A new lease generation must reconcile any tool call left running by
+            # an older executor before the graph reads it as evidence.
+            await self._tool_execution.reconcile_stale_running(
+                context=ToolExecutionContext(
+                    task_id=context.task_id,
+                    run_id=context.run_id,
+                    user_id=context.user_id,
+                    step_logical_id="recovery",
+                    plan_version=1,
+                    # Reconciliation is not new work. It must remain able to close
+                    # stale running calls even after the original Deadline, so a
+                    # verified final checkpoint can still be supplemented later.
+                    deadline_at=None,
+                ),
+                fence=context.fence,
+            )
+        except LeaseLostError:
+            raise
+        except DeadlineExceededError as exc:
+            return self._stage_failure(str(exc), stage_outcome="deadline_exceeded")
+        except Exception as exc:  # noqa: BLE001 - reconciliation failure is controlled
+            return self._stage_failure(
+                f"tool_reconciliation_failed:{type(exc).__name__}",
+                stage_outcome="execution_blocked",
+            )
+
+        try:
             saver = self._checkpoints.fenced(
                 run_id=context.run_id,
                 thread_id=run_info.thread_id,
@@ -185,7 +227,12 @@ class GraphExecutionHandler:
             registry=self._registry,
             provider=self._provider,
             planner=self._planner,
-            validator=PlanValidator(self._registry, max_steps=effective_limits.max_steps),
+            validator=PlanValidator(
+                self._registry,
+                max_steps=effective_limits.max_steps,
+                allowed_risk_levels=frozenset({"low", "medium"}),
+                allow_approval_required=True,
+            ),
             plan_store=self._plan_store,
             tool_execution=self._tool_execution,
             limits=effective_limits,
@@ -194,6 +241,7 @@ class GraphExecutionHandler:
             semantic_verifier=self._semantic_verifier,
             replanner=self._replanner,
             verification_store=self._verification_store,
+            approvals=self._approvals,
             deadline_at=deadline,
         )
         graph = GraphFactory(services).build(saver)
@@ -204,8 +252,14 @@ class GraphExecutionHandler:
 
         try:
             existing = await saver.aget_tuple(config)
-            input_state: Any = None if existing is not None else initial
+            if existing is not None:
+                input_state: Any = (
+                    Command(resume=context.resume) if context.resume is not None else None
+                )
+            else:
+                input_state = initial
             result = await self._invoke_with_shutdown(graph, input_state, config, context)
+            final_snapshot = await graph.aget_state(config)
         except (CheckpointFenceError, CheckpointBusyError) as exc:
             raise LeaseLostError(f"checkpoint fence rejected the execution: {exc}") from exc
         except GraphShutdownError as exc:
@@ -235,7 +289,21 @@ class GraphExecutionHandler:
             )
             return self._stage_failure(f"graph_error:{type(exc).__name__}:{str(exc)[:1000]}")
 
-        return self._stage_outcome(result)
+        if isinstance(result, dict) and "__interrupt__" in result:
+            return ExecutionOutcome(
+                status="waiting_approval",
+                approval_id=_interrupt_approval_id(result),
+                plan_version=_state_plan_version(result),
+            )
+        if getattr(final_snapshot, "next", ()):
+            return self._stage_failure(
+                "graph_not_at_final_checkpoint",
+                stage_outcome="execution_blocked",
+            )
+        return self._stage_outcome(
+            result,
+            final_checkpoint=not getattr(final_snapshot, "next", ()),
+        )
 
     async def _load_run_info(self, context: ExecutionContext) -> _RunInfo:
         async with self._session_factory() as session:
@@ -294,9 +362,10 @@ class GraphExecutionHandler:
             with contextlib.suppress(asyncio.CancelledError):
                 await shutdown_task
 
-    def _stage_outcome(self, result: Any) -> ExecutionOutcome:
-        if not isinstance(result, dict):
+    def _stage_outcome(self, result: Any, *, final_checkpoint: bool = False) -> ExecutionOutcome:
+        if not isinstance(result, dict) or not final_checkpoint:
             return self._stage_failure("graph_result_missing")
+        plan_version = _state_plan_version(result)
         report = self._verification_report(result)
         final_answer = result.get("final_answer")
         stage = result.get("stage_outcome")
@@ -308,6 +377,7 @@ class GraphExecutionHandler:
                     final_answer=str(final_answer),
                     failure_reason=None,
                     stage_outcome="verified",
+                    plan_version=plan_version,
                 )
             return self._stage_failure(
                 "verified_without_passed_verification_report",
@@ -330,11 +400,13 @@ class GraphExecutionHandler:
                     :2000
                 ],
                 stage_outcome=cast(StageOutcome, stage),
+                plan_version=plan_version,
             )
         if stage == "failed":
             return self._stage_failure(
                 str(failure_reason) if failure_reason else "graph_stage_failed",
                 stage_outcome="execution_blocked",
+                plan_version=plan_version,
             )
         return self._stage_failure("graph_incomplete", stage_outcome="incomplete")
 
@@ -350,13 +422,17 @@ class GraphExecutionHandler:
 
     @staticmethod
     def _stage_failure(
-        reason: str, *, stage_outcome: StageOutcome = "execution_blocked"
+        reason: str,
+        *,
+        stage_outcome: StageOutcome = "execution_blocked",
+        plan_version: int | None = None,
     ) -> ExecutionOutcome:
         return ExecutionOutcome(
             status="stage_completed",
             final_answer=None,
             failure_reason=reason[:2000],
             stage_outcome=stage_outcome,
+            plan_version=plan_version,
         )
 
     @staticmethod
@@ -372,6 +448,33 @@ class GraphExecutionHandler:
     @property
     def limits(self) -> GraphLimits:
         return self._limits
+
+    async def aclose(self) -> None:
+        await self._provider.aclose()
+
+
+def _state_plan_version(result: dict[str, Any]) -> int | None:
+    raw = result.get("plan_version")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None
+    return raw
+
+
+def _interrupt_approval_id(result: dict[str, Any]) -> uuid.UUID | None:
+    interrupts = result.get("__interrupt__")
+    if not isinstance(interrupts, list | tuple):
+        return None
+    for item in interrupts:
+        value = item.get("value") if isinstance(item, dict) else getattr(item, "value", None)
+        if not isinstance(value, dict):
+            continue
+        raw = value.get("approval_id")
+        if isinstance(raw, str):
+            try:
+                return uuid.UUID(raw)
+            except ValueError:
+                return None
+    return None
 
 
 def build_graph_execution_handler(

@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import (
 from app.agent.coordinator import ExecutionCoordinator
 from app.agent.errors import CoordinatorStoppedError, RuntimeNotConfiguredError
 from app.agent.manager import ExecutionContext, ExecutionManager, ExecutionOutcome
+from app.agent.recovery import RecoveryService
 from app.main import create_app
 from app.models.execution_run import ExecutionRun
 from app.models.task import Task
@@ -39,6 +40,7 @@ from app.models.user import User
 from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository, LeaseFence
 from app.repositories.task import TaskRepository
 from app.repositories.user import UserRepository
+from app.services.approval import ApprovalService
 from app.services.run import RunStateService
 from tests.conftest import BACKEND_DIR, TEST_SECRET, make_settings
 
@@ -967,3 +969,186 @@ async def _task_status(
     async with sessions() as session:
         task = await session.get(Task, task_id)
         return task.status if task is not None else None
+
+
+async def test_recovery_holds_no_lease_until_a_local_slot_is_available(
+    runtime_sessions: async_sessionmaker[AsyncSession], coordinator_db_url: str
+) -> None:
+    user_id, task_id, run_id = await _seed_run(runtime_sessions)
+    coordinator = ExecutionCoordinator(
+        settings=_settings(coordinator_db_url, max_concurrent_tasks=1),
+        session_factory=runtime_sessions,
+        handler=QuickHandler(),
+    )
+    try:
+        async with runtime_sessions() as session:
+            await session.execute(
+                text(
+                    "UPDATE execution_runs SET status='running', execution_owner=NULL, "
+                    "lease_expires_at=NULL WHERE id=:id"
+                ),
+                {"id": run_id},
+            )
+            await session.execute(
+                text("UPDATE tasks SET status='running' WHERE id=:id"), {"id": task_id}
+            )
+            await session.commit()
+
+        recovery = RecoveryService(
+            settings=coordinator.settings,
+            session_factory=runtime_sessions,
+            instance_id=coordinator.instance_id,
+            approvals=ApprovalService(session_factory=runtime_sessions),
+            admission=coordinator,
+        )
+        assert await coordinator.try_acquire_execution_slot()
+        await recovery.scan_once()
+        async with runtime_sessions() as session:
+            run = await session.get(ExecutionRun, run_id)
+        assert run is not None
+        assert run.execution_owner is None
+        assert run.lease_generation == 0
+        assert run.lease_expires_at is None
+
+        coordinator.release_execution_slot()
+        await recovery.scan_once()
+        await _wait_until(lambda: _task_is(runtime_sessions, task_id, "completed"))
+        async with runtime_sessions() as session:
+            run = await session.get(ExecutionRun, run_id)
+        assert run is not None
+        assert run.lease_generation == 1
+        assert run.execution_owner == coordinator.instance_id
+    finally:
+        await coordinator.stop()
+        await _delete_user(runtime_sessions, user_id)
+
+
+async def test_recovery_shutdown_during_claim_keeps_lease_and_releases_slot(
+    runtime_sessions: async_sessionmaker[AsyncSession], coordinator_db_url: str
+) -> None:
+    """Shutdown after the atomic claim but before Manager start: no execution."""
+    user_id, task_id, run_id = await _seed_run(runtime_sessions)
+    coordinator = ExecutionCoordinator(
+        settings=_settings(coordinator_db_url, max_concurrent_tasks=1),
+        session_factory=runtime_sessions,
+        handler=QuickHandler(),
+    )
+
+    class _StopAfterSlot:
+        async def try_acquire_execution_slot(self) -> bool:
+            acquired = await coordinator.try_acquire_execution_slot()
+            if acquired:
+                report = await coordinator.stop()
+                assert report.clean
+            return acquired
+
+        def release_execution_slot(self) -> None:
+            coordinator.release_execution_slot()
+
+        async def start_with_slot(self, claimed: ClaimedRun, resume: dict | None) -> bool:
+            return await coordinator.start_with_slot(claimed, resume)
+
+    try:
+        recovery = RecoveryService(
+            settings=coordinator.settings,
+            session_factory=runtime_sessions,
+            instance_id=coordinator.instance_id,
+            approvals=ApprovalService(session_factory=runtime_sessions),
+            admission=_StopAfterSlot(),
+        )
+        await recovery.scan_once()
+        async with runtime_sessions() as session:
+            run = await session.get(ExecutionRun, run_id)
+            task = await session.get(Task, task_id)
+        assert run is not None and task is not None
+        assert run.status == "pending"
+        assert run.execution_owner == coordinator.instance_id
+        assert run.lease_generation == 1
+        assert run.lease_expires_at is not None
+        assert task.status == "pending"
+        assert coordinator.available_slots == 1
+    finally:
+        await coordinator.stop()
+        await _delete_user(runtime_sessions, user_id)
+
+
+async def test_coordinator_shutdown_includes_recovery_in_the_single_budget(
+    coordinator_db_url: str,
+) -> None:
+    class _SlowRecovery:
+        async def stop(self) -> None:
+            await asyncio.sleep(10)
+
+    coordinator = ExecutionCoordinator(
+        settings=_settings(
+            coordinator_db_url,
+            shutdown_timeout_seconds=0.2,
+        ),
+        session_factory=None,  # type: ignore[arg-type]
+        handler=QuickHandler(),
+    )
+    coordinator.attach_recovery(_SlowRecovery())  # type: ignore[arg-type]
+    started = time.monotonic()
+    report = await coordinator.stop()
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.6, f"recovery shutdown exceeded budget: {elapsed:.3f}s"
+    assert report.recovery_stopped is False
+    assert report.clean is False
+
+
+async def test_dispatcher_slot_blocks_recovery_until_it_is_released(
+    runtime_sessions: async_sessionmaker[AsyncSession], coordinator_db_url: str
+) -> None:
+    first_user, first_task, _ = await _seed_run(runtime_sessions, priority=-100)
+    second_user, second_task, second_run = await _seed_run(runtime_sessions, priority=-99)
+    handler = BlockingHandler()
+    coordinator = ExecutionCoordinator(
+        settings=_settings(coordinator_db_url, max_concurrent_tasks=1),
+        session_factory=runtime_sessions,
+        handler=handler,
+    )
+    try:
+        await coordinator.start()
+        await asyncio.wait_for(handler.started.wait(), timeout=5)
+        assert coordinator.manager.active_run_ids != frozenset()
+
+        async with runtime_sessions() as session:
+            await session.execute(
+                text(
+                    "UPDATE execution_runs SET status='running', execution_owner=NULL, "
+                    "lease_expires_at=NULL WHERE id=:id"
+                ),
+                {"id": second_run},
+            )
+            await session.execute(
+                text("UPDATE tasks SET status='running' WHERE id=:id"), {"id": second_task}
+            )
+            await session.commit()
+        recovery = RecoveryService(
+            settings=coordinator.settings,
+            session_factory=runtime_sessions,
+            instance_id=coordinator.instance_id,
+            approvals=ApprovalService(session_factory=runtime_sessions),
+            admission=coordinator,
+        )
+        await recovery.scan_once()
+        async with runtime_sessions() as session:
+            run = await session.get(ExecutionRun, second_run)
+        assert run is not None and run.execution_owner is None
+        assert run.lease_generation == 0
+
+        handler.release.set()
+        await _wait_until(lambda: _task_is(runtime_sessions, first_task, "completed"))
+
+        async def scan_until_second_completes() -> bool:
+            await recovery.scan_once()
+            return await _task_is(runtime_sessions, second_task, "completed")
+
+        await _wait_until(scan_until_second_completes, timeout_seconds=5)
+        async with runtime_sessions() as session:
+            run = await session.get(ExecutionRun, second_run)
+        assert run is not None and run.lease_generation == 1
+    finally:
+        await coordinator.stop()
+        await _delete_user(runtime_sessions, first_user)
+        await _delete_user(runtime_sessions, second_user)

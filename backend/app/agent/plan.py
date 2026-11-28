@@ -312,7 +312,9 @@ class PlanValidator:
                     message="03-B 不允许具有外部副作用的工具",
                 )
             )
-        if definition.risk_level not in self._allowed_risk_levels:
+        if definition.risk_level not in self._allowed_risk_levels and not (
+            definition.requires_approval and self._allow_approval_required
+        ):
             issues.append(
                 PlanValidationIssue(
                     code="risk_level_not_permitted",

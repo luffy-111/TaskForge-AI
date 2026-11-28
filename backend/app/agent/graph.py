@@ -13,6 +13,7 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.nodes import (
+    approval_gate_node,
     execution_node,
     finalize_node,
     observation_node,
@@ -30,6 +31,7 @@ NODE_NAMES = (
     "planning",
     "plan_validation",
     "execution",
+    "approval_gate",
     "tool_dispatch",
     "observation",
     "verification",
@@ -50,6 +52,7 @@ class GraphFactory:
         builder.add_node("planning", self._planning)
         builder.add_node("plan_validation", self._plan_validation)
         builder.add_node("execution", self._execution)
+        builder.add_node("approval_gate", self._approval_gate)
         builder.add_node("tool_dispatch", self._tool_dispatch)
         builder.add_node("observation", self._observation)
         builder.add_node("verification", self._verification)
@@ -77,9 +80,19 @@ class GraphFactory:
             _route_after_execution,
             {
                 "tool_dispatch": "tool_dispatch",
+                "approval": "approval_gate",
                 "observation": "observation",
                 "execution": "execution",
                 "verification": "verification",
+                "finalize": "finalize",
+            },
+        )
+        builder.add_conditional_edges(
+            "approval_gate",
+            _route_after_approval,
+            {
+                "tool_dispatch": "tool_dispatch",
+                "observation": "observation",
                 "finalize": "finalize",
             },
         )
@@ -133,6 +146,9 @@ class GraphFactory:
     async def _execution(self, state: AgentState) -> dict[str, Any]:
         return await execution_node(self._services, state)
 
+    async def _approval_gate(self, state: AgentState) -> dict[str, Any]:
+        return await approval_gate_node(self._services, state)
+
     async def _tool_dispatch(self, state: AgentState) -> dict[str, Any]:
         return await tool_dispatch_node(self._services, state)
 
@@ -171,12 +187,23 @@ def _route_after_execution(state: AgentState) -> str:
     action = state.get("next_action")
     if action == "tool_dispatch":
         return "tool_dispatch"
+    if action == "approval":
+        return "approval"
     if action == "observation":
         return "observation"
     if action == "execute":
         return "execution"
     if action == "verify":
         return "verification"
+    return "finalize"
+
+
+def _route_after_approval(state: AgentState) -> str:
+    action = state.get("next_action")
+    if action == "tool_dispatch":
+        return "tool_dispatch"
+    if action == "observation":
+        return "observation"
     return "finalize"
 
 

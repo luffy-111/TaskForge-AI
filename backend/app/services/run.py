@@ -102,6 +102,95 @@ class RunStateService:
             await session.commit()
             return True
 
+    async def begin_execution(
+        self,
+        claimed: ClaimedRun,
+        *,
+        resume_reason: str | None = None,
+    ) -> bool:
+        """Begin or resume an execution while preserving Task -> Run lock order.
+
+        Unlike ``start_run`` this accepts ``running`` and ``waiting_approval``
+        so a new lease generation can resume an interrupted graph. The status
+        transition and the audit event commit atomically.
+        """
+        async with self._session_factory() as session:
+            task = (
+                await session.execute(
+                    select(Task)
+                    .where(
+                        Task.id == claimed.task_id,
+                        Task.user_id == claimed.user_id,
+                        Task.deleted_at.is_(None),
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if task is None:
+                await session.rollback()
+                return False
+            run = (
+                await session.execute(
+                    select(ExecutionRun)
+                    .where(
+                        ExecutionRun.id == claimed.run_id,
+                        ExecutionRun.task_id == claimed.task_id,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if run is None:
+                await session.rollback()
+                return False
+            db_now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+            if (
+                run.execution_owner != claimed.fence.owner
+                or run.lease_generation != claimed.fence.generation
+                or run.lease_expires_at is None
+                or run.lease_expires_at <= db_now
+                or run.status not in ("pending", "running", "waiting_approval")
+                or task.status not in ("pending", "running", "waiting_approval")
+            ):
+                await session.rollback()
+                return False
+
+            previous_run_status = run.status
+            previous_task_status = task.status
+            if task.status == "pending":
+                task.started_at = db_now
+            task.status = "running"
+            task.updated_at = db_now
+            task.version += 1
+            run.status = "running"
+            run.started_at = run.started_at or db_now
+            run.updated_at = db_now
+            run.version += 1
+
+            if previous_run_status == "pending":
+                event_type = "run_started"
+            elif previous_run_status == "waiting_approval":
+                event_type = "run_resumed"
+            elif previous_task_status != "running":
+                event_type = "run_resumed"
+            elif resume_reason is not None:
+                event_type = "run_resumed"
+            else:
+                event_type = None
+            if event_type is not None:
+                await TaskEventRepository(session).append_run_event(
+                    run_id=claimed.run_id,
+                    event_type=event_type,
+                    event_source="runtime",
+                    event_data={
+                        "task_id": str(claimed.task_id),
+                        "previous_run_status": previous_run_status,
+                        "resume_reason": resume_reason,
+                    },
+                    fence=claimed.fence,
+                )
+            await session.commit()
+            return True
+
     async def finish_run(
         self,
         claimed: ClaimedRun,

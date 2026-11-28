@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     task_timeout_seconds: int = 1800
     lease_ttl_seconds: int = 60
     lease_heartbeat_seconds: float = 15.0
+    # Batch 03-D approval and recovery. Approvals never outlive the Run budget.
+    approval_ttl_seconds: int = Field(
+        default=1800, ge=1, validation_alias="TASKFORGE_APPROVAL_TTL_SECONDS"
+    )
+    recovery_scan_interval_seconds: float = Field(
+        default=15.0, gt=0, validation_alias="TASKFORGE_RECOVERY_SCAN_INTERVAL_SECONDS"
+    )
+    recovery_enabled: bool = Field(default=False, validation_alias="TASKFORGE_RECOVERY_ENABLED")
 
     # Batch 03-A Runtime 控制面。默认关闭：没有 ExecutionHandler 时，
     # Coordinator 必须 fail-closed，绝不领取任务。

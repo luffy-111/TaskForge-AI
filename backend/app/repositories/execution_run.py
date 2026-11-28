@@ -255,6 +255,10 @@ class ExecutionRunRepository:
         )
         return int(result.scalar_one())
 
+    async def count_active_for_user(self, user_id: uuid.UUID) -> int:
+        """Active execution count used by admission checks (no cross-process claim)."""
+        return await self._count_active_for_user(user_id)
+
     async def claim_next_pending(
         self,
         *,
@@ -277,6 +281,8 @@ class ExecutionRunRepository:
             .join(task_alias, task_alias.id == active_alias.task_id)
             .where(
                 task_alias.user_id == Task.user_id,
+                task_alias.deleted_at.is_(None),
+                task_alias.status.in_(("pending", "running", "waiting_approval")),
                 or_(
                     active_alias.status.in_(("running", "waiting_approval")),
                     and_(
@@ -295,6 +301,8 @@ class ExecutionRunRepository:
             .join(Task, Task.id == ExecutionRun.task_id)
             .where(
                 ExecutionRun.status == "pending",
+                Task.status.in_(("pending", "running", "waiting_approval")),
+                Task.deleted_at.is_(None),
                 # pending Run 可能已带有有效租约（已领取但尚未开始）。它属于
                 # 活动执行，绝不能再次成为候选，否则会遮蔽其他可领取的 Run。
                 or_(
@@ -378,7 +386,8 @@ class ExecutionRunRepository:
         run = result.scalar_one_or_none()
         if run is None:
             return None
-        now = _now()
+        # The caller already holds the Run row lock; sample DB time afterwards.
+        now = await _db_now(self.session)
         run.status = "cancelled"
         run.completed_at = now
         run.version += 1

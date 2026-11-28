@@ -161,7 +161,6 @@ class TaskRepository:
         """
         if self.user_id is None:
             raise RuntimeError("cancel_if_cancellable requires a scoped user_id")
-        now = _now()
         result = await self.session.execute(
             update(Task)
             .where(
@@ -173,8 +172,8 @@ class TaskRepository:
             .values(
                 status="cancelled",
                 version=Task.version + 1,
-                completed_at=now,
-                updated_at=now,
+                completed_at=func.clock_timestamp(),
+                updated_at=func.clock_timestamp(),
             )
         )
         if not cast(CursorResult[Any], result).rowcount:

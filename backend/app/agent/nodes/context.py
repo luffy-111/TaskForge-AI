@@ -18,6 +18,7 @@ from app.agent.replanner import Replanner
 from app.agent.semantic_verifier import SemanticVerifier
 from app.agent.verification import DeterministicVerifier, VerificationStore
 from app.providers.base import BaseProvider
+from app.services.approval import ApprovalService
 from app.services.tool_execution import (
     ToolCallLimits,
     ToolExecutionContext,
@@ -42,6 +43,7 @@ class GraphServices:
     semantic_verifier: SemanticVerifier
     replanner: Replanner
     verification_store: VerificationStore
+    approvals: ApprovalService
     deadline_at: datetime
 
     @property

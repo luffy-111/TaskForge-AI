@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,10 +66,16 @@ async def get_task(
 @router.post("/{task_id}/cancel")
 async def cancel_task(
     task_id: uuid.UUID,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     service = TaskService(db, current_user.id)
     task = await service.cancel(task_id)
+    # Local cancellation is only an optimization after the DB commit; the
+    # coordinator may still be in the middle of a fenced write.
+    coordinator = getattr(request.app.state, "coordinator", None)
+    if coordinator is not None and service.last_cancelled_run_id is not None:
+        coordinator.cancel_local(service.last_cancelled_run_id)
     body = TaskCancelled.model_validate(task).model_dump(mode="json")
     return JSONResponse(status_code=200, content=success(body))

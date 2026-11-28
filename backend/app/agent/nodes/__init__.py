@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.agent.nodes.approval_gate import approval_gate_node
 from app.agent.nodes.context import GraphServices
 from app.agent.nodes.execution import execution_node
 from app.agent.nodes.finalize import finalize_node
@@ -15,6 +16,7 @@ from app.agent.nodes.verification import verification_node
 
 __all__ = [
     "GraphServices",
+    "approval_gate_node",
     "execution_node",
     "finalize_node",
     "observation_node",

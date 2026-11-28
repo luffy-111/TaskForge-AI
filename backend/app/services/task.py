@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
@@ -14,7 +15,10 @@ from app.core.exceptions import (
     ValidationAppError,
 )
 from app.core.idempotency import build_request_fingerprint
+from app.models.approval import Approval
 from app.models.task import Task
+from app.models.tool_call import ToolCall as ToolCallModel
+from app.models.tool_result import ToolResult as ToolResultModel
 from app.repositories.conversation import ConversationRepository
 from app.repositories.execution_run import ExecutionRunRepository
 from app.repositories.task import TaskRepository
@@ -44,6 +48,7 @@ class TaskService:
         self.runs = ExecutionRunRepository(session, user_id)
         self.events = TaskEventRepository(session)
         self.messages = MessageService(session, user_id)
+        self.last_cancelled_run_id: uuid.UUID | None = None
 
     async def create(self, payload: TaskCreate, idempotency_key: str | None) -> tuple[Task, bool]:
         if payload.conversation_id is not None:
@@ -134,14 +139,108 @@ class TaskService:
             raise InvalidStateError("Task cannot be cancelled in its current state")
 
         run = await self.runs.cancel_active_for_task(task_id)
-        if run is not None:
-            # 用户侧取消事件在 Run 刚进入终态的同一事务中追加；
-            # 执行侧写入仍必须带 fence 且不得写终态 Run。
+        if run is None:
+            return cancelled
+        self.last_cancelled_run_id = run.id
+
+        db_now = (await self.session.execute(select(func.clock_timestamp()))).scalar_one()
+        calls = list(
+            (
+                await self.session.execute(
+                    select(ToolCallModel)
+                    .where(
+                        ToolCallModel.run_id == run.id,
+                        ToolCallModel.status.in_(("pending", "running")),
+                    )
+                    .order_by(ToolCallModel.created_at.asc(), ToolCallModel.id.asc())
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        approvals = list(
+            (
+                await self.session.execute(
+                    select(Approval)
+                    .where(
+                        Approval.run_id == run.id,
+                        Approval.status == "pending",
+                    )
+                    .with_for_update()
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for approval in approvals:
+            approval.status = "rejected"
+            approval.decision_reason = "task cancelled"
+            approval.decided_at = db_now
+            approval.version += 1
+            approval.updated_at = db_now
             await self.events.append_run_event(
                 run_id=run.id,
-                event_type="run_cancelled",
+                event_type="approval_rejected",
                 event_source="system",
-                event_data={"reason": "user_cancelled"},
+                event_data={
+                    "approval_id": str(approval.id),
+                    "tool_call_id": (str(approval.tool_call_id) if approval.tool_call_id else None),
+                    "status": "rejected",
+                    "reason": "task cancelled",
+                },
                 allow_terminal=True,
             )
+
+        for call in calls:
+            latest = (
+                await self.session.execute(
+                    select(ToolResultModel)
+                    .where(ToolResultModel.tool_call_id == call.id)
+                    .order_by(ToolResultModel.attempt_number.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            attempt = (latest.attempt_number + 1) if latest is not None else 1
+            was_running = call.status == "running"
+            result = ToolResultModel(
+                tool_call_id=call.id,
+                attempt_number=attempt,
+                outcome="uncertain" if was_running else "failed",
+                output_data=None,
+                error_type="task_cancelled",
+                error_message=(
+                    "执行被取消，运行中的工具结果未知" if was_running else "任务在工具开始前被取消"
+                ),
+                execution_time_ms=None,
+                raw_response=None,
+            )
+            self.session.add(result)
+            call.status = "uncertain" if was_running else "failed"
+            call.completed_at = db_now
+            call.updated_at = db_now
+            await self.events.append_run_event(
+                run_id=run.id,
+                event_type=("tool_call_uncertain" if was_running else "tool_call_failed"),
+                event_source="system",
+                event_data={
+                    "tool_name": call.tool_name,
+                    "logical_call_id": call.logical_call_id,
+                    "attempt_number": attempt,
+                    "error_type": "task_cancelled",
+                    "uncertain": was_running,
+                },
+                allow_terminal=True,
+            )
+        await self.session.flush()
+
+        # 用户侧取消事件在 Run 刚进入终态的同一事务中追加；
+        # 执行侧写入仍必须带 fence 且不得写终态 Run。
+        await self.events.append_run_event(
+            run_id=run.id,
+            event_type="run_cancelled",
+            event_source="system",
+            event_data={"reason": "user_cancelled"},
+            allow_terminal=True,
+        )
         return cancelled

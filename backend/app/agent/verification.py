@@ -306,7 +306,9 @@ class DeterministicVerifier:
         self._session_factory = session_factory
 
     async def verify(self, identity: PlanIdentity) -> DeterministicResult:
-        facts = await self._collect(identity)
+        return self.verify_facts(await self._collect(identity))
+
+    def verify_facts(self, facts: VerificationFacts) -> DeterministicResult:
         checks: list[VerificationCheck] = []
 
         def add(code: str, passed: bool, message: str) -> None:
@@ -458,63 +460,75 @@ class DeterministicVerifier:
                 user_id=identity.user_id,
                 fence=identity.fence,
             )
-            task = await session.get(Task, identity.task_id)
-            all_steps = await ExecutionStepRepository(session).list_for_run(identity.run_id)
-            latest = max((step.plan_version for step in all_steps), default=0)
-            current = [step for step in all_steps if step.plan_version == latest]
-            historical = [
-                step
-                for step in all_steps
-                if step.plan_version < latest and step.status == "completed"
-            ]
-            acceptance = _acceptance_criteria(current, task)
-            evidence_step_ids = [step.id for step in (*current, *historical)]
-            calls: list[ToolCallModel] = []
-            results: list[ToolResultModel] = []
-            if evidence_step_ids:
-                calls = list(
-                    (
-                        await session.execute(
-                            select(ToolCallModel)
-                            .where(
-                                ToolCallModel.run_id == identity.run_id,
-                                ToolCallModel.step_id.in_(evidence_step_ids),
-                            )
-                            .order_by(
-                                ToolCallModel.created_at.asc(),
-                                ToolCallModel.id.asc(),
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            if calls:
-                results = list(
-                    (
-                        await session.execute(
-                            select(ToolResultModel)
-                            .where(ToolResultModel.tool_call_id.in_([call.id for call in calls]))
-                            .order_by(
-                                ToolResultModel.created_at.asc(),
-                                ToolResultModel.id.asc(),
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            facts = VerificationFacts(
-                plan_version=latest,
-                objective=task.objective if task is not None else "",
-                acceptance_criteria=tuple(acceptance),
-                steps=tuple(_step_evidence(step) for step in current),
-                historical_completed_steps=tuple(_step_evidence(step) for step in historical),
-                calls=tuple(_call_evidence(call) for call in calls),
-                results=tuple(_result_evidence(result) for result in results),
-            )
+            facts = await collect_verification_facts(session, identity)
             await session.rollback()
             return facts
+
+
+async def collect_verification_facts(
+    session: AsyncSession,
+    identity: PlanIdentity,
+) -> VerificationFacts:
+    """Read verification facts from the business database using one session.
+
+    The caller owns the transaction and the Run row lock. Finalization and the
+    normal verifier therefore evaluate exactly the same server-owned facts.
+    """
+    task = await session.get(Task, identity.task_id)
+    if task is None or task.user_id != identity.user_id:
+        raise InvalidStateError("Task not found for verification facts")
+    all_steps = await ExecutionStepRepository(session).list_for_run(identity.run_id)
+    latest = max((step.plan_version for step in all_steps), default=0)
+    current = [step for step in all_steps if step.plan_version == latest]
+    historical = [
+        step for step in all_steps if step.plan_version < latest and step.status == "completed"
+    ]
+    acceptance = _acceptance_criteria(current, task)
+    evidence_step_ids = [step.id for step in (*current, *historical)]
+    calls: list[ToolCallModel] = []
+    results: list[ToolResultModel] = []
+    if evidence_step_ids:
+        calls = list(
+            (
+                await session.execute(
+                    select(ToolCallModel)
+                    .where(
+                        ToolCallModel.run_id == identity.run_id,
+                        ToolCallModel.step_id.in_(evidence_step_ids),
+                    )
+                    .order_by(
+                        ToolCallModel.created_at.asc(),
+                        ToolCallModel.id.asc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    if calls:
+        results = list(
+            (
+                await session.execute(
+                    select(ToolResultModel)
+                    .where(ToolResultModel.tool_call_id.in_([call.id for call in calls]))
+                    .order_by(
+                        ToolResultModel.created_at.asc(),
+                        ToolResultModel.id.asc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    return VerificationFacts(
+        plan_version=latest,
+        objective=task.objective,
+        acceptance_criteria=tuple(acceptance),
+        steps=tuple(_step_evidence(step) for step in current),
+        historical_completed_steps=tuple(_step_evidence(step) for step in historical),
+        calls=tuple(_call_evidence(call) for call in calls),
+        results=tuple(_result_evidence(result) for result in results),
+    )
 
 
 def _deterministic_failure(
