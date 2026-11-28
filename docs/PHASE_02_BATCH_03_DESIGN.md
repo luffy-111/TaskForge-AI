@@ -974,6 +974,27 @@ flowchart LR
   FakeProvider 正常路径、checkpoint。
 - 验收：单步/多步执行；非法计划拒绝；工具审计；恢复不重复执行 completed 工具；
   计划调用不伪造平台 ID。
+- 实施状态（2026-11-28）：**03-B 已实施并通过本批验收（CLOSED）**。交付、测试与
+  真实 PostgreSQL 16.16 验收见 `docs/PHASE_02_BATCH_03B_REPORT.md`。本批仍不实现
+  完整 Verifier/Replanner/ApprovalService/终态提交；生产 Runtime 继续默认关闭。
+
+#### 03-B `stage_completed` 的过渡语义（临时，必须由 03-C/03-D 替换）
+
+- `ExecutionOutcome.status="stage_completed"` 只表示一次 Graph 阶段执行结束，是
+  **进程内结果**，不是 Task/Run 数据库状态，也不是正式成功。
+- Manager 不写 `execution_runs`/`tasks` 终态，不写 `tasks.final_answer`，不提前释放
+  租约；Run 保持 `running`。最后 Checkpoint 写入时 Run 仍为 `running`，避免
+  `FencedSaver` 因提前终态拒绝写入。
+- Handler 返回后，`_execute()` 的 `finally` 设置停机事件、停止 Heartbeat、移除本地
+  执行记录；Dispatcher 的进程内 Semaphore 在本地执行 Task 完成回调中释放，即本地
+  资源清理完成后才腾出槽位。Semaphore 仍只是进程槽位，不构成跨进程并发控制。
+- 取消/停机/租约丢失均不写业务终态，也不伪造失败；Run 由租约过期后的新执行者接管。
+- 03-C/03-D 必须以“图外终态提交”替换本路径：Verifier 通过后由图外 Runtime 在独立
+  事务写 Task/Run `completed` 与 `final_answer`；验证失败写 `failed`；终态写入失败
+  需补写且不得重跑外部副作用。Graph 节点不得直接写终态，任何路径都不得把
+  `stage_completed` 当成成功或跳过 Verifier。
+- 恢复/审批/取消场景由 03-D RecoveryService 与 ApprovalService 接管；在生产 Runtime
+  默认关闭状态解除前，必须完成上述替换并通过真实 PostgreSQL 与停机验收。
 
 ### 03-C Verifier / Replanner / 预算
 

@@ -76,6 +76,23 @@ class Settings(BaseSettings):
         default=30.0, gt=0, validation_alias="TASKFORGE_SHUTDOWN_TIMEOUT_SECONDS"
     )
 
+    # Batch 03-B 有界执行保护。完整持久化预算体系由 03-C 提供；这里只给出
+    # 服务端冻结的硬上限，模型输出不得修改。
+    step_timeout_seconds: float = Field(
+        default=300.0, gt=0, validation_alias="TASKFORGE_STEP_TIMEOUT_SECONDS"
+    )
+    max_steps: int = Field(default=50, ge=1, le=50, validation_alias="TASKFORGE_MAX_STEPS")
+    max_llm_calls: int = Field(default=30, ge=1, validation_alias="TASKFORGE_MAX_LLM_CALLS")
+    max_tool_calls: int = Field(default=100, ge=1, validation_alias="TASKFORGE_MAX_TOOL_CALLS")
+    max_tool_calls_per_step: int = Field(
+        default=10, ge=1, validation_alias="TASKFORGE_MAX_TOOL_CALLS_PER_STEP"
+    )
+    max_replans: int = Field(default=3, ge=0, validation_alias="TASKFORGE_MAX_REPLANS")
+    max_tokens: int = Field(default=100_000, ge=0, validation_alias="TASKFORGE_MAX_TOKENS")
+    graph_recursion_limit: int = Field(
+        default=256, ge=20, le=1000, validation_alias="TASKFORGE_GRAPH_RECURSION_LIMIT"
+    )
+
     # LangGraph PostgreSQL checkpointer. Namespaced to avoid shared-host clashes.
     checkpoint_enabled: bool = Field(default=True, validation_alias="TASKFORGE_CHECKPOINT_ENABLED")
     checkpoint_pool_min_size: int = Field(

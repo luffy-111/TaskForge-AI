@@ -22,7 +22,7 @@ from app.services.run import RunStateService
 
 logger = logging.getLogger(__name__)
 
-ExecutionStatus = Literal["completed", "failed"]
+ExecutionStatus = Literal["completed", "failed", "stage_completed"]
 
 # 停机总预算按单调时间统一分配：先等待安全点，再给取消一个有界宽限。
 _SAFE_POINT_FRACTION = 0.8
@@ -51,6 +51,13 @@ class ExecutionContext:
 
 @dataclass(frozen=True)
 class ExecutionOutcome:
+    """Handler 返回结果。
+
+    ``stage_completed`` 表示 03-B Graph 阶段结束但**不是**正式 Task 成功终态：
+    Manager 不会写入 Task/Run 终态，Run 保持 running，等待后续 Verifier/终态
+    提交或租约过期后的恢复流程。
+    """
+
     status: ExecutionStatus
     final_answer: str | None = None
     failure_reason: str | None = None
@@ -162,7 +169,19 @@ class ExecutionManager:
         try:
             outcome = await self._handler.run(record.context)
             if not record.lease_lost and not record.shutdown_timed_out:
-                await self._finish(record, outcome)
+                if outcome.status in ("completed", "failed"):
+                    await self._finish(record, outcome)
+                else:
+                    # 03-B 阶段结果：不写 Task/Run 终态，不把未验证结果当成成功。
+                    logger.info(
+                        "execution_stage_completed",
+                        extra={
+                            "extra_fields": {
+                                "run_id": str(record.claimed.run_id),
+                                "failure_reason": outcome.failure_reason,
+                            }
+                        },
+                    )
         except asyncio.CancelledError:
             # 停机或租约丢失时，Run 必须保持非终态，等待租约过期后的新执行者接管。
             raise
@@ -187,10 +206,13 @@ class ExecutionManager:
             self._records.pop(record.claimed.run_id, None)
 
     async def _finish(self, record: ExecutionRecord, outcome: ExecutionOutcome) -> None:
+        status = outcome.status
+        if status not in ("completed", "failed"):
+            return
         try:
             await self._run_state.finish_run(
                 record.claimed,
-                status=outcome.status,
+                status=status,
                 final_answer=outcome.final_answer,
                 failure_reason=outcome.failure_reason,
             )

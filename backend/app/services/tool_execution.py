@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import InvalidStateError, LeaseConflictError, NotFoundError
 from app.core.idempotency import build_tool_idempotency_key, build_tool_request_hash
+from app.models.approval import Approval
 from app.models.execution_run import ExecutionRun
 from app.models.execution_step import ExecutionStep
 from app.models.task import Task
@@ -41,8 +42,10 @@ from app.providers.schemas import tool_result_content
 from app.repositories.execution_run import LeaseFence
 from app.repositories.task_event import TaskEventRepository
 from app.tools.exceptions import (
+    ToolApprovalRequired,
     ToolConcurrentExecution,
     ToolIdempotencyConflict,
+    ToolPolicyViolation,
     ToolValidationError,
 )
 from app.tools.registry import ToolRegistry
@@ -50,6 +53,10 @@ from app.tools.schemas import ToolContext, ToolDefinition, ToolOutcome, ToolResu
 
 EXECUTABLE_RUN_STATUSES = ("running", "waiting_approval")
 TERMINAL_CALL_STATUSES = ("completed", "failed", "timeout", "uncertain")
+
+# 仅用于同一进程内对“已开始但尚未执行”的快照做重入保护。跨进程安全仍由
+# 数据库状态、租约 generation 与 retry_count 保证；该集合不构成全局并发控制。
+_IN_FLIGHT_STARTED_CALLS: set[tuple[uuid.UUID, uuid.UUID]] = set()
 MAX_OUTPUT_BYTES = 1_048_576 - 4096  # 为 outcome/error 包装与 JSON 分隔符预留空间
 MAX_ERROR_CHARS = 4096
 
@@ -90,7 +97,8 @@ class ToolExecutionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tool_call_id: uuid.UUID
-    provider_tool_call_id: str
+    # 计划驱动的调用没有平台协议 ID；绝不伪造。
+    provider_tool_call_id: str | None
     logical_call_id: str
     tool_name: str
     attempt_number: int = Field(ge=1)
@@ -102,6 +110,8 @@ class ToolExecutionResponse(BaseModel):
     reused: bool = False
 
     def to_provider_response(self) -> ProviderToolResponse:
+        if self.provider_tool_call_id is None:
+            raise InvalidStateError("计划驱动调用没有平台 tool_call_id，不能转换为 Provider 消息")
         return ProviderToolResponse(
             tool_call_id=self.provider_tool_call_id,
             name=self.tool_name,
@@ -115,12 +125,39 @@ class ToolExecutionResponse(BaseModel):
         )
 
 
+class PlannedToolCall(BaseModel):
+    """计划驱动的工具请求；没有平台协议 ID，也不得伪造。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    logical_call_id: str = Field(min_length=1, max_length=100)
+    tool_name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,99}$")
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolCallRequest:
+    """Provider 路径与计划路径在服务内部统一后的请求。
+
+    Provider 路径必须携带平台 ``model_tool_call_id``；计划路径必须为 ``None``。
+    """
+
+    tool_name: str
+    arguments: dict[str, Any]
+    logical_call_id: str | None
+    model_tool_call_id: str | None
+
+    def __post_init__(self) -> None:
+        if self.model_tool_call_id is None and self.logical_call_id is None:
+            raise ValueError("工具调用必须提供平台 ID 或计划逻辑 ID")
+
+
 @dataclass(frozen=True)
 class PreparedToolCall:
     """已提交到数据库、可以安全执行的逻辑调用。"""
 
     tool_call_id: uuid.UUID
-    provider_tool_call_id: str
+    provider_tool_call_id: str | None
     logical_call_id: str
     tool_name: str
     parameters: dict[str, Any]
@@ -132,6 +169,22 @@ class PreparedToolCall:
     claim_retry_count: int
     validated_params: BaseModel | None = None
     terminal: ToolExecutionResponse | None = None
+    # prepared: pending 记录已提交但尚未开始；started: 已写 started 事件；
+    # terminal: 已有终态结果，调用方只能复用。
+    phase: str = "started"
+
+
+@dataclass(frozen=True)
+class _ResolvedRequest:
+    logical_id: str
+    tool_name: str
+    params: dict[str, Any]
+    definition: ToolDefinition | None
+    validated: BaseModel | None
+    request_hash: str
+    idempotency_key: str
+    rejection_type: str | None = None
+    rejection_message: str | None = None
 
 
 def _truncate_error(message: str | None) -> str | None:
@@ -188,10 +241,500 @@ class ToolExecutionService:
         )
         if prepared.terminal is not None:
             return prepared.terminal
+        return await self._execute_prepared_tool(prepared, context=context, fence=fence)
+
+    async def begin_call(
+        self,
+        call: ProviderToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+        call_index: int = 0,
+        logical_call_id: str | None = None,
+        retry_failed: bool = False,
+    ) -> PreparedToolCall:
+        """Provider 路径：校验工具与参数，创建并开始逻辑调用（保留既有语义）。
+
+        该路径由模型真实 Tool Calling 响应驱动，平台 ``tool_call_id`` 必须存在。
+        """
+        logical_id = logical_call_id or self._derive_logical_call_id(context, call, call_index)
+        if len(logical_id) > 100:
+            raise ValueError("logical_call_id 不能超过 100 个字符")
+        resolved = self._resolve_request(
+            ToolCallRequest(
+                tool_name=call.name,
+                arguments=dict(call.arguments),
+                logical_call_id=logical_id,
+                model_tool_call_id=call.id,
+            ),
+            context=context,
+        )
+        if resolved.rejection_type is not None:
+            return await self._record_rejection(
+                model_tool_call_id=call.id,
+                tool_name=resolved.tool_name,
+                context=context,
+                fence=fence,
+                logical_id=resolved.logical_id,
+                params=resolved.params,
+                request_hash=resolved.request_hash,
+                idem_key=resolved.idempotency_key,
+                definition=resolved.definition,
+                error_type=resolved.rejection_type,
+                error_message=resolved.rejection_message or "工具调用被拒绝",
+            )
+        if resolved.definition is None or resolved.validated is None:
+            raise InvalidStateError("工具定义或参数未完成校验")
+
+        definition = resolved.definition
+        validated = resolved.validated
+        for _ in range(2):
+            try:
+                async with self._session_factory() as session:
+                    run = await self._lock_run(session, context, fence)
+                    await self._check_step(session, context)
+                    existing = await self._find_existing(
+                        session,
+                        run_id=context.run_id,
+                        logical_call_id=resolved.logical_id,
+                        idempotency_key=resolved.idempotency_key,
+                    )
+                    if existing is not None:
+                        prepared = await self._prepare_existing(
+                            session,
+                            run=run,
+                            existing=existing,
+                            definition=definition,
+                            model_tool_call_id=call.id,
+                            context=context,
+                            fence=fence,
+                            params=resolved.params,
+                            validated=validated,
+                            request_hash=resolved.request_hash,
+                            idem_key=resolved.idempotency_key,
+                            retry_failed=retry_failed,
+                        )
+                        await session.commit()
+                        return prepared
+
+                    db_now = await self._db_now(session)
+                    model = await self._insert_call(
+                        session,
+                        model_tool_call_id=call.id,
+                        context=context,
+                        fence=fence,
+                        logical_id=resolved.logical_id,
+                        tool_name=definition.name,
+                        params=resolved.params,
+                        request_hash=resolved.request_hash,
+                        idem_key=resolved.idempotency_key,
+                        definition=definition,
+                        status="running",
+                        started_at=db_now,
+                    )
+                    await self._append_event(
+                        session,
+                        run,
+                        fence,
+                        "tool_call_started",
+                        {
+                            "tool_name": definition.name,
+                            "logical_call_id": resolved.logical_id,
+                            "attempt_number": 1,
+                            "retry": False,
+                        },
+                    )
+                    await session.commit()
+                    return PreparedToolCall(
+                        tool_call_id=model.id,
+                        provider_tool_call_id=call.id,
+                        logical_call_id=resolved.logical_id,
+                        tool_name=definition.name,
+                        parameters=resolved.params,
+                        request_hash=resolved.request_hash,
+                        idempotency_key=resolved.idempotency_key,
+                        attempt_number=1,
+                        timeout_seconds=definition.timeout_seconds,
+                        max_retries=definition.max_retries,
+                        claim_retry_count=0,
+                        validated_params=validated,
+                        phase="started",
+                    )
+            except IntegrityError:
+                # 唯一约束竞争：另一个执行者已创建同一逻辑调用，回到循环读取既有记录。
+                continue
+        raise ToolConcurrentExecution("并发创建工具调用冲突，请稍后重试")
+
+    async def prepare_call(
+        self,
+        call: PlannedToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+    ) -> PreparedToolCall:
+        """计划路径：创建 pending 记录，但不写 started 事件、不执行工具。
+
+        该调用没有平台 ``tool_call_id``；内部 UUID 由数据库生成，
+        ``model_tool_call_id`` 保持 NULL。
+        """
+        if len(call.logical_call_id) > 100:
+            raise ValueError("logical_call_id 不能超过 100 个字符")
+        resolved = self._resolve_request(
+            ToolCallRequest(
+                tool_name=call.tool_name,
+                arguments=dict(call.arguments),
+                logical_call_id=call.logical_call_id,
+                model_tool_call_id=None,
+            ),
+            context=context,
+        )
+        if resolved.rejection_type is not None:
+            return await self._record_rejection(
+                model_tool_call_id=None,
+                tool_name=resolved.tool_name,
+                context=context,
+                fence=fence,
+                logical_id=resolved.logical_id,
+                params=resolved.params,
+                request_hash=resolved.request_hash,
+                idem_key=resolved.idempotency_key,
+                definition=resolved.definition,
+                error_type=resolved.rejection_type,
+                error_message=resolved.rejection_message or "工具调用被拒绝",
+            )
+        if resolved.definition is None or resolved.validated is None:
+            raise InvalidStateError("工具定义或参数未完成校验")
+
+        definition = resolved.definition
+        validated = resolved.validated
+        for _ in range(2):
+            try:
+                async with self._session_factory() as session:
+                    await self._lock_run(session, context, fence)
+                    await self._check_step(session, context)
+                    existing = await self._find_existing(
+                        session,
+                        run_id=context.run_id,
+                        logical_call_id=resolved.logical_id,
+                        idempotency_key=resolved.idempotency_key,
+                    )
+                    if existing is not None:
+                        prepared = await self._prepare_existing_pending(
+                            session,
+                            existing=existing,
+                            definition=definition,
+                            context=context,
+                            fence=fence,
+                            params=resolved.params,
+                            validated=validated,
+                            request_hash=resolved.request_hash,
+                            idem_key=resolved.idempotency_key,
+                        )
+                        await session.commit()
+                        return prepared
+
+                    model = await self._insert_call(
+                        session,
+                        model_tool_call_id=None,
+                        context=context,
+                        fence=fence,
+                        logical_id=resolved.logical_id,
+                        tool_name=definition.name,
+                        params=resolved.params,
+                        request_hash=resolved.request_hash,
+                        idem_key=resolved.idempotency_key,
+                        definition=definition,
+                        status="pending",
+                        started_at=None,
+                    )
+                    await session.commit()
+                    return PreparedToolCall(
+                        tool_call_id=model.id,
+                        provider_tool_call_id=None,
+                        logical_call_id=resolved.logical_id,
+                        tool_name=definition.name,
+                        parameters=resolved.params,
+                        request_hash=resolved.request_hash,
+                        idempotency_key=resolved.idempotency_key,
+                        attempt_number=1,
+                        timeout_seconds=definition.timeout_seconds,
+                        max_retries=definition.max_retries,
+                        claim_retry_count=0,
+                        validated_params=validated,
+                        phase="prepared",
+                    )
+            except IntegrityError:
+                continue
+        raise ToolConcurrentExecution("并发创建计划工具调用冲突，请稍后重试")
+
+    async def execute_prepared(
+        self,
+        prepared: PreparedToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+    ) -> ToolExecutionResponse:
+        """校验 fence/审批后执行已准备的调用；已完成调用只复用结果。"""
+        if prepared.terminal is not None:
+            return prepared.terminal
+        if prepared.phase == "prepared":
+            await self._preflight_prepared(prepared, context=context, fence=fence)
+            started = await self._start_pending_prepared(prepared, context=context, fence=fence)
+            if started.terminal is not None:
+                return started.terminal
+            prepared = started
+        elif prepared.phase != "started":
+            raise InvalidStateError(f"未知的工具调用阶段: {prepared.phase}")
+
+        # phase=started 的快照不保证仍由当前执行者拥有、且尚未产生任何结果。
+        # 必须先回到数据库确认，否则旧 generation、已完成或超时的调用会被重复
+        # 执行（工具副作用无法回滚）。同一进程内的并发重入直接拒绝。
+        claim_key = (context.run_id, prepared.tool_call_id)
+        if claim_key in _IN_FLIGHT_STARTED_CALLS:
+            raise ToolConcurrentExecution("同一逻辑工具调用正在执行中")
+        _IN_FLIGHT_STARTED_CALLS.add(claim_key)
+        try:
+            terminal = await self._confirm_started_prepared(prepared, context=context, fence=fence)
+            if terminal is not None:
+                return terminal
+            return await self._execute_prepared_tool(prepared, context=context, fence=fence)
+        finally:
+            _IN_FLIGHT_STARTED_CALLS.discard(claim_key)
+
+    async def _confirm_started_prepared(
+        self,
+        prepared: PreparedToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+    ) -> ToolExecutionResponse | None:
+        """执行 started 尝试前回查数据库。
+
+        返回终态响应表示必须复用、不得执行；返回 ``None`` 表示仍属于当前
+        generation 的同一 attempt，可以安全执行一次。超时调用标记为
+        uncertain（结果未知），绝不自动重试。
+        """
+        async with self._session_factory() as session:
+            run = await self._lock_run(session, context, fence)
+            await self._check_step(session, context)
+            call_model = (
+                await session.execute(
+                    select(ToolCallModel)
+                    .where(ToolCallModel.id == prepared.tool_call_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if call_model is None or call_model.run_id != context.run_id:
+                raise NotFoundError("Tool call not found for this run")
+            if (
+                call_model.logical_call_id != prepared.logical_call_id
+                or call_model.tool_name != prepared.tool_name
+                or call_model.request_hash != prepared.request_hash
+            ):
+                raise ToolIdempotencyConflict("工具调用记录与已准备请求不一致")
+            if context.step_id is not None and call_model.step_id != context.step_id:
+                raise NotFoundError("Tool call is not bound to this execution step")
+            if call_model.lease_generation != fence.generation:
+                raise LeaseConflictError("Tool call belongs to a stale lease generation")
+            if call_model.retry_count != prepared.claim_retry_count:
+                raise LeaseConflictError("Tool call was re-claimed by a newer attempt")
+
+            latest = await self._latest_result(session, call_model.id)
+            if call_model.status in TERMINAL_CALL_STATUSES:
+                if latest is None:
+                    raise InvalidStateError("终态工具调用缺少结果记录")
+                snapshot = self._terminal_prepared(
+                    call_model, latest, provider_id=call_model.model_tool_call_id
+                )
+                await session.rollback()
+                return snapshot.terminal
+            if call_model.status != "running":
+                raise InvalidStateError(f"未知的工具调用状态: {call_model.status}")
+
+            db_now = await self._db_now(session)
+            started_at = call_model.started_at
+            if started_at is None:
+                raise InvalidStateError("运行中的工具调用缺少开始时间")
+            if started_at + timedelta(seconds=call_model.timeout_seconds) > db_now:
+                await session.rollback()
+                return None
+
+            attempt = (latest.attempt_number + 1) if latest is not None else 1
+            stale_result = await self._insert_result(
+                session,
+                tool_call_id=call_model.id,
+                attempt_number=attempt,
+                outcome="uncertain",
+                output_data=None,
+                error_type="tool_timeout",
+                error_message="上一次尝试超时，结果未知；不得按确定失败自动重试",
+                execution_time_ms=None,
+                metadata={},
+            )
+            call_model.status = "uncertain"
+            call_model.completed_at = db_now
+            call_model.updated_at = db_now
+            await self._append_event(
+                session,
+                run,
+                fence,
+                "tool_call_uncertain",
+                {
+                    "tool_name": call_model.tool_name,
+                    "logical_call_id": call_model.logical_call_id,
+                    "attempt_number": attempt,
+                    "error_type": stale_result.error_type,
+                },
+            )
+            snapshot = self._terminal_prepared(
+                call_model, stale_result, provider_id=call_model.model_tool_call_id
+            )
+            await session.commit()
+            return snapshot.terminal
+
+    async def _preflight_prepared(
+        self,
+        prepared: PreparedToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+    ) -> None:
+        """审批与策略校验必须在写 started 事件之前完成。"""
+        tool = self._registry.try_get(prepared.tool_name)
+        if tool is None:
+            raise InvalidStateError("工具在准备之后从注册表消失，拒绝执行")
+        definition = tool.definition
+        if definition.has_external_side_effects and not self._policy.allow_external_side_effects:
+            raise ToolPolicyViolation("本轮不允许执行具有外部副作用的工具")
+        if definition.risk_level not in self._policy.allowed_risk_levels:
+            raise ToolPolicyViolation("该工具风险等级不允许自动执行")
+        if definition.requires_approval:
+            await self._check_approval_requirement(prepared=prepared, context=context, fence=fence)
+
+    def _resolve_request(
+        self,
+        request: ToolCallRequest,
+        *,
+        context: ToolExecutionContext,
+    ) -> _ResolvedRequest:
+        logical_id = request.logical_call_id
+        if logical_id is None:
+            raise ValueError("内部工具请求缺少逻辑调用 ID")
+        tool_name = request.tool_name
+        params = dict(request.arguments)
+        tool = self._registry.try_get(tool_name)
+        if tool is None:
+            return _ResolvedRequest(
+                logical_id=logical_id,
+                tool_name=tool_name,
+                params=params,
+                definition=None,
+                validated=None,
+                request_hash=build_tool_request_hash(
+                    tool_name=tool_name, tool_version=None, params=params
+                ),
+                idempotency_key=build_tool_idempotency_key(
+                    run_id=context.run_id,
+                    step_logical_id=context.step_logical_id,
+                    tool_name=tool_name,
+                    params=params,
+                ),
+                rejection_type="tool_not_found",
+                rejection_message="模型请求了未注册的工具，已拒绝执行",
+            )
+
+        definition = tool.definition
+        request_hash = build_tool_request_hash(
+            tool_name=definition.name,
+            tool_version=definition.version,
+            params=params,
+        )
+        idem_key = build_tool_idempotency_key(
+            run_id=context.run_id,
+            step_logical_id=context.step_logical_id,
+            tool_name=definition.name,
+            params=params,
+        )
+        try:
+            validated = tool.validate_params(params)
+        except ToolValidationError as exc:
+            return _ResolvedRequest(
+                logical_id=logical_id,
+                tool_name=definition.name,
+                params=params,
+                definition=definition,
+                validated=None,
+                request_hash=request_hash,
+                idempotency_key=idem_key,
+                rejection_type="validation_error",
+                rejection_message=str(exc),
+            )
+        if definition.has_external_side_effects and not self._policy.allow_external_side_effects:
+            return _ResolvedRequest(
+                logical_id=logical_id,
+                tool_name=definition.name,
+                params=params,
+                definition=definition,
+                validated=validated,
+                request_hash=request_hash,
+                idempotency_key=idem_key,
+                rejection_type="external_side_effects_not_permitted",
+                rejection_message="本轮不允许执行具有外部副作用的工具",
+            )
+        if definition.requires_approval and not self._policy.approval_supported:
+            return _ResolvedRequest(
+                logical_id=logical_id,
+                tool_name=definition.name,
+                params=params,
+                definition=definition,
+                validated=validated,
+                request_hash=request_hash,
+                idempotency_key=idem_key,
+                rejection_type="approval_required",
+                rejection_message="该工具需要人工审批，本轮没有审批执行链路，已拒绝执行",
+            )
+        if definition.risk_level not in self._policy.allowed_risk_levels:
+            return _ResolvedRequest(
+                logical_id=logical_id,
+                tool_name=definition.name,
+                params=params,
+                definition=definition,
+                validated=validated,
+                request_hash=request_hash,
+                idempotency_key=idem_key,
+                rejection_type="risk_level_not_permitted",
+                rejection_message="该工具风险等级不允许自动执行",
+            )
+        return _ResolvedRequest(
+            logical_id=logical_id,
+            tool_name=definition.name,
+            params=params,
+            definition=definition,
+            validated=validated,
+            request_hash=request_hash,
+            idempotency_key=idem_key,
+        )
+
+    async def _execute_prepared_tool(
+        self,
+        prepared: PreparedToolCall,
+        *,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+    ) -> ToolExecutionResponse:
         if prepared.validated_params is None:
             raise InvalidStateError("工具参数未完成校验")
+        tool = self._registry.try_get(prepared.tool_name)
+        if tool is None:
+            raise InvalidStateError("工具在准备之后从注册表消失，拒绝执行")
+        definition = tool.definition
+        if definition.has_external_side_effects and not self._policy.allow_external_side_effects:
+            raise ToolPolicyViolation("本轮不允许执行具有外部副作用的工具")
+        if definition.risk_level not in self._policy.allowed_risk_levels:
+            raise ToolPolicyViolation("该工具风险等级不允许自动执行")
+        if definition.requires_approval:
+            await self._check_approval_requirement(prepared=prepared, context=context, fence=fence)
 
-        tool = self._registry.get(prepared.tool_name)
         tool_context = ToolContext(
             task_id=str(context.task_id),
             run_id=str(context.run_id),
@@ -243,189 +786,157 @@ class ToolExecutionService:
             execution_time_ms=elapsed_ms,
         )
 
-    async def begin_call(
+    async def _start_pending_prepared(
         self,
-        call: ProviderToolCall,
+        prepared: PreparedToolCall,
         *,
         context: ToolExecutionContext,
         fence: LeaseFence,
-        call_index: int = 0,
-        logical_call_id: str | None = None,
-        retry_failed: bool = False,
     ) -> PreparedToolCall:
-        """校验工具与参数，并在一个短事务内创建/认领逻辑调用。"""
-        logical_id = logical_call_id or self._derive_logical_call_id(context, call, call_index)
-        if len(logical_id) > 100:
-            raise ValueError("logical_call_id 不能超过 100 个字符")
-        params = dict(call.arguments)
-        tool = self._registry.try_get(call.name)
+        """在独立短事务内重新校验 fence，并把 pending 调用推进到 running。"""
+        async with self._session_factory() as session:
+            run = await self._lock_run(session, context, fence)
+            await self._check_step(session, context)
+            call_model = (
+                await session.execute(
+                    select(ToolCallModel)
+                    .where(ToolCallModel.id == prepared.tool_call_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if call_model is None or call_model.run_id != context.run_id:
+                raise NotFoundError("Tool call not found for this run")
+            if (
+                call_model.logical_call_id != prepared.logical_call_id
+                or call_model.tool_name != prepared.tool_name
+                or call_model.request_hash != prepared.request_hash
+            ):
+                raise ToolIdempotencyConflict("工具调用记录与已准备请求不一致")
+            if context.step_id is not None and call_model.step_id != context.step_id:
+                raise NotFoundError("Tool call is not bound to this execution step")
 
-        if tool is None:
-            request_hash = build_tool_request_hash(
-                tool_name=call.name, tool_version=None, params=params
-            )
-            idem_key = build_tool_idempotency_key(
-                run_id=context.run_id,
-                step_logical_id=context.step_logical_id,
-                tool_name=call.name,
-                params=params,
-            )
-            return await self._record_rejection(
-                call=call,
-                context=context,
-                fence=fence,
-                logical_id=logical_id,
-                params=params,
-                request_hash=request_hash,
-                idem_key=idem_key,
-                definition=None,
-                error_type="tool_not_found",
-                error_message="模型请求了未注册的工具，已拒绝执行",
-            )
+            latest = await self._latest_result(session, call_model.id)
+            if call_model.status in TERMINAL_CALL_STATUSES:
+                if latest is None:
+                    raise InvalidStateError("终态工具调用缺少结果记录")
+                terminal = self._terminal_prepared(
+                    call_model, latest, provider_id=call_model.model_tool_call_id
+                )
+                await session.rollback()
+                return terminal
+            if call_model.status == "running":
+                stale_generation = call_model.lease_generation != fence.generation
+                db_now = await self._db_now(session)
+                started_at = call_model.started_at
+                timed_out = (
+                    started_at is not None
+                    and started_at + timedelta(seconds=call_model.timeout_seconds) <= db_now
+                )
+                if not stale_generation and not timed_out:
+                    raise ToolConcurrentExecution("同一逻辑工具调用正在执行中")
+                attempt = (latest.attempt_number + 1) if latest is not None else 1
+                stale_result = await self._insert_result(
+                    session,
+                    tool_call_id=call_model.id,
+                    attempt_number=attempt,
+                    outcome="uncertain",
+                    output_data=None,
+                    error_type="tool_timeout" if timed_out else "lease_taken_over",
+                    error_message=(
+                        "上一次尝试超时，结果未知"
+                        if timed_out
+                        else "执行租约已被接管，旧执行者结果未知"
+                    ),
+                    execution_time_ms=None,
+                    metadata={},
+                )
+                call_model.status = "uncertain"
+                call_model.completed_at = db_now
+                call_model.updated_at = db_now
+                await self._append_event(
+                    session,
+                    run,
+                    fence,
+                    "tool_call_uncertain",
+                    {
+                        "tool_name": call_model.tool_name,
+                        "logical_call_id": call_model.logical_call_id,
+                        "attempt_number": attempt,
+                        "error_type": stale_result.error_type,
+                    },
+                )
+                snapshot = self._terminal_prepared(
+                    call_model, stale_result, provider_id=call_model.model_tool_call_id
+                )
+                await session.commit()
+                return snapshot
+            if call_model.status != "pending":
+                raise InvalidStateError(f"未知的工具调用状态: {call_model.status}")
 
-        definition = tool.definition
-        request_hash = build_tool_request_hash(
-            tool_name=definition.name,
-            tool_version=definition.version,
-            params=params,
-        )
-        idem_key = build_tool_idempotency_key(
-            run_id=context.run_id,
-            step_logical_id=context.step_logical_id,
-            tool_name=definition.name,
-            params=params,
-        )
+            db_now = await self._db_now(session)
+            attempt = (latest.attempt_number + 1) if latest is not None else 1
+            call_model.status = "running"
+            call_model.lease_generation = fence.generation
+            call_model.started_at = db_now
+            call_model.completed_at = None
+            call_model.updated_at = db_now
+            await self._append_event(
+                session,
+                run,
+                fence,
+                "tool_call_started",
+                {
+                    "tool_name": call_model.tool_name,
+                    "logical_call_id": call_model.logical_call_id,
+                    "attempt_number": attempt,
+                    "retry": False,
+                },
+            )
+            started = PreparedToolCall(
+                tool_call_id=call_model.id,
+                provider_tool_call_id=call_model.model_tool_call_id,
+                logical_call_id=call_model.logical_call_id,
+                tool_name=call_model.tool_name,
+                parameters=dict(call_model.input_params),
+                request_hash=call_model.request_hash,
+                idempotency_key=call_model.idempotency_key or "",
+                attempt_number=attempt,
+                timeout_seconds=call_model.timeout_seconds,
+                max_retries=call_model.max_retries,
+                claim_retry_count=call_model.retry_count,
+                validated_params=prepared.validated_params,
+                phase="started",
+            )
+            await session.commit()
+            return started
 
-        try:
-            validated = tool.validate_params(params)
-        except ToolValidationError as exc:
-            return await self._record_rejection(
-                call=call,
-                context=context,
-                fence=fence,
-                logical_id=logical_id,
-                params=params,
-                request_hash=request_hash,
-                idem_key=idem_key,
-                definition=definition,
-                error_type="validation_error",
-                error_message=str(exc),
-            )
-
-        if definition.has_external_side_effects and not self._policy.allow_external_side_effects:
-            return await self._record_rejection(
-                call=call,
-                context=context,
-                fence=fence,
-                logical_id=logical_id,
-                params=params,
-                request_hash=request_hash,
-                idem_key=idem_key,
-                definition=definition,
-                error_type="external_side_effects_not_permitted",
-                error_message="本轮不允许执行具有外部副作用的工具",
-            )
-        if definition.requires_approval and not self._policy.approval_supported:
-            return await self._record_rejection(
-                call=call,
-                context=context,
-                fence=fence,
-                logical_id=logical_id,
-                params=params,
-                request_hash=request_hash,
-                idem_key=idem_key,
-                definition=definition,
-                error_type="approval_required",
-                error_message="该工具需要人工审批，本轮没有审批执行链路，已拒绝执行",
-            )
-        if definition.risk_level not in self._policy.allowed_risk_levels:
-            return await self._record_rejection(
-                call=call,
-                context=context,
-                fence=fence,
-                logical_id=logical_id,
-                params=params,
-                request_hash=request_hash,
-                idem_key=idem_key,
-                definition=definition,
-                error_type="risk_level_not_permitted",
-                error_message="该工具风险等级不允许自动执行",
-            )
-
-        for _ in range(2):
-            try:
-                async with self._session_factory() as session:
-                    run = await self._lock_run(session, context, fence)
-                    await self._check_step(session, context)
-                    existing = await self._find_existing(
-                        session,
-                        run_id=context.run_id,
-                        logical_call_id=logical_id,
-                        idempotency_key=idem_key,
+    async def _check_approval_requirement(
+        self,
+        *,
+        prepared: PreparedToolCall,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+    ) -> None:
+        if not self._policy.approval_supported:
+            raise ToolApprovalRequired("当前批次没有审批执行链路，拒绝执行需审批工具")
+        async with self._session_factory() as session:
+            await self._lock_run(session, context, fence)
+            approval = (
+                await session.execute(
+                    select(Approval)
+                    .where(
+                        Approval.run_id == context.run_id,
+                        Approval.tool_call_id == prepared.tool_call_id,
+                        Approval.approval_type == "tool",
+                        Approval.request_hash == prepared.request_hash,
                     )
-                    if existing is not None:
-                        prepared = await self._prepare_existing(
-                            session,
-                            run=run,
-                            existing=existing,
-                            definition=definition,
-                            call=call,
-                            context=context,
-                            fence=fence,
-                            params=params,
-                            validated=validated,
-                            request_hash=request_hash,
-                            idem_key=idem_key,
-                            retry_failed=retry_failed,
-                        )
-                        await session.commit()
-                        return prepared
-
-                    db_now = await self._db_now(session)
-                    model = await self._insert_call(
-                        session,
-                        call=call,
-                        context=context,
-                        fence=fence,
-                        logical_id=logical_id,
-                        params=params,
-                        request_hash=request_hash,
-                        idem_key=idem_key,
-                        definition=definition,
-                        status="running",
-                        started_at=db_now,
-                    )
-                    await self._append_event(
-                        session,
-                        run,
-                        fence,
-                        "tool_call_started",
-                        {
-                            "tool_name": definition.name,
-                            "logical_call_id": logical_id,
-                            "attempt_number": 1,
-                            "retry": False,
-                        },
-                    )
-                    await session.commit()
-                    return PreparedToolCall(
-                        tool_call_id=model.id,
-                        provider_tool_call_id=call.id,
-                        logical_call_id=logical_id,
-                        tool_name=definition.name,
-                        parameters=params,
-                        request_hash=request_hash,
-                        idempotency_key=idem_key,
-                        attempt_number=1,
-                        timeout_seconds=definition.timeout_seconds,
-                        max_retries=definition.max_retries,
-                        claim_retry_count=0,
-                        validated_params=validated,
-                    )
-            except IntegrityError:
-                # 唯一约束竞争：另一个执行者已创建同一逻辑调用，回到循环读取既有记录。
-                continue
-        raise ToolConcurrentExecution("并发创建工具调用冲突，请稍后重试")
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            db_now = await self._db_now(session)
+            if approval is None or approval.status != "approved" or approval.expires_at <= db_now:
+                raise ToolApprovalRequired("审批未批准、缺失或已过期，拒绝执行")
+            await session.rollback()
 
     async def complete_call(
         self,
@@ -567,7 +1078,7 @@ class ToolExecutionService:
                         call_model,
                         result_model,
                         reused=False,
-                        provider_id=(call_model.model_tool_call_id or call_model.logical_call_id),
+                        provider_id=call_model.model_tool_call_id,
                     )
                 )
             await session.commit()
@@ -654,6 +1165,111 @@ class ToolExecutionService:
             raise ToolIdempotencyConflict("逻辑调用与幂等键分别命中了不同记录，拒绝复用")
         return by_logical or by_key
 
+    async def _prepare_existing_pending(
+        self,
+        session: AsyncSession,
+        *,
+        existing: ToolCallModel,
+        definition: ToolDefinition,
+        context: ToolExecutionContext,
+        fence: LeaseFence,
+        params: dict[str, Any],
+        validated: BaseModel,
+        request_hash: str,
+        idem_key: str,
+    ) -> PreparedToolCall:
+        """计划路径的幂等复用：pending 保持 pending，终态只复用，running 不重复执行。"""
+        if (
+            existing.run_id != context.run_id
+            or existing.tool_name != definition.name
+            or existing.request_hash != request_hash
+        ):
+            raise ToolIdempotencyConflict("相同幂等键对应了不同参数指纹，拒绝复用")
+
+        latest = await self._latest_result(session, existing.id)
+        db_now = await self._db_now(session)
+
+        if existing.status == "completed":
+            if latest is None:
+                raise InvalidStateError("已完成的工具调用缺少结果记录")
+            return self._terminal_prepared(
+                existing, latest, provider_id=existing.model_tool_call_id
+            )
+        if existing.status == "failed":
+            if latest is None:
+                raise InvalidStateError("失败的工具调用缺少结果记录")
+            return self._terminal_prepared(
+                existing, latest, provider_id=existing.model_tool_call_id
+            )
+        if existing.status in {"timeout", "uncertain"}:
+            if latest is None:
+                raise InvalidStateError("未知结果调用缺少结果记录")
+            # uncertain 不得被直接视为安全可重试；03-B 没有 Replanner。
+            return self._terminal_prepared(
+                existing, latest, provider_id=existing.model_tool_call_id
+            )
+        if existing.status == "pending":
+            attempt = (latest.attempt_number + 1) if latest is not None else 1
+            return PreparedToolCall(
+                tool_call_id=existing.id,
+                provider_tool_call_id=existing.model_tool_call_id,
+                logical_call_id=existing.logical_call_id,
+                tool_name=definition.name,
+                parameters=params,
+                request_hash=request_hash,
+                idempotency_key=idem_key,
+                attempt_number=attempt,
+                timeout_seconds=definition.timeout_seconds,
+                max_retries=definition.max_retries,
+                claim_retry_count=existing.retry_count,
+                validated_params=validated,
+                phase="prepared",
+            )
+        if existing.status == "running":
+            stale_generation = existing.lease_generation != fence.generation
+            started_at = existing.started_at
+            timed_out = (
+                started_at is not None
+                and started_at + timedelta(seconds=existing.timeout_seconds) <= db_now
+            )
+            if not stale_generation and not timed_out:
+                raise ToolConcurrentExecution("同一逻辑工具调用正在执行中")
+            attempt = (latest.attempt_number + 1) if latest is not None else 1
+            stale_result = await self._insert_result(
+                session,
+                tool_call_id=existing.id,
+                attempt_number=attempt,
+                outcome="uncertain",
+                output_data=None,
+                error_type="tool_timeout" if timed_out else "lease_taken_over",
+                error_message=(
+                    "上一次尝试超时，结果未知"
+                    if timed_out
+                    else "执行租约已被接管，旧执行者结果未知"
+                ),
+                execution_time_ms=None,
+                metadata={},
+            )
+            existing.status = "uncertain"
+            existing.completed_at = db_now
+            existing.updated_at = db_now
+            await self._append_event(
+                session,
+                await self._lock_run(session, context, fence),
+                fence,
+                "tool_call_uncertain",
+                {
+                    "tool_name": existing.tool_name,
+                    "logical_call_id": existing.logical_call_id,
+                    "attempt_number": attempt,
+                    "error_type": stale_result.error_type,
+                },
+            )
+            return self._terminal_prepared(
+                existing, stale_result, provider_id=existing.model_tool_call_id
+            )
+        raise InvalidStateError(f"未知的工具调用状态: {existing.status}")
+
     async def _prepare_existing(
         self,
         session: AsyncSession,
@@ -661,7 +1277,7 @@ class ToolExecutionService:
         run: ExecutionRun,
         existing: ToolCallModel,
         definition: ToolDefinition,
-        call: ProviderToolCall,
+        model_tool_call_id: str | None,
         context: ToolExecutionContext,
         fence: LeaseFence,
         params: dict[str, Any],
@@ -683,21 +1299,20 @@ class ToolExecutionService:
         if existing.status == "completed":
             if latest is None:
                 raise InvalidStateError("已完成的工具调用缺少结果记录")
-            return self._terminal_prepared(existing, latest, call=call)
+            return self._terminal_prepared(existing, latest, provider_id=model_tool_call_id)
 
         if existing.status == "failed":
             if latest is None:
                 raise InvalidStateError("失败的工具调用缺少结果记录")
             if not retry_failed or not definition.supports_idempotency:
-                return self._terminal_prepared(existing, latest, call=call)
+                return self._terminal_prepared(existing, latest, provider_id=model_tool_call_id)
             if existing.retry_count >= existing.max_retries:
-                return self._terminal_prepared(existing, latest, call=call)
+                return self._terminal_prepared(existing, latest, provider_id=model_tool_call_id)
             return await self._claim_retry(
                 session,
                 run,
                 existing,
                 latest,
-                call=call,
                 context=context,
                 fence=fence,
                 params=params,
@@ -711,13 +1326,12 @@ class ToolExecutionService:
             if latest is None:
                 raise InvalidStateError("未知结果调用缺少结果记录")
             if not definition.supports_idempotency or existing.retry_count >= existing.max_retries:
-                return self._terminal_prepared(existing, latest, call=call)
+                return self._terminal_prepared(existing, latest, provider_id=model_tool_call_id)
             return await self._claim_retry(
                 session,
                 run,
                 existing,
                 latest,
-                call=call,
                 context=context,
                 fence=fence,
                 params=params,
@@ -748,7 +1362,7 @@ class ToolExecutionService:
             )
             return PreparedToolCall(
                 tool_call_id=existing.id,
-                provider_tool_call_id=call.id,
+                provider_tool_call_id=model_tool_call_id,
                 logical_call_id=existing.logical_call_id,
                 tool_name=definition.name,
                 parameters=params,
@@ -759,6 +1373,7 @@ class ToolExecutionService:
                 max_retries=definition.max_retries,
                 claim_retry_count=existing.retry_count,
                 validated_params=validated,
+                phase="started",
             )
 
         if existing.status == "running":
@@ -805,13 +1420,14 @@ class ToolExecutionService:
                 },
             )
             if not definition.supports_idempotency or existing.retry_count >= existing.max_retries:
-                return self._terminal_prepared(existing, stale_result, call=call)
+                return self._terminal_prepared(
+                    existing, stale_result, provider_id=model_tool_call_id
+                )
             return await self._claim_retry(
                 session,
                 run,
                 existing,
                 stale_result,
-                call=call,
                 context=context,
                 fence=fence,
                 params=params,
@@ -831,7 +1447,6 @@ class ToolExecutionService:
         existing: ToolCallModel,
         latest: ToolResultModel,
         *,
-        call: ProviderToolCall,
         context: ToolExecutionContext,
         fence: LeaseFence,
         params: dict[str, Any],
@@ -862,7 +1477,7 @@ class ToolExecutionService:
         )
         return PreparedToolCall(
             tool_call_id=existing.id,
-            provider_tool_call_id=call.id,
+            provider_tool_call_id=existing.model_tool_call_id,
             logical_call_id=existing.logical_call_id,
             tool_name=definition.name,
             parameters=params,
@@ -873,6 +1488,7 @@ class ToolExecutionService:
             max_retries=definition.max_retries,
             claim_retry_count=existing.retry_count,
             validated_params=validated,
+            phase="started",
         )
 
     def _terminal_prepared(
@@ -880,12 +1496,12 @@ class ToolExecutionService:
         existing: ToolCallModel,
         result: ToolResultModel,
         *,
-        call: ProviderToolCall,
+        provider_id: str | None,
     ) -> PreparedToolCall:
-        response = self._response_from(existing, result, reused=True, provider_id=call.id)
+        response = self._response_from(existing, result, reused=True, provider_id=provider_id)
         return PreparedToolCall(
             tool_call_id=existing.id,
-            provider_tool_call_id=call.id,
+            provider_tool_call_id=provider_id,
             logical_call_id=existing.logical_call_id,
             tool_name=existing.tool_name,
             parameters=dict(existing.input_params),
@@ -897,12 +1513,14 @@ class ToolExecutionService:
             claim_retry_count=existing.retry_count,
             validated_params=None,
             terminal=response,
+            phase="terminal",
         )
 
     async def _record_rejection(
         self,
         *,
-        call: ProviderToolCall,
+        model_tool_call_id: str | None,
+        tool_name: str,
         context: ToolExecutionContext,
         fence: LeaseFence,
         logical_id: str,
@@ -933,13 +1551,16 @@ class ToolExecutionService:
                             raise ToolIdempotencyConflict("相同幂等键对应了不同参数指纹，拒绝复用")
                         latest = await self._latest_result(session, existing.id)
                         if latest is not None:
-                            return self._terminal_prepared(existing, latest, call=call)
+                            return self._terminal_prepared(
+                                existing, latest, provider_id=model_tool_call_id
+                            )
                         raise ToolConcurrentExecution("同一逻辑调用已有未完成的执行记录")
 
                     db_now = await self._db_now(session)
                     model = await self._insert_call(
                         session,
-                        call=call,
+                        model_tool_call_id=model_tool_call_id,
+                        tool_name=tool_name,
                         context=context,
                         fence=fence,
                         logical_id=logical_id,
@@ -975,11 +1596,11 @@ class ToolExecutionService:
                         },
                     )
                     response = self._response_from(
-                        model, result_model, reused=False, provider_id=call.id
+                        model, result_model, reused=False, provider_id=model_tool_call_id
                     )
                     prepared = PreparedToolCall(
                         tool_call_id=model.id,
-                        provider_tool_call_id=call.id,
+                        provider_tool_call_id=model_tool_call_id,
                         logical_call_id=logical_id,
                         tool_name=model.tool_name,
                         parameters=params,
@@ -991,6 +1612,7 @@ class ToolExecutionService:
                         claim_retry_count=model.retry_count,
                         validated_params=None,
                         terminal=response,
+                        phase="terminal",
                     )
                     await session.commit()
                     return prepared
@@ -1002,7 +1624,8 @@ class ToolExecutionService:
         self,
         session: AsyncSession,
         *,
-        call: ProviderToolCall,
+        model_tool_call_id: str | None,
+        tool_name: str,
         context: ToolExecutionContext,
         fence: LeaseFence,
         logical_id: str,
@@ -1018,8 +1641,8 @@ class ToolExecutionService:
             run_id=context.run_id,
             step_id=context.step_id,
             logical_call_id=logical_id,
-            model_tool_call_id=call.id,
-            tool_name=definition.name if definition is not None else call.name,
+            model_tool_call_id=model_tool_call_id,
+            tool_name=definition.name if definition is not None else tool_name,
             tool_version=definition.version if definition is not None else None,
             request_hash=request_hash,
             idempotency_key=idem_key,
@@ -1117,7 +1740,7 @@ class ToolExecutionService:
         result: ToolResultModel,
         *,
         reused: bool,
-        provider_id: str,
+        provider_id: str | None,
     ) -> ToolExecutionResponse:
         outcome = cast(ToolOutcome, result.outcome)
         return ToolExecutionResponse(

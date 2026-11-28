@@ -31,8 +31,10 @@ class ExecutionStepRepository:
         status: str = "pending",
         input_data: dict[str, object] | None = None,
         depends_on: list[uuid.UUID] | None = None,
+        step_id: uuid.UUID | None = None,
     ) -> ExecutionStep:
         step = ExecutionStep(
+            id=step_id or uuid.uuid4(),
             run_id=run_id,
             logical_id=logical_id,
             plan_version=plan_version,
@@ -64,7 +66,11 @@ class ExecutionStepRepository:
         return result.scalar_one_or_none()
 
     async def list_for_run(
-        self, run_id: uuid.UUID, *, plan_version: int | None = None
+        self,
+        run_id: uuid.UUID,
+        *,
+        plan_version: int | None = None,
+        for_update: bool = False,
     ) -> list[ExecutionStep]:
         stmt = select(ExecutionStep).where(ExecutionStep.run_id == run_id)
         if plan_version is not None:
@@ -79,6 +85,8 @@ class ExecutionStepRepository:
             ExecutionStep.plan_version.asc(),
             ExecutionStep.step_index.asc(),
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         result = await self.session.execute(stmt)
         return list(result.scalars().all())
 
