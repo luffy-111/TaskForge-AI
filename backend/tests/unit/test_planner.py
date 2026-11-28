@@ -154,7 +154,9 @@ class _SlowProvider(BaseProvider):
     def capabilities(self) -> ModelCapabilities:
         return ModelCapabilities(tool_calling=False)
 
-    async def chat_completion(self, request: LLMRequest) -> LLMResponse:
+    async def chat_completion(
+        self, request: LLMRequest, *, attempt_guard: object = None
+    ) -> LLMResponse:
         await asyncio.sleep(10)
         return _response("{}")
 

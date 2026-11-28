@@ -45,3 +45,13 @@ class ToolConcurrentExecution(ToolError):
 
 class ToolIdempotencyConflict(ToolError):
     """相同幂等键对应了不同参数指纹，必须拒绝而不是静默复用。"""
+
+
+class ToolBudgetExceeded(ToolError):
+    """持久化工具调用预算不足；scope 为 ``run`` 或 ``step``。"""
+
+    def __init__(self, *, scope: str, limit: int, count: int) -> None:
+        self.scope = scope
+        self.limit = limit
+        self.count = count
+        super().__init__(f"工具调用预算耗尽（scope={scope}, count={count}, limit={limit}）")

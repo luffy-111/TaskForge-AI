@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from app.providers.base import BaseProvider, ProtocolAdapter
+from app.providers.base import AttemptGuard, AttemptPermit, BaseProvider, ProtocolAdapter
 from app.providers.exceptions import (
     AuthenticationError,
     InvalidRequestError,
@@ -317,20 +317,34 @@ def fake_payload(
 
 
 class FakeProvider(BaseProvider):
-    """用于工具执行与 Runtime 测试的脚本化进程内 Provider。"""
+    """用于工具执行与 Runtime 测试的脚本化进程内 Provider。
+
+    ``responses`` 可包含 ``LLMResponse``、异常，或按请求动态生成响应的 callable。
+    ``max_retries`` 仅用于模拟 Provider 重试测试；每个逻辑调用仍只在
+    ``requests`` 中记录一次，``attempts`` 记录实际脚本尝试次数。
+    """
 
     def __init__(
         self,
-        responses: Sequence[LLMResponse | Exception],
+        responses: Sequence[LLMResponse | Exception | Callable[[LLMRequest], LLMResponse]],
         *,
         capabilities: ModelCapabilities | None = None,
         model: str = "fake-model",
+        max_retries: int = 0,
+        timeout_seconds: float = 60.0,
     ) -> None:
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0")
         self.requests: list[LLMRequest] = []
+        self.attempts: list[str] = []
         self.closed = False
         self._responses = list(responses)
         self._capabilities = capabilities or ModelCapabilities(tool_calling=True)
         self._model = model
+        self._max_retries = max_retries
+        self._timeout_seconds = timeout_seconds
 
     @property
     def model(self) -> str:
@@ -340,14 +354,34 @@ class FakeProvider(BaseProvider):
     def capabilities(self) -> ModelCapabilities:
         return self._capabilities
 
-    async def chat_completion(self, request: LLMRequest) -> LLMResponse:
+    async def chat_completion(
+        self,
+        request: LLMRequest,
+        *,
+        attempt_guard: AttemptGuard | None = None,
+    ) -> LLMResponse:
         self.requests.append(request)
-        if not self._responses:
-            raise AssertionError("FakeProvider 已没有剩余脚本响应")
-        response = self._responses.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        return response
+        attempts = self._max_retries + 1
+        for attempt in range(1, attempts + 1):
+            permit: AttemptPermit | None = None
+            if attempt_guard is not None:
+                permit = await attempt_guard.before_attempt(self._timeout_seconds)
+            if not self._responses:
+                raise AssertionError("FakeProvider 已没有剩余脚本响应")
+            spec = self._responses.pop(0)
+            if callable(spec):
+                spec = spec(request)
+            self.attempts.append(f"attempt-{attempt}")
+            if isinstance(spec, Exception):
+                if attempt_guard is not None and permit is not None:
+                    await attempt_guard.after_failed_attempt(permit, spec)
+                if isinstance(spec, ProviderError) and spec.retryable and attempt < attempts:
+                    continue
+                raise spec
+            if attempt_guard is not None and permit is not None:
+                await attempt_guard.after_attempt(permit, spec.usage, request_id=spec.request_id)
+            return spec
+        raise AssertionError("FakeProvider 未返回响应")
 
     async def aclose(self) -> None:
         self.closed = True

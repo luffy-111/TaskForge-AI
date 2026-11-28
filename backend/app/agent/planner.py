@@ -20,7 +20,7 @@ from pydantic import ValidationError
 
 from app.agent.errors import PlannerError
 from app.agent.plan import MAX_PLAN_BYTES, ExecutionPlan
-from app.providers.base import BaseProvider
+from app.providers.base import AttemptGuard, BaseProvider
 from app.providers.exceptions import ProviderError
 from app.providers.schemas import ChatMessage, LLMRequest
 from app.providers.schemas import TokenUsage as ProviderTokenUsage
@@ -90,6 +90,7 @@ class Planner:
         requirements: Sequence[str],
         registry: ToolRegistry,
         max_steps: int,
+        attempt_guard: AttemptGuard | None = None,
     ) -> PlannerResult:
         if not objective.strip():
             raise PlannerError("objective_empty")
@@ -104,7 +105,9 @@ class Planner:
         )
         try:
             async with asyncio.timeout(self._timeout_seconds):
-                response = await self._provider.chat_completion(request)
+                response = await self._provider.chat_completion(
+                    request, attempt_guard=attempt_guard
+                )
         except TimeoutError as exc:
             raise PlannerError("planner_timeout") from exc
         except ProviderError as exc:

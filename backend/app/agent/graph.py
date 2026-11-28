@@ -1,8 +1,9 @@
-"""LangGraph StateGraph 构建（Batch 03-B）。
+"""LangGraph StateGraph 构建（Batch 03-C）。
 
-真实 LangGraph 编排，不是手写循环：planning → plan_validation → execution →
-tool_dispatch → observation → finalize。03-C 的 Verifier/Replanner 与 03-D 的
-approval interrupt 尚未实现，本图不伪造它们的结果。
+真实 LangGraph 编排：planning → plan_validation → execution → tool_dispatch →
+observation → verification → semantic_verification → finalize/replanning。
+重规划必须重新经过 plan_validation；所有循环受持久化 LLM/replan 预算、
+执行 Deadline、步骤/工具预算与 recursion_limit 约束。
 """
 
 from __future__ import annotations
@@ -17,7 +18,10 @@ from app.agent.nodes import (
     observation_node,
     plan_validation_node,
     planning_node,
+    replanning_node,
+    semantic_verification_node,
     tool_dispatch_node,
+    verification_node,
 )
 from app.agent.nodes.context import GraphServices
 from app.agent.state import AgentState
@@ -28,6 +32,9 @@ NODE_NAMES = (
     "execution",
     "tool_dispatch",
     "observation",
+    "verification",
+    "semantic_verification",
+    "replanning",
     "finalize",
 )
 
@@ -45,6 +52,9 @@ class GraphFactory:
         builder.add_node("execution", self._execution)
         builder.add_node("tool_dispatch", self._tool_dispatch)
         builder.add_node("observation", self._observation)
+        builder.add_node("verification", self._verification)
+        builder.add_node("semantic_verification", self._semantic_verification)
+        builder.add_node("replanning", self._replanning)
         builder.add_node("finalize", self._finalize)
 
         builder.add_edge(START, "planning")
@@ -56,7 +66,11 @@ class GraphFactory:
         builder.add_conditional_edges(
             "plan_validation",
             _route_after_validation,
-            {"execution": "execution", "planning": "planning", "finalize": "finalize"},
+            {
+                "execution": "execution",
+                "planning": "planning",
+                "finalize": "finalize",
+            },
         )
         builder.add_conditional_edges(
             "execution",
@@ -65,6 +79,7 @@ class GraphFactory:
                 "tool_dispatch": "tool_dispatch",
                 "observation": "observation",
                 "execution": "execution",
+                "verification": "verification",
                 "finalize": "finalize",
             },
         )
@@ -74,13 +89,37 @@ class GraphFactory:
             {
                 "observation": "observation",
                 "execution": "execution",
+                "verification": "verification",
                 "finalize": "finalize",
             },
         )
         builder.add_conditional_edges(
             "observation",
             _route_after_observation,
-            {"execution": "execution", "finalize": "finalize"},
+            {
+                "execution": "execution",
+                "verification": "verification",
+                "finalize": "finalize",
+            },
+        )
+        builder.add_conditional_edges(
+            "verification",
+            _route_after_verification,
+            {
+                "semantic_verification": "semantic_verification",
+                "replanning": "replanning",
+                "finalize": "finalize",
+            },
+        )
+        builder.add_conditional_edges(
+            "semantic_verification",
+            _route_after_semantic,
+            {"replanning": "replanning", "finalize": "finalize"},
+        )
+        builder.add_conditional_edges(
+            "replanning",
+            _route_after_replanning,
+            {"plan_validation": "plan_validation", "finalize": "finalize"},
         )
         builder.add_edge("finalize", END)
         return builder.compile(checkpointer=saver)
@@ -99,6 +138,15 @@ class GraphFactory:
 
     async def _observation(self, state: AgentState) -> dict[str, Any]:
         return await observation_node(self._services, state)
+
+    async def _verification(self, state: AgentState) -> dict[str, Any]:
+        return await verification_node(self._services, state)
+
+    async def _semantic_verification(self, state: AgentState) -> dict[str, Any]:
+        return await semantic_verification_node(self._services, state)
+
+    async def _replanning(self, state: AgentState) -> dict[str, Any]:
+        return await replanning_node(self._services, state)
 
     async def _finalize(self, state: AgentState) -> dict[str, Any]:
         return await finalize_node(self._services, state)
@@ -127,6 +175,8 @@ def _route_after_execution(state: AgentState) -> str:
         return "observation"
     if action == "execute":
         return "execution"
+    if action == "verify":
+        return "verification"
     return "finalize"
 
 
@@ -136,10 +186,36 @@ def _route_after_tool_dispatch(state: AgentState) -> str:
         return "observation"
     if action == "execute":
         return "execution"
+    if action == "verify":
+        return "verification"
     return "finalize"
 
 
 def _route_after_observation(state: AgentState) -> str:
-    if state.get("next_action") == "execute":
+    action = state.get("next_action")
+    if action == "execute":
         return "execution"
+    if action == "verify":
+        return "verification"
+    return "finalize"
+
+
+def _route_after_verification(state: AgentState) -> str:
+    action = state.get("next_action")
+    if action == "semantic":
+        return "semantic_verification"
+    if action == "replan":
+        return "replanning"
+    return "finalize"
+
+
+def _route_after_semantic(state: AgentState) -> str:
+    if state.get("next_action") == "replan":
+        return "replanning"
+    return "finalize"
+
+
+def _route_after_replanning(state: AgentState) -> str:
+    if state.get("next_action") == "plan_validation":
+        return "plan_validation"
     return "finalize"

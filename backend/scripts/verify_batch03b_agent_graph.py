@@ -46,6 +46,7 @@ from app.agent.checkpoint import CheckpointManager  # noqa: E402
 from app.agent.errors import LeaseLostError  # noqa: E402
 from app.agent.manager import ExecutionContext  # noqa: E402
 from app.agent.runtime import GraphExecutionHandler  # noqa: E402
+from app.agent.semantic_verifier import SEMANTIC_VERIFIER_MARKER  # noqa: E402
 from app.core.config import Settings  # noqa: E402
 from app.core.database import Database  # noqa: E402
 from app.models.execution_run import ExecutionRun  # noqa: E402
@@ -53,8 +54,14 @@ from app.models.execution_step import ExecutionStep  # noqa: E402
 from app.models.task import Task  # noqa: E402
 from app.models.task_event import TaskEvent  # noqa: E402
 from app.models.tool_call import ToolCall  # noqa: E402
+from app.providers.base import AttemptGuard, BaseProvider  # noqa: E402
 from app.providers.fake import FakeProvider  # noqa: E402
-from app.providers.schemas import LLMResponse, TokenUsage  # noqa: E402
+from app.providers.schemas import (  # noqa: E402
+    LLMRequest,
+    LLMResponse,
+    ModelCapabilities,
+    TokenUsage,
+)
 from app.repositories.execution_run import (  # noqa: E402
     ClaimedRun,
     ExecutionRunRepository,
@@ -129,6 +136,88 @@ def _response(payload: dict[str, Any], *, usage: TokenUsage | None = None) -> LL
         finish_reason="stop",
         usage=usage or TokenUsage.unreported(),
     )
+
+
+AUTO_VERIFIER_USAGE = TokenUsage(
+    input_tokens=1, output_tokens=1, total_tokens=2, usage_reported=True
+)
+
+
+class _VerificationAwareProvider(BaseProvider):
+    """03-C acceptance double: auto-passes semantic verification with real IDs.
+
+    Planning/replanning still go to the scripted FakeProvider. The verifier
+    attempt is reserved/confirmed through the persistent budget guard.
+    """
+
+    def __init__(self, inner: BaseProvider) -> None:
+        self._inner = inner
+
+    @property
+    def model(self) -> str:
+        return self._inner.model
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return self._inner.capabilities
+
+    async def chat_completion(
+        self, request: LLMRequest, *, attempt_guard: AttemptGuard | None = None
+    ) -> LLMResponse:
+        if not any(
+            message.content and SEMANTIC_VERIFIER_MARKER in message.content
+            for message in request.messages
+        ):
+            return await self._inner.chat_completion(request, attempt_guard=attempt_guard)
+        permit = await attempt_guard.before_attempt(60.0) if attempt_guard is not None else None
+        response = LLMResponse(
+            model="auto-verifier",
+            request_id="auto-verifier",
+            content=json.dumps(_verifier_pass_payload(request)),
+            finish_reason="stop",
+            usage=AUTO_VERIFIER_USAGE,
+        )
+        if attempt_guard is not None and permit is not None:
+            await attempt_guard.after_attempt(
+                permit, AUTO_VERIFIER_USAGE, request_id=response.request_id
+            )
+        return response
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _verifier_pass_payload(request: LLMRequest) -> dict[str, Any]:
+    user = next(
+        (message.content for message in reversed(request.messages) if message.role == "user"),
+        None,
+    )
+    if user is None or "{" not in user:
+        raise AssertionError("auto verifier did not receive a JSON prompt")
+    payload = json.loads(user[user.index("{") :])
+    data = payload["evidence_catalog_data"]
+    current = data["current_steps"]
+    if not current:
+        raise AssertionError("auto verifier has no current steps to cite")
+    evidence: list[dict[str, str]] = [{"kind": "step", "id": current[0]["id"]}]
+    if any(step.get("tool_name") for step in current):
+        succeeded = [
+            result
+            for result in data.get("tool_results", [])
+            if result.get("outcome") == "succeeded"
+        ]
+        if not succeeded:
+            raise AssertionError("auto verifier has no successful tool result to cite")
+        evidence.append({"kind": "tool_result", "id": succeeded[0]["id"]})
+    return {
+        "status": "target_achieved",
+        "summary": "自动验收：当前计划步骤与持久化工具证据一致。",
+        "unmet_criteria": [],
+        "failure_reason": None,
+        "evidence": evidence,
+        "replannable": False,
+        "answer_basis": ["所有当前计划步骤已完成，并引用了真实证据。"],
+    }
 
 
 async def _create_temp_database(settings: Settings) -> tuple[str, str]:
@@ -214,14 +303,14 @@ def _handler(
     settings: Settings,
     sessions: async_sessionmaker[AsyncSession],
     checkpoints: CheckpointManager,
-    provider: FakeProvider,
+    provider: BaseProvider,
     registry: ToolRegistry | None = None,
 ) -> GraphExecutionHandler:
     return GraphExecutionHandler(
         settings=settings,
         session_factory=sessions,
         checkpoints=checkpoints,
-        provider=provider,
+        provider=_VerificationAwareProvider(provider),
         registry=registry or build_default_registry(),
     )
 
@@ -459,7 +548,10 @@ async def _invalid_plan_and_failure_propagation(
         ]
     )
     outcome = await _handler(
-        settings=settings, sessions=sessions, checkpoints=checkpoints, provider=provider
+        settings=settings.model_copy(update={"max_replans": 0}),
+        sessions=sessions,
+        checkpoints=checkpoints,
+        provider=provider,
     ).run(fixture.context())
     assert outcome.status == "stage_completed" and outcome.failure_reason is not None
     steps = await _steps(sessions, fixture.run_id)
@@ -542,8 +634,9 @@ async def _usage_semantics(
         usage = state["token_usage"]
         assert usage["input_tokens"] is None
         assert usage["usage_reported"] is False
+        assert usage["calls_with_usage"] == 1
         assert usage["calls_without_usage"] == 1
-        assert state["stage_outcome"] == "completed"
+        assert state["stage_outcome"] == "verified"
         assert state["status"] == "running"
     finally:
         await reader.close()

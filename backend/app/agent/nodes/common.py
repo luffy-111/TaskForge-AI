@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.agent.plan_store import StepSnapshot, ToolOutcomeSnapshot
+from app.agent.stage import StageOutcome
 from app.agent.state import TokenUsage
 from app.providers.schemas import TokenUsage as ProviderTokenUsage
 from app.services.tool_execution import ToolExecutionResponse
@@ -22,13 +23,14 @@ def failure_update(
     observations: Sequence[str] = (),
     stage_failed: bool = True,
     next_action: str = "finalize",
+    stage_outcome: StageOutcome = "failed",
 ) -> dict[str, Any]:
     update: dict[str, Any] = {
         "failure_reason": reason,
         "next_action": next_action,
     }
     if stage_failed:
-        update["stage_outcome"] = "failed"
+        update["stage_outcome"] = stage_outcome
     if observations:
         update["observations"] = [
             bounded_text(item, MAX_OBSERVATION_CHARS) for item in observations

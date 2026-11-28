@@ -8,10 +8,52 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 from app.providers.exceptions import ProviderError
-from app.providers.schemas import LLMRequest, LLMResponse, ModelCapabilities
+from app.providers.schemas import LLMRequest, LLMResponse, ModelCapabilities, TokenUsage
+
+
+@dataclass(frozen=True)
+class AttemptPermit:
+    """One pre-authorized real HTTP attempt.
+
+    ``attempt_id``/``attempt_number`` are allocated by the persistent budget
+    ledger. ``deadline_monotonic`` caps local waiting without replacing the
+    database-clock deadline check performed by the guard.
+    """
+
+    attempt_id: str
+    attempt_number: int
+    timeout_seconds: float
+    deadline_monotonic: float | None
+    purpose: str
+
+
+class AttemptGuard(Protocol):
+    """Hook called around every real Provider HTTP attempt.
+
+    Implementations must reserve persistent budget in ``before_attempt``.
+    Control-plane exceptions (budget/deadline/lease/shutdown) are deliberately
+    not ``ProviderError`` instances so Providers never retry them.
+    """
+
+    async def before_attempt(self, timeout_seconds: float) -> AttemptPermit: ...
+
+    async def after_attempt(
+        self,
+        permit: AttemptPermit,
+        usage: TokenUsage,
+        *,
+        request_id: str | None = None,
+    ) -> None: ...
+
+    async def after_failed_attempt(
+        self,
+        permit: AttemptPermit,
+        error: BaseException,
+    ) -> None: ...
 
 
 class ProtocolAdapter(ABC):
@@ -64,8 +106,17 @@ class BaseProvider(ABC):
         """运维为该模型确认的能力声明。"""
 
     @abstractmethod
-    async def chat_completion(self, request: LLMRequest) -> LLMResponse:
-        """执行一次非流式聊天补全。"""
+    async def chat_completion(
+        self,
+        request: LLMRequest,
+        *,
+        attempt_guard: AttemptGuard | None = None,
+    ) -> LLMResponse:
+        """执行一次非流式聊天补全。
+
+        ``attempt_guard`` 在每次真实 HTTP 尝试前预占持久化预算；Provider 不得
+        吞掉其控制面异常，也不得在预算/期限耗尽后继续重试。
+        """
 
     @abstractmethod
     async def aclose(self) -> None:

@@ -10,8 +10,11 @@ from app.agent.graph import (
     _route_after_execution,
     _route_after_observation,
     _route_after_planning,
+    _route_after_replanning,
+    _route_after_semantic,
     _route_after_tool_dispatch,
     _route_after_validation,
+    _route_after_verification,
 )
 from app.agent.nodes.context import GraphServices
 
@@ -34,11 +37,24 @@ def test_conditional_routes_are_explicit() -> None:
     assert _route_after_execution({"next_action": "tool_dispatch"}) == "tool_dispatch"
     assert _route_after_execution({"next_action": "observation"}) == "observation"
     assert _route_after_execution({"next_action": "execute"}) == "execution"
+    assert _route_after_execution({"next_action": "verify"}) == "verification"
     assert _route_after_execution({"next_action": "finalize"}) == "finalize"
 
     assert _route_after_tool_dispatch({"next_action": "observation"}) == "observation"
     assert _route_after_tool_dispatch({"next_action": "execute"}) == "execution"
+    assert _route_after_tool_dispatch({"next_action": "verify"}) == "verification"
     assert _route_after_tool_dispatch({"next_action": "finalize"}) == "finalize"
 
     assert _route_after_observation({"next_action": "execute"}) == "execution"
+    assert _route_after_observation({"next_action": "verify"}) == "verification"
     assert _route_after_observation({"next_action": "finalize"}) == "finalize"
+
+    assert _route_after_verification({"next_action": "semantic"}) == "semantic_verification"
+    assert _route_after_verification({"next_action": "replan"}) == "replanning"
+    assert _route_after_verification({"next_action": "finalize"}) == "finalize"
+
+    assert _route_after_semantic({"next_action": "replan"}) == "replanning"
+    assert _route_after_semantic({"next_action": "finalize"}) == "finalize"
+
+    assert _route_after_replanning({"next_action": "plan_validation"}) == "plan_validation"
+    assert _route_after_replanning({"next_action": "finalize"}) == "finalize"

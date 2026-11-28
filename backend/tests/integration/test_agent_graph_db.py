@@ -33,6 +33,7 @@ from app.services.run import RunStateService
 from app.tools.current_time import CurrentTimeTool
 from app.tools.registry import ToolRegistry, build_default_registry
 from tests.conftest import make_settings
+from tests.support.graph_provider import VerificationAwareProvider
 
 
 def _plan_payload(
@@ -173,12 +174,14 @@ def _handler(
     checkpoint_manager: CheckpointManager,
     provider: FakeProvider,
     registry: ToolRegistry | None = None,
+    wrap_verifier: bool = True,
 ) -> GraphExecutionHandler:
+    effective_provider = VerificationAwareProvider(provider) if wrap_verifier else provider
     return GraphExecutionHandler(
         settings=graph_settings,
         session_factory=session_factory,
         checkpoints=checkpoint_manager,
-        provider=provider,
+        provider=effective_provider,
         registry=registry or build_default_registry(),
     )
 
@@ -510,7 +513,7 @@ async def test_failed_step_skips_dependents_and_stops_controlled(
         ]
     )
     handler = _handler(
-        graph_settings=graph_settings,
+        graph_settings=graph_settings.model_copy(update={"max_replans": 0}),
         session_factory=session_factory,
         checkpoint_manager=checkpoint_manager,
         provider=provider,
@@ -715,13 +718,14 @@ async def test_checkpoint_reopen_preserves_state_and_reported_usage(
     )
     token_usage = state["token_usage"]
     assert isinstance(token_usage, dict)
-    assert token_usage["input_tokens"] == 10
-    assert token_usage["output_tokens"] == 5
-    assert token_usage["total_tokens"] == 15
+    # planner 10/5/15 + 自动语义验证替身 1/1/2，均上报 Usage。
+    assert token_usage["input_tokens"] == 11
+    assert token_usage["output_tokens"] == 6
+    assert token_usage["total_tokens"] == 17
     assert token_usage["usage_reported"] is True
-    assert token_usage["calls_with_usage"] == 1
+    assert token_usage["calls_with_usage"] == 2
     assert token_usage["calls_without_usage"] == 0
-    assert state["stage_outcome"] == "completed"
+    assert state["stage_outcome"] == "verified"
     assert state["status"] == "running"
     assert state["final_answer"]
 
@@ -754,6 +758,8 @@ async def test_checkpoint_preserves_missing_usage_as_unknown_not_zero(
     assert token_usage["output_tokens"] is None
     assert token_usage["total_tokens"] is None
     assert token_usage["usage_reported"] is False
+    assert token_usage["calls_with_usage"] == 1
+    # 语义验证替身上报 1/1/2；planner 缺失 Usage 使总量保持 unknown。
     assert token_usage["calls_without_usage"] == 1
 
 

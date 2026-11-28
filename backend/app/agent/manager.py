@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.errors import CoordinatorStoppedError, LeaseLostError
+from app.agent.stage import StageOutcome
 from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository, LeaseFence
 from app.services.run import RunStateService
 
@@ -53,14 +54,17 @@ class ExecutionContext:
 class ExecutionOutcome:
     """Handler 返回结果。
 
-    ``stage_completed`` 表示 03-B Graph 阶段结束但**不是**正式 Task 成功终态：
-    Manager 不会写入 Task/Run 终态，Run 保持 running，等待后续 Verifier/终态
-    提交或租约过期后的恢复流程。
+    ``stage_completed`` 表示 03-C Graph 阶段结束但**不是**正式 Task 成功终态：
+    Manager 不会写入 Task/Run 终态，Run 保持 running，等待 03-D 的图外终态提交。
+    ``stage_outcome`` 进一步区分 verified / verification_failed / budget_exhausted /
+    deadline_exceeded / execution_blocked / incomplete 等阶段结论；取消、停机与
+    租约丢失仍以异常传播，不属于本结果的终态。
     """
 
     status: ExecutionStatus
     final_answer: str | None = None
     failure_reason: str | None = None
+    stage_outcome: StageOutcome | None = None
 
 
 class ExecutionHandler(Protocol):
@@ -178,6 +182,7 @@ class ExecutionManager:
                         extra={
                             "extra_fields": {
                                 "run_id": str(record.claimed.run_id),
+                                "stage_outcome": outcome.stage_outcome,
                                 "failure_reason": outcome.failure_reason,
                             }
                         },

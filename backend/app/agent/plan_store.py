@@ -21,6 +21,7 @@ from app.agent.errors import PlanPersistenceConflictError
 from app.agent.fencing import LockedRun, lock_run_fenced
 from app.agent.plan import ExecutionPlan, PlanStep
 from app.core.exceptions import InvalidStateError, NotFoundError
+from app.core.execution_errors import BudgetExceededError
 from app.models.execution_step import ExecutionStep
 from app.models.tool_call import ToolCall as ToolCallModel
 from app.models.tool_result import ToolResult as ToolResultModel
@@ -82,6 +83,7 @@ class ToolOutcomeSnapshot:
     data: dict[str, Any] | None
     error_type: str | None
     error_message: str | None
+    tool_result_id: uuid.UUID | None = None
 
 
 def _bounded_output(data: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -293,6 +295,16 @@ class PlanStore:
                 fence=identity.fence,
             )
             repository = ExecutionStepRepository(session)
+            latest_version = int(
+                (
+                    await session.execute(
+                        select(func.max(ExecutionStep.plan_version)).where(
+                            ExecutionStep.run_id == identity.run_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
             existing_models = await repository.list_for_run(
                 identity.run_id,
                 plan_version=plan_version,
@@ -306,35 +318,24 @@ class PlanStore:
                 await session.rollback()
                 return existing
 
-            step_ids = {step.id: uuid.uuid4() for step in plan.steps}
-            acceptance = list(plan.acceptance_criteria)
-            for index, step in enumerate(plan.steps):
-                input_data: dict[str, Any] = {
-                    "execution_type": step.execution_type,
-                    "tool_name": step.tool_name,
-                    "tool_args": step.tool_args,
-                    "completion_criteria": list(step.completion_criteria),
-                    "depends_on_logical": list(step.depends_on),
-                }
-                if index == 0:
-                    input_data["acceptance_criteria"] = acceptance
-                await repository.create(
-                    run_id=identity.run_id,
-                    step_id=step_ids[step.id],
-                    logical_id=step.id,
-                    plan_version=plan_version,
-                    step_index=index,
-                    step_type=step.execution_type,
-                    name=step.name,
-                    description=step.description,
-                    status="pending",
-                    input_data=input_data,
-                    depends_on=[step_ids[dependency] for dependency in step.depends_on],
+            # 版本推进只允许通过 persist_replan；这里只接受首个计划或已存在版本的
+            # 幂等复用，绝不允许从旧 State 直接写入跳跃版本。
+            if latest_version > 0:
+                await session.rollback()
+                raise PlanPersistenceConflictError(
+                    "plan_version 已存在；新版本必须通过 Replanner 持久化"
                 )
+            if plan_version != 1:
+                await session.rollback()
+                raise PlanPersistenceConflictError("首个计划版本必须为 1")
+
+            acceptance = await self._insert_plan_steps(
+                session, identity=identity, plan=plan, plan_version=plan_version
+            )
 
             await TaskEventRepository(session).append_run_event(
                 run_id=identity.run_id,
-                event_type="plan_created" if plan_version == 1 else "plan_updated",
+                event_type="plan_created",
                 event_source="agent",
                 event_data={
                     "plan_version": plan_version,
@@ -350,13 +351,157 @@ class PlanStore:
                 raise PlanPersistenceConflictError("计划持久化发生并发冲突") from exc
             return await self._reload_after_commit(identity, plan_version)
 
+    async def persist_replan(
+        self,
+        identity: PlanIdentity,
+        plan: ExecutionPlan,
+        *,
+        plan_version: int,
+        previous_version: int,
+    ) -> list[StepSnapshot]:
+        """Create a new plan version and skip superseded pending steps atomically.
+
+        Completed/failed historical steps and their tool evidence are never
+        rewritten. A running old step is a data inconsistency and aborts the
+        replan instead of being silently skipped.
+        """
+        if plan_version < 2:
+            raise ValueError("replan plan_version 必须 >= 2")
+        if previous_version < 1 or plan_version != previous_version + 1:
+            raise ValueError("plan_version 必须严格等于 previous_version + 1")
+
+        async with self._session_factory() as session:
+            locked = await lock_run_fenced(
+                session,
+                run_id=identity.run_id,
+                task_id=identity.task_id,
+                user_id=identity.user_id,
+                fence=identity.fence,
+            )
+            repository = ExecutionStepRepository(session)
+            latest_version = int(
+                (
+                    await session.execute(
+                        select(func.max(ExecutionStep.plan_version)).where(
+                            ExecutionStep.run_id == identity.run_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                or 0
+            )
+            existing_models = await repository.list_for_run(
+                identity.run_id,
+                plan_version=plan_version,
+                for_update=True,
+            )
+            if existing_models:
+                existing = [_snapshot(step) for step in existing_models]
+                if _snapshot_signature(existing) != _plan_signature(plan):
+                    await session.rollback()
+                    raise PlanPersistenceConflictError("同一 plan_version 已存在不同计划，拒绝覆盖")
+                await session.rollback()
+                return existing
+            if latest_version != previous_version:
+                await session.rollback()
+                raise PlanPersistenceConflictError("重规划版本与当前有效版本不一致，拒绝写入")
+
+            old_steps = await repository.list_for_run(identity.run_id, for_update=True)
+            for step in old_steps:
+                if step.plan_version >= plan_version:
+                    continue
+                if step.status == "running":
+                    await session.rollback()
+                    raise InvalidStateError("旧计划仍存在 running 步骤，拒绝重规划")
+                if step.status == "pending":
+                    step.status = "skipped"
+                    step.completed_at = locked.db_now
+                    step.updated_at = locked.db_now
+                    step.error_message = "superseded_by_replan"
+                    await TaskEventRepository(session).append_run_event(
+                        run_id=identity.run_id,
+                        event_type="step_skipped",
+                        event_source="agent",
+                        event_data={
+                            "step_id": str(step.id),
+                            "logical_id": step.logical_id,
+                            "plan_version": step.plan_version,
+                            "reason": "superseded_by_replan",
+                        },
+                        fence=identity.fence,
+                    )
+
+            acceptance = await self._insert_plan_steps(
+                session, identity=identity, plan=plan, plan_version=plan_version
+            )
+            await TaskEventRepository(session).append_run_event(
+                run_id=identity.run_id,
+                event_type="plan_updated",
+                event_source="agent",
+                event_data={
+                    "plan_version": plan_version,
+                    "previous_version": previous_version,
+                    "step_count": len(plan.steps),
+                    "acceptance_criteria": acceptance,
+                    "replan_count": locked.run.replan_count,
+                },
+                fence=identity.fence,
+            )
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                raise PlanPersistenceConflictError("重规划持久化发生并发冲突") from exc
+            return await self._reload_after_commit(identity, plan_version)
+
+    async def _insert_plan_steps(
+        self,
+        session: AsyncSession,
+        *,
+        identity: PlanIdentity,
+        plan: ExecutionPlan,
+        plan_version: int,
+    ) -> list[str]:
+        repository = ExecutionStepRepository(session)
+        step_ids = {step.id: uuid.uuid4() for step in plan.steps}
+        acceptance = list(plan.acceptance_criteria)
+        for index, step in enumerate(plan.steps):
+            input_data: dict[str, Any] = {
+                "execution_type": step.execution_type,
+                "tool_name": step.tool_name,
+                "tool_args": step.tool_args,
+                "completion_criteria": list(step.completion_criteria),
+                "depends_on_logical": list(step.depends_on),
+            }
+            if index == 0:
+                input_data["acceptance_criteria"] = acceptance
+            await repository.create(
+                run_id=identity.run_id,
+                step_id=step_ids[step.id],
+                logical_id=step.id,
+                plan_version=plan_version,
+                step_index=index,
+                step_type=step.execution_type,
+                name=step.name,
+                description=step.description,
+                status="pending",
+                input_data=input_data,
+                depends_on=[step_ids[dependency] for dependency in step.depends_on],
+            )
+        return acceptance
+
     async def _reload_after_commit(
         self, identity: PlanIdentity, plan_version: int
     ) -> list[StepSnapshot]:
         return await self.load_steps(identity, plan_version=plan_version)
 
     # ------------------------------------------------------- step transitions
-    async def claim_next_step(self, identity: PlanIdentity, *, plan_version: int) -> StepSelection:
+    async def claim_next_step(
+        self,
+        identity: PlanIdentity,
+        *,
+        plan_version: int,
+        max_steps: int | None = None,
+    ) -> StepSelection:
         async with self._session_factory() as session:
             locked = await lock_run_fenced(
                 session,
@@ -404,6 +549,25 @@ class PlanStore:
                 and all(dependency in by_id for dependency in (step.depends_on or ()))
             ]
             if ready:
+                if max_steps is not None:
+                    executed = int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(ExecutionStep)
+                                .where(
+                                    ExecutionStep.run_id == identity.run_id,
+                                    ExecutionStep.started_at.is_not(None),
+                                )
+                            )
+                        ).scalar_one()
+                    )
+                    if executed >= max_steps:
+                        await session.rollback()
+                        raise BudgetExceededError(
+                            f"step budget exhausted ({executed}/{max_steps})",
+                            scope="steps",
+                        )
                 chosen = ready[0]
                 chosen.status = "running"
                 chosen.attempt_count += 1
@@ -606,6 +770,7 @@ class PlanStore:
                 ),
                 error_type=result.error_type if result is not None else None,
                 error_message=result.error_message if result is not None else None,
+                tool_result_id=result.id if result is not None else None,
             )
             await session.rollback()
             return snapshot

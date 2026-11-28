@@ -20,15 +20,16 @@ import time
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import InvalidStateError, LeaseConflictError, NotFoundError
+from app.core.execution_errors import DeadlineExceededError
 from app.core.idempotency import build_tool_idempotency_key, build_tool_request_hash
 from app.models.approval import Approval
 from app.models.execution_run import ExecutionRun
@@ -43,6 +44,7 @@ from app.repositories.execution_run import LeaseFence
 from app.repositories.task_event import TaskEventRepository
 from app.tools.exceptions import (
     ToolApprovalRequired,
+    ToolBudgetExceeded,
     ToolConcurrentExecution,
     ToolIdempotencyConflict,
     ToolPolicyViolation,
@@ -81,6 +83,7 @@ class ToolExecutionContext:
     step_id: uuid.UUID | None = None
     llm_call_index: int = 1
     plan_version: int = 1
+    deadline_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.step_logical_id or len(self.step_logical_id) > 100:
@@ -89,6 +92,14 @@ class ToolExecutionContext:
             raise ValueError("llm_call_index 必须 >= 1")
         if self.plan_version < 1:
             raise ValueError("plan_version 必须 >= 1")
+
+
+@dataclass(frozen=True)
+class ToolCallLimits:
+    """Persistent tool-call budget checked in the same transaction as insertion."""
+
+    max_tool_calls: int | None = None
+    max_tool_calls_per_step: int | None = None
 
 
 class ToolExecutionResponse(BaseModel):
@@ -371,6 +382,7 @@ class ToolExecutionService:
         *,
         context: ToolExecutionContext,
         fence: LeaseFence,
+        limits: ToolCallLimits | None = None,
     ) -> PreparedToolCall:
         """计划路径：创建 pending 记录，但不写 started 事件、不执行工具。
 
@@ -432,6 +444,10 @@ class ToolExecutionService:
                         )
                         await session.commit()
                         return prepared
+
+                    # 新逻辑调用在同一事务内预占全局/步骤工具预算；重复
+                    # prepare 复用既有记录，不重复消耗额度。
+                    await self._check_tool_budget(session, context, limits)
 
                     model = await self._insert_call(
                         session,
@@ -1123,7 +1139,63 @@ class ToolExecutionService:
         db_now = await self._db_now(session)
         if run.lease_expires_at is None or run.lease_expires_at <= db_now:
             raise LeaseConflictError("Execution lease has expired")
+        if context.deadline_at is not None:
+            deadline = context.deadline_at
+            if deadline.tzinfo is None:
+                deadline = deadline.replace(tzinfo=UTC)
+            if db_now >= deadline.astimezone(UTC):
+                raise DeadlineExceededError("execution deadline exceeded before tool operation")
         return run
+
+    async def _check_tool_budget(
+        self,
+        session: AsyncSession,
+        context: ToolExecutionContext,
+        limits: ToolCallLimits | None,
+    ) -> None:
+        if limits is None:
+            return
+        # 只统计真实占用执行额度的逻辑调用：已开始/终态调用，以及已 prepare
+        # 等待执行的 pending 调用。被 prepare 阶段拒绝的审计行不消耗执行额度。
+        active_condition = or_(
+            ToolCallModel.started_at.is_not(None),
+            ToolCallModel.status == "pending",
+        )
+        if limits.max_tool_calls is not None:
+            count = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(ToolCallModel)
+                        .where(
+                            ToolCallModel.run_id == context.run_id,
+                            active_condition,
+                        )
+                    )
+                ).scalar_one()
+            )
+            if count >= limits.max_tool_calls:
+                raise ToolBudgetExceeded(scope="run", limit=limits.max_tool_calls, count=count)
+        if limits.max_tool_calls_per_step is not None and context.step_id is not None:
+            count = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(ToolCallModel)
+                        .where(
+                            ToolCallModel.run_id == context.run_id,
+                            ToolCallModel.step_id == context.step_id,
+                            active_condition,
+                        )
+                    )
+                ).scalar_one()
+            )
+            if count >= limits.max_tool_calls_per_step:
+                raise ToolBudgetExceeded(
+                    scope="step",
+                    limit=limits.max_tool_calls_per_step,
+                    count=count,
+                )
 
     async def _check_step(self, session: AsyncSession, context: ToolExecutionContext) -> None:
         if context.step_id is None:

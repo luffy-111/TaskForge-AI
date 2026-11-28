@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.agent.stage import StageOutcome
 from app.providers.schemas import TokenUsage as ProviderTokenUsage
 
 RunStatus = Literal[
@@ -35,7 +36,7 @@ ToolCallStatus = Literal[
     "uncertain",
 ]
 ToolOutcome = Literal["succeeded", "failed", "uncertain"]
-StageOutcome = Literal["completed", "failed"]
+# StageOutcome is defined in app.agent.stage and re-exported for existing imports.
 
 
 class ExecutionIdentity(BaseModel):
@@ -284,6 +285,8 @@ class AgentState(TypedDict, total=False):
     current_step_uuid: str | None
     plan_version: int
     validation_errors: list[dict[str, Any]]
+    # "replanner" 只允许由 replanning 节点设置；用于选择受版本约束的持久化路径。
+    plan_origin: Literal["planner", "replanner"] | None
 
     tool_calls: Annotated[list[dict[str, Any]], add]
     tool_results: Annotated[list[dict[str, Any]], add]
@@ -333,6 +336,7 @@ def build_initial_state(
         current_step_uuid=None,
         plan_version=0,
         validation_errors=[],
+        plan_origin=None,
         tool_calls=[],
         tool_results=[],
         observations=[],

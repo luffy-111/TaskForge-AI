@@ -1,4 +1,4 @@
-"""内部 Graph ExecutionHandler（Batch 03-B）。
+"""内部 Graph ExecutionHandler（Batch 03-C）。
 
 该 Handler 执行真实 LangGraph、真实 PostgreSQL Checkpoint 与真实工具审计，但
 **不**写 Task/Run 终态：图正常结束只返回 ``stage_completed``，Run 保持 running，
@@ -12,14 +12,18 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.budget import GraphLimits, build_execution_budget
+from app.agent.budget import (
+    GraphLimits,
+    RunBudgetGuard,
+    execution_budget_from_limits,
+)
 from app.agent.checkpoint import (
     CheckpointBusyError,
     CheckpointDisabledError,
@@ -37,10 +41,23 @@ from app.agent.graph import GraphFactory
 from app.agent.manager import ExecutionContext, ExecutionOutcome
 from app.agent.nodes.context import GraphServices
 from app.agent.plan import PlanValidator
-from app.agent.plan_store import PlanStore
+from app.agent.plan_store import PlanIdentity, PlanStore
 from app.agent.planner import Planner
+from app.agent.replanner import Replanner
+from app.agent.semantic_verifier import SemanticVerifier
+from app.agent.stage import StageOutcome
 from app.agent.state import ExecutionIdentity, build_initial_state
+from app.agent.verification import (
+    DeterministicVerifier,
+    VerificationReport,
+    VerificationStore,
+)
 from app.core.config import Settings
+from app.core.execution_errors import (
+    BudgetExceededError,
+    BudgetPersistenceError,
+    DeadlineExceededError,
+)
 from app.models.task import Task
 from app.providers.base import BaseProvider
 from app.services.tool_execution import ToolExecutionPolicy, ToolExecutionService
@@ -80,12 +97,23 @@ class GraphExecutionHandler:
             timeout_seconds=settings.step_timeout_seconds,
             max_output_tokens=settings.qwen_max_output_tokens,
         )
-        self._validator = PlanValidator(registry, max_steps=settings.max_steps)
         self._plan_store = PlanStore(session_factory)
         self._tool_execution = ToolExecutionService(
             session_factory=session_factory,
             registry=registry,
             policy=tool_policy or ToolExecutionPolicy(),
+        )
+        self._deterministic_verifier = DeterministicVerifier(session_factory)
+        self._verification_store = VerificationStore(session_factory)
+        self._semantic_verifier = SemanticVerifier(
+            provider,
+            timeout_seconds=settings.step_timeout_seconds,
+            max_output_tokens=settings.qwen_max_output_tokens,
+        )
+        self._replanner = Replanner(
+            provider,
+            timeout_seconds=settings.step_timeout_seconds,
+            max_output_tokens=settings.qwen_max_output_tokens,
         )
 
     async def run(self, context: ExecutionContext) -> ExecutionOutcome:
@@ -103,10 +131,38 @@ class GraphExecutionHandler:
             user_id=str(context.user_id),
             thread_id=run_info.thread_id,
         )
+        budget = RunBudgetGuard(
+            session_factory=self._session_factory,
+            identity=PlanIdentity(
+                task_id=context.task_id,
+                run_id=context.run_id,
+                user_id=context.user_id,
+                fence=context.fence,
+            ),
+            limits=self._limits,
+        )
+        try:
+            deadline = await budget.initialize()
+        except LeaseLostError:
+            raise
+        except BudgetPersistenceError as exc:
+            return self._stage_failure(
+                f"budget_initialization_failed:{exc}", stage_outcome="execution_blocked"
+            )
+        except Exception as exc:  # noqa: BLE001 - 初始化失败必须受控
+            return self._stage_failure(
+                f"budget_initialization_error:{type(exc).__name__}",
+                stage_outcome="execution_blocked",
+            )
+
+        # The persistent ledger freezes the per-Run limits at first
+        # initialization. Build State and every node-level budget check from the
+        # effective limits, not from possibly changed application settings.
+        effective_limits = budget.effective_limits
         initial = build_initial_state(
             identity=identity,
             objective=run_info.objective,
-            budget=build_execution_budget(self._settings),
+            budget=execution_budget_from_limits(effective_limits),
             acceptance_criteria=run_info.acceptance_criteria,
         )
         initial["status"] = "running"
@@ -129,10 +185,16 @@ class GraphExecutionHandler:
             registry=self._registry,
             provider=self._provider,
             planner=self._planner,
-            validator=self._validator,
+            validator=PlanValidator(self._registry, max_steps=effective_limits.max_steps),
             plan_store=self._plan_store,
             tool_execution=self._tool_execution,
-            limits=self._limits,
+            limits=effective_limits,
+            budget=budget,
+            deterministic_verifier=self._deterministic_verifier,
+            semantic_verifier=self._semantic_verifier,
+            replanner=self._replanner,
+            verification_store=self._verification_store,
+            deadline_at=deadline,
         )
         graph = GraphFactory(services).build(saver)
         config: RunnableConfig = {
@@ -153,9 +215,15 @@ class GraphExecutionHandler:
                 "graph_recursion_limit_reached",
                 extra={"extra_fields": {"run_id": str(context.run_id)}},
             )
-            return self._stage_failure("graph_recursion_limit")
+            return self._stage_failure("graph_recursion_limit", stage_outcome="execution_blocked")
         except GraphBudgetExceededError as exc:
-            return self._stage_failure(str(exc))
+            return self._stage_failure(str(exc), stage_outcome="budget_exhausted")
+        except DeadlineExceededError as exc:
+            return self._stage_failure(str(exc), stage_outcome="deadline_exceeded")
+        except BudgetExceededError as exc:
+            return self._stage_failure(str(exc), stage_outcome="budget_exhausted")
+        except BudgetPersistenceError as exc:
+            return self._stage_failure(str(exc), stage_outcome="execution_blocked")
         except asyncio.CancelledError:
             raise
         except LeaseLostError:
@@ -229,29 +297,66 @@ class GraphExecutionHandler:
     def _stage_outcome(self, result: Any) -> ExecutionOutcome:
         if not isinstance(result, dict):
             return self._stage_failure("graph_result_missing")
-        failure_reason = result.get("failure_reason")
-        stage = result.get("stage_outcome")
+        report = self._verification_report(result)
         final_answer = result.get("final_answer")
-        if stage == "failed" or failure_reason:
+        stage = result.get("stage_outcome")
+        failure_reason = result.get("failure_reason")
+        if stage == "verified" or (report is not None and report.passed):
+            if report is not None and report.passed and report.semantic_checked and final_answer:
+                return ExecutionOutcome(
+                    status="stage_completed",
+                    final_answer=str(final_answer),
+                    failure_reason=None,
+                    stage_outcome="verified",
+                )
+            return self._stage_failure(
+                "verified_without_passed_verification_report",
+                stage_outcome="execution_blocked",
+            )
+        explicit = {
+            "verification_failed",
+            "invalid_plan",
+            "replan_exhausted",
+            "budget_exhausted",
+            "deadline_exceeded",
+            "execution_blocked",
+            "incomplete",
+        }
+        if stage in explicit:
             return ExecutionOutcome(
                 status="stage_completed",
                 final_answer=None,
-                failure_reason=(
-                    str(failure_reason) if failure_reason else "graph_stage_failed_without_reason"
-                ),
+                failure_reason=(str(failure_reason) if failure_reason else f"graph_stage_{stage}")[
+                    :2000
+                ],
+                stage_outcome=cast(StageOutcome, stage),
             )
-        if stage != "completed":
-            return self._stage_failure("graph_incomplete")
-        return ExecutionOutcome(
-            status="stage_completed",
-            final_answer=str(final_answer) if final_answer is not None else None,
-            failure_reason=None,
-        )
+        if stage == "failed":
+            return self._stage_failure(
+                str(failure_reason) if failure_reason else "graph_stage_failed",
+                stage_outcome="execution_blocked",
+            )
+        return self._stage_failure("graph_incomplete", stage_outcome="incomplete")
 
     @staticmethod
-    def _stage_failure(reason: str) -> ExecutionOutcome:
+    def _verification_report(result: dict[str, Any]) -> VerificationReport | None:
+        raw = result.get("verification_result")
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return VerificationReport.model_validate(raw)
+        except Exception:  # noqa: BLE001 - 损坏的验证结果不得当作成功
+            return None
+
+    @staticmethod
+    def _stage_failure(
+        reason: str, *, stage_outcome: StageOutcome = "execution_blocked"
+    ) -> ExecutionOutcome:
         return ExecutionOutcome(
-            status="stage_completed", final_answer=None, failure_reason=reason[:2000]
+            status="stage_completed",
+            final_answer=None,
+            failure_reason=reason[:2000],
+            stage_outcome=stage_outcome,
         )
 
     @staticmethod

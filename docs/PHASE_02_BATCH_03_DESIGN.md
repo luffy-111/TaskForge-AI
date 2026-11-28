@@ -1002,6 +1002,10 @@ flowchart LR
   超时、失败传播。
 - 验收：验证通过/失败；重规划成功/上限；LLM/工具/步骤/时间预算终止；
   失败步骤不被改成成功；预算耗尽不再发 HTTP。
+- 实施状态（2026-11-28）：**03-C 已实施并通过本批验收（CLOSED）**。交付、测试与
+  真实 PostgreSQL 16.16 验收见 `docs/PHASE_02_BATCH_03C_REPORT.md`。本批仍不实现
+  ApprovalService、完整取消/恢复、Task/Run 终态提交与公开 API；生产 Runtime 继续
+  默认关闭，`stage_completed` 仍保持非终态过渡语义。
 
 ### 03-D 审批 / 取消 / 恢复 / 停机 / E2E
 
@@ -1009,6 +1013,17 @@ flowchart LR
   RecoveryService、终态补写、shutdown、端到端 FakeProvider。
 - 验收：审批暂停/批准/拒绝/重复/超时/恢复；取消竞态；崩溃恢复；uncertain 对账；
   优雅停机；无 Worker/MQ。
+- **03-C 收尾审查追加门禁**：
+  - 终态只从可信最终 Checkpoint 读取 `StageOutcome` 与服务端
+    `VerificationReport`；必须同时满足 `verified`、`semantic_checked=True`、
+    `final_answer` 非空、业务库计划版本仍为最新，且在事务内校验
+    owner/generation/租约/Task/Run 状态与验证证据指纹。
+  - 取消与成功终态竞争、终态 COMMIT 结果不明确、终态补写均需数据库事实核对，
+    不得重跑已完成工具或节点。
+  - `task_events` 归档/清理与 SSE 公开范围必须保留在途 Run 的预算事实并排除内部
+    预算/验证审计事件；SSE 公开白名单不得直接暴露内部事件。
+  - 工具自身超时不受剩余 Deadline 缩短；但期限后完成的结果不得写成成功，
+    Run 保持非终态并由恢复对账转 uncertain。
 
 ---
 

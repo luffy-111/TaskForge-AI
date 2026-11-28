@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 from urllib.parse import urlparse
@@ -19,7 +20,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import SecretStr
 
-from app.providers.base import BaseProvider, ProtocolAdapter
+from app.providers.base import AttemptGuard, AttemptPermit, BaseProvider, ProtocolAdapter
 from app.providers.exceptions import (
     InvalidRequestError,
     InvalidResponseError,
@@ -113,7 +114,12 @@ class QwenProvider(BaseProvider):
     def capabilities(self) -> ModelCapabilities:
         return self._capabilities
 
-    async def chat_completion(self, request: LLMRequest) -> LLMResponse:
+    async def chat_completion(
+        self,
+        request: LLMRequest,
+        *,
+        attempt_guard: AttemptGuard | None = None,
+    ) -> LLMResponse:
         if request.tools and not self._capabilities.tool_calling:
             raise UnsupportedCapabilityError("配置模型尚未确认支持 Tool Calling")
         if request.tool_choice == "required" and not self._capabilities.tool_calling:
@@ -134,10 +140,19 @@ class QwenProvider(BaseProvider):
         attempts = self._max_retries + 1
 
         for attempt in range(1, attempts + 1):
+            permit: AttemptPermit | None = None
+            timeout_seconds = self._timeout_seconds
+            if attempt_guard is not None:
+                # 预算/期限/租约异常不是 ProviderError，绝不会进入下面的重试分支。
+                permit = await attempt_guard.before_attempt(self._timeout_seconds)
+                timeout_seconds = permit.timeout_seconds
             try:
-                return await self._attempt(payload, headers)
+                response = await self._attempt(payload, headers, timeout_seconds=timeout_seconds)
             except ProviderError as error:
                 redact_provider_error(error, self._api_key.get_secret_value())
+                if attempt_guard is not None and permit is not None:
+                    # 请求已经发出；先确认实际尝试，再决定是否重试。
+                    await attempt_guard.after_failed_attempt(permit, error)
                 if not error.retryable:
                     raise
                 if attempt >= attempts:
@@ -147,6 +162,9 @@ class QwenProvider(BaseProvider):
                         last_error=error,
                     ) from error
                 delay = self._retry_delay(attempt, error.retry_after_seconds)
+                if permit is not None and permit.deadline_monotonic is not None:
+                    remaining = permit.deadline_monotonic - time.monotonic()
+                    delay = 0.0 if remaining <= 0 else min(delay, remaining)
                 logger.warning(
                     "provider_retry",
                     extra={
@@ -160,17 +178,30 @@ class QwenProvider(BaseProvider):
                     },
                 )
                 await self._sleep(delay)
+            else:
+                if attempt_guard is not None and permit is not None:
+                    # 先持久化 Usage/确认；失败时不得重试同一 HTTP 请求。
+                    await attempt_guard.after_attempt(
+                        permit, response.usage, request_id=response.request_id
+                    )
+                return response
 
         raise InvalidResponseError("Provider 未返回响应")
 
-    async def _attempt(self, payload: dict[str, Any], headers: dict[str, str]) -> LLMResponse:
+    async def _attempt(
+        self,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        timeout_seconds: float,
+    ) -> LLMResponse:
         """执行一次 HTTP 尝试；成功返回解析结果，失败抛出分类异常。"""
         try:
             response = await self._client.post(
                 self._url,
                 json=payload,
                 headers=headers,
-                timeout=self._timeout_seconds,
+                timeout=timeout_seconds,
             )
         except httpx.TimeoutException:
             raise ProviderTimeoutError("Provider 请求超时") from None
