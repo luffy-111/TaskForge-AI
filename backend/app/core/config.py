@@ -101,6 +101,73 @@ class Settings(BaseSettings):
         default=256, ge=20, le=1000, validation_alias="TASKFORGE_GRAPH_RECURSION_LIMIT"
     )
 
+    # Batch 04-B SSE. PostgreSQL is the only reliable event source; these knobs
+    # only bound polling, heartbeats and per-connection resources. The heartbeat
+    # default follows the frozen API contract (30s); it is configurable but must
+    # never be more frequent than the poll interval.
+    sse_poll_interval_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        le=60,
+        validation_alias="TASKFORGE_SSE_POLL_INTERVAL_SECONDS",
+    )
+    sse_heartbeat_interval_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300,
+        validation_alias="TASKFORGE_SSE_HEARTBEAT_INTERVAL_SECONDS",
+    )
+    sse_access_recheck_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=300,
+        validation_alias="TASKFORGE_SSE_ACCESS_RECHECK_SECONDS",
+    )
+    sse_max_connections_per_user: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        validation_alias="TASKFORGE_SSE_MAX_CONNECTIONS_PER_USER",
+    )
+    sse_max_connection_seconds: float = Field(
+        default=900.0,
+        gt=0,
+        le=86400,
+        validation_alias="TASKFORGE_SSE_MAX_CONNECTION_SECONDS",
+    )
+    sse_event_batch_size: int = Field(
+        default=200,
+        ge=1,
+        le=1000,
+        validation_alias="TASKFORGE_SSE_EVENT_BATCH_SIZE",
+    )
+    sse_retry_milliseconds: int = Field(
+        default=3000,
+        ge=0,
+        le=60000,
+        validation_alias="TASKFORGE_SSE_RETRY_MILLISECONDS",
+    )
+    sse_db_error_retries: int = Field(
+        default=3,
+        ge=0,
+        le=20,
+        validation_alias="TASKFORGE_SSE_DB_ERROR_RETRIES",
+    )
+    # 单次 ASGI send 的上界。慢客户端长期不读时，send 可能无限挂起；
+    # 该超时独立于连接最大生命周期，确保单次发送也有明确上界。
+    sse_send_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=300,
+        validation_alias="TASKFORGE_SSE_SEND_TIMEOUT_SECONDS",
+    )
+    sse_shutdown_grace_seconds: float = Field(
+        default=2.0,
+        ge=0,
+        le=30,
+        validation_alias="TASKFORGE_SSE_SHUTDOWN_GRACE_SECONDS",
+    )
+
     # LangGraph PostgreSQL checkpointer. Namespaced to avoid shared-host clashes.
     checkpoint_enabled: bool = Field(default=True, validation_alias="TASKFORGE_CHECKPOINT_ENABLED")
     checkpoint_pool_min_size: int = Field(
@@ -210,6 +277,16 @@ class Settings(BaseSettings):
             raise ValueError("checkpoint_statement_timeout_seconds must be > 0")
         if self.checkpoint_retention_days <= 0:
             raise ValueError("checkpoint_retention_days must be > 0")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_sse_settings(self) -> Settings:
+        if self.sse_heartbeat_interval_seconds < self.sse_poll_interval_seconds:
+            raise ValueError("sse_heartbeat_interval_seconds must be >= sse_poll_interval_seconds")
+        if self.sse_access_recheck_seconds < self.sse_poll_interval_seconds:
+            raise ValueError("sse_access_recheck_seconds must be >= sse_poll_interval_seconds")
+        if self.sse_send_timeout_seconds > self.sse_max_connection_seconds:
+            raise ValueError("sse_send_timeout_seconds must be <= sse_max_connection_seconds")
         return self
 
     @property

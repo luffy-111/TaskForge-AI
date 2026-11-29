@@ -199,9 +199,19 @@ class RunStateService:
         final_answer: str | None = None,
         failure_reason: str | None = None,
     ) -> bool:
-        """running -> completed/failed；图外 Runtime 在最后 checkpoint 后调用。"""
+        """running -> completed/failed；图外 Runtime 在最后 checkpoint 后调用。
+
+        ``completed`` 必须携带非空终态答案：缺失或空白的成功终态会让 SSE
+        无法区分“损坏终态”和“合法空答案”，因此在此处硬性拒绝，绝不写入。
+        """
         if status not in {"completed", "failed"}:
             raise ValueError("finish_run only accepts completed or failed")
+
+        answer: str | None = None
+        if status == "completed":
+            answer = (final_answer or "").strip()
+            if not answer:
+                raise ValueError("completed run requires a non-empty final_answer")
 
         async with self._session_factory() as session:
             task_values: dict[str, Any] = {
@@ -211,7 +221,7 @@ class RunStateService:
                 "version": Task.version + 1,
             }
             if status == "completed":
-                task_values["final_answer"] = final_answer
+                task_values["final_answer"] = answer
             else:
                 task_values["failure_reason"] = failure_reason
 
@@ -258,14 +268,19 @@ class RunStateService:
                 await session.rollback()
                 return False
 
+            event_data: dict[str, object] = {
+                "task_id": str(claimed.task_id),
+                "failure_reason": failure_reason,
+            }
+            if answer is not None:
+                # 与 FinalizationService 的公开预览保持一致，确保 SSE 的
+                # task_completed 与这里提交的终态回答来自同一事务。
+                event_data["final_answer_preview"] = answer[:4000]
             await TaskEventRepository(session).append_run_event(
                 run_id=claimed.run_id,
                 event_type="run_completed" if status == "completed" else "run_failed",
                 event_source="runtime",
-                event_data={
-                    "task_id": str(claimed.task_id),
-                    "failure_reason": failure_reason,
-                },
+                event_data=event_data,
                 fence=claimed.fence,
                 allow_terminal=True,
             )

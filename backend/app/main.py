@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+import signal
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -28,8 +31,55 @@ from app.core.redis import RedisClient
 from app.core.responses import failure
 from app.services.approval import ApprovalService
 from app.services.finalization import FinalizationService
+from app.services.sse import SSEConnectionManager
 
 logger = logging.getLogger(__name__)
+
+
+def _install_sse_shutdown_signal_hook(
+    manager: SSEConnectionManager,
+) -> list[tuple[int, Any]]:
+    """在 Uvicorn 的 SIGTERM/SIGINT 处理器前先唤醒 SSE 流。
+
+    Uvicorn 0.32 的 graceful shutdown 先等待活动连接结束，之后才执行 lifespan
+    shutdown；若只在 lifespan finally 通知 SSE，活动长连接会阻塞该等待。此处
+    仅包装 Uvicorn 自身的 ``handle_exit``（非 main thread 或其他服务器的处理器
+    不触碰），先设置 SSE 停机事件，再调用原处理器。
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return []
+    installed: list[tuple[int, Any]] = []
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        previous = signal.getsignal(signum)
+        owner = getattr(previous, "__self__", None)
+        if previous is None or owner is None:
+            continue
+        if getattr(previous, "__name__", "") != "handle_exit":
+            continue
+        if not type(owner).__module__.startswith("uvicorn"):
+            continue
+
+        def handler(
+            received: int,
+            frame: Any,
+            _previous: Any = previous,
+            _manager: SSEConnectionManager = manager,
+        ) -> None:
+            _manager.request_shutdown()
+            _previous(received, frame)
+
+        setattr(handler, "__sse_shutdown_hook__", True)  # noqa: B010
+        signal.signal(signum, handler)
+        installed.append((signum, previous))
+    return installed
+
+
+def _restore_signal_handlers(installed: list[tuple[int, Any]]) -> None:
+    for signum, previous in installed:
+        try:
+            signal.signal(signum, previous)
+        except (ValueError, OSError):
+            pass
 
 
 def create_app(
@@ -48,6 +98,10 @@ def create_app(
         app.state.db = Database(app_settings)
         app.state.redis = RedisClient(app_settings)
         app.state.checkpoints = CheckpointManager(app_settings)
+        app.state.sse = SSEConnectionManager(
+            max_connections_per_user=app_settings.sse_max_connections_per_user
+        )
+        sse_signal_restore = _install_sse_shutdown_signal_hook(app.state.sse)
         app.state.coordinator = None
         app.state.runtime_components = None
         try:
@@ -107,6 +161,11 @@ def create_app(
             )
             yield
         finally:
+            # 先非阻塞地通知 SSE 流在下一轮询点结束，避免为 SSE 单独引入
+            # 额外无限等待阶段；随后按既有顺序停止 Runtime 并关闭资源。
+            sse_manager: SSEConnectionManager = app.state.sse
+            sse_manager.request_shutdown()
+            _restore_signal_handlers(sse_signal_restore)
             if app.state.coordinator is not None:
                 coordinator = app.state.coordinator
                 app.state.coordinator = None
@@ -129,6 +188,8 @@ def create_app(
                     raise RuntimeError(
                         "Execution shutdown incomplete; refusing to close runtime resources"
                     )
+            # SSE 只使用 DB；有界等待其退出后，才能安全 dispose Engine。
+            await sse_manager.shutdown(timeout_seconds=app_settings.sse_shutdown_grace_seconds)
             components = app.state.runtime_components
             app.state.runtime_components = None
             if components is not None:
@@ -155,7 +216,7 @@ def create_app(
         allow_origins=app_settings.cors_origins_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID"],
         max_age=3600,
     )
 

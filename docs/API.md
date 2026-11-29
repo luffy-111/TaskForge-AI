@@ -930,6 +930,22 @@ async def stream_events(
 - 保持连接活跃
 - 客户端可据此检测连接状态
 
+**实现状态（Phase 02 Batch 04-B，2026-11-29）**：
+
+> 本节仅记录实现状态，不修改上方冻结契约。
+
+- 已实现 `GET /api/v1/runs/{id}/stream`（仅 Run 级；不提供 Task 级 SSE）。
+- 事件 `id` 为 `task_events.sequence_number`（Run 级、持久化、跨重启稳定）；历史重放使用 `run_id = ? AND sequence_number > ?`，不依赖任何进程内通知或内存队列。
+- 公开事件采用显式白名单；`budget_initialized`、`llm_attempt_reserved`、`llm_attempt_confirmed`、`replan_started`、`verification_completed`、`run_resumed`、`step_skipped`、`tool_call_uncertain`、`assistant_message_created` 等内部事件不公开；未知事件默认不公开。公开载荷由专用字段模型重建，绝不直接序列化 `task_events.event_data`。
+- 心跳采用 SSE 注释 `: heartbeat`（PHASE_02_DESIGN 18.4 明确允许 `: heartbeat` 或 `event: heartbeat`）；不携带 `id`/`event`/`data`，不消耗序号，不改变 `Last-Event-ID`。默认间隔 30 秒，可由 `TASKFORGE_SSE_HEARTBEAT_INTERVAL_SECONDS` 配置。
+- 终态事件发送并排空后关闭连接；Access Token 到期在流内发送 `: token_expired` 后关闭，客户端刷新 Token 后携带 `Last-Event-ID` 重连；应用停机时生成器立即被唤醒，在不超过一个 `TASKFORGE_SSE_POLL_INTERVAL_SECONDS` 的有界宽限内发送 `: server_shutdown` 并正常结束；若发送被阻塞，则由响应 watchdog 有界终止。
+- `task_completed` 要求持久化的 `final_answer_preview` 非空且为字符串；缺失、空白或类型损坏按损坏公开终态处理：发送无 `id` 的 `event: error`（`error_type=event_projection_failed`）后受控关闭，绝不投影为空答案的成功终态。
+- `task_failed.error_message` 只暴露按 `stage_outcome` 映射的稳定用户提示；原始 `failure_reason`（可能含异常/数据库/Provider 诊断）仅保存在数据库，不进入 SSE。
+- CORS 允许 `Authorization` 与 `Last-Event-ID` 同时用于跨域预检，其他未声明请求头仍被拒绝；不存在的 `Last-Event-ID` 语义不变。
+- 每用户最多 5 条并发 SSE 连接（HTTP 429 超出）；SSE 连接与 Agent 执行 Semaphore 相互独立，不占用执行槽位。
+- 不提供跨实例实时广播；数据库为唯一可靠事件来源，单实例进程内通知仅用于缩短等待时间。
+- 终态 `task_completed` 的 `final_answer` 来自同一终态事务持久化的截断预览（最多 4000 字符）；完整回答由授权 Task/Message 接口读取。
+
 ### 5.5 获取执行步骤
 
 | 项目 | 内容 |

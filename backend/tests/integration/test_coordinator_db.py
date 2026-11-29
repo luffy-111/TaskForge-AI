@@ -335,6 +335,48 @@ async def test_start_and_finish_are_fenced_and_evented(
         await _delete_user(runtime_sessions, user_id)
 
 
+async def test_finish_completed_requires_answer_and_persists_public_preview(
+    runtime_sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    """finish_run 不得写入空成功终态；合法回答必须进入事件预览。"""
+    user_id, task_id, run_id = await _seed_run(runtime_sessions)
+    try:
+        claimed = await _claim_ready(runtime_sessions)
+        assert claimed is not None and claimed.run_id == run_id
+        states = RunStateService(runtime_sessions)
+        assert await states.start_run(claimed) is True
+
+        with pytest.raises(ValueError):
+            await states.finish_run(claimed, status="completed", final_answer="   ")
+        async with runtime_sessions() as session:
+            run = await session.get(ExecutionRun, run_id)
+            assert run is not None and run.status == "running"
+            assert await _event_count(session, run_id, "run_completed") == 0
+
+        assert (
+            await states.finish_run(claimed, status="completed", final_answer="  最终答案  ")
+            is True
+        )
+        async with runtime_sessions() as session:
+            task = await session.get(Task, task_id)
+            run = await session.get(ExecutionRun, run_id)
+            assert task is not None and task.status == "completed"
+            assert task.final_answer == "最终答案"
+            assert run is not None and run.status == "completed"
+            event = (
+                await session.execute(
+                    select(TaskEvent).where(
+                        TaskEvent.run_id == run_id,
+                        TaskEvent.event_type == "run_completed",
+                    )
+                )
+            ).scalar_one()
+            assert event.event_data is not None
+            assert event.event_data["final_answer_preview"] == "最终答案"
+    finally:
+        await _delete_user(runtime_sessions, user_id)
+
+
 async def test_cancelled_run_cannot_be_finished_by_executor(
     runtime_sessions: async_sessionmaker[AsyncSession],
 ) -> None:

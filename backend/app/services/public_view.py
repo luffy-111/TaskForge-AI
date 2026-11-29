@@ -16,6 +16,28 @@ PUBLIC_TOOL_OUTPUT_KEYS: dict[str, tuple[str, ...]] = {
 }
 MAX_PUBLIC_STRING_CHARS = 1000
 MAX_PUBLIC_ERROR_CHARS = 500
+MAX_PUBLIC_FINAL_ANSWER_CHARS = 4000
+
+# 只有面向用户的业务错误码可以公开；租约/内部调度类错误码一律折叠为
+# 通用 ``tool_error``，避免通过错误分类泄露内部执行机制。
+PUBLIC_TOOL_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "approval_expired",
+        "approval_rejected",
+        "cancelled",
+        "depth_exceeded",
+        "expression_too_complex",
+        "invalid_arguments",
+        "invalid_expression",
+        "invalid_timezone",
+        "not_found",
+        "permission_denied",
+        "rate_limited",
+        "tool_error",
+        "tool_timeout",
+        "unknown_tool",
+    }
+)
 
 
 def _scalar(value: object) -> object | None:
@@ -63,6 +85,36 @@ def public_error_message(value: object) -> str | None:
     if not text:
         return None
     return text[:MAX_PUBLIC_ERROR_CHARS]
+
+
+def public_tool_error_type(value: object) -> str | None:
+    """把内部工具错误码折叠为公开业务错误分类。
+
+    未知或内部错误码（例如 ``lease_taken_over``）不得原样公开，统一映射为
+    ``tool_error``；这不是敏感字符串黑名单，而是显式白名单。
+    """
+    if not isinstance(value, str):
+        return None
+    code = value.strip().lower()
+    if not code:
+        return None
+    if code in PUBLIC_TOOL_ERROR_TYPES:
+        return code
+    return "tool_error"
+
+
+def public_final_answer(value: object) -> str | None:
+    """返回有效的终态回答预览；缺失、空串或非字符串一律返回 ``None``。
+
+    调用方必须把 ``None`` 视为“损坏的终态事件”，而不能用空字符串代替：
+    否则损坏的 ``run_completed`` 会被投影成一条内容为空的成功终态。
+    """
+    if not isinstance(value, str):
+        return None
+    text = value.replace("\x00", "").strip()
+    if not text:
+        return None
+    return text[:MAX_PUBLIC_FINAL_ANSWER_CHARS]
 
 
 def public_approval_request_data(
@@ -117,12 +169,16 @@ def public_token_usage(value: object) -> dict[str, int | None] | None:
 
 __all__ = [
     "MAX_PUBLIC_ERROR_CHARS",
+    "MAX_PUBLIC_FINAL_ANSWER_CHARS",
     "MAX_PUBLIC_STRING_CHARS",
+    "PUBLIC_TOOL_ERROR_TYPES",
     "PUBLIC_TOOL_INPUT_KEYS",
     "PUBLIC_TOOL_OUTPUT_KEYS",
     "public_approval_request_data",
     "public_error_message",
+    "public_final_answer",
     "public_token_usage",
+    "public_tool_error_type",
     "public_tool_input",
     "public_tool_output",
 ]

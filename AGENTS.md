@@ -37,3 +37,13 @@ git log --oneline -5
 ## 完成标准
 
 每批任务完成后提供：变更清单、测试命令与结果、安全边界核对、未完成项与风险。
+
+## 当前项目状态（2026-11-29）
+
+- 当前基线：`main` / `4687eb80b6277bb0326da359c386bb13f39f96e5`；工作区保留 04-B 交付变更，尚未提交。
+- 已完成：Phase 02 Batch 01–04-A；Batch 04-B（SSE & Durable Event Replay）已按 Final Closure Fix Round F1–F5 修复并验收为 **CLOSED**。
+- 04-B 门禁：`uv run pytest -q` → 652 passed；Ruff 200 files；mypy 123 files；Alembic/checkpoint/uv lock 均通过；03-A/B/C/D、04-A、04-B 真实验收全部通过。
+- 04-B 关键语义：仅 Run 级 SSE；PostgreSQL 为唯一可靠事件源；Run 级持久化序号 + `Last-Event-ID`；公开事件白名单；每用户 5 条连接；`server_shutdown`/`token_expired` 注释；损坏公开事件安全通知且损坏终态不伪造成功。
+- 下一阶段：Batch 04-C 尚未开始；04-B 交接契约见 `docs/PHASE_02_BATCH_04B_REPORT.md` 的 X / Final Closure R 节。
+- 独立未关闭安全事件：历史 Qwen API Key 会话暴露事件继续未关闭，不得宣称已轮换或已关闭。
+- 冻结决策保持不变，详见 `docs/DECISIONS.md`。
