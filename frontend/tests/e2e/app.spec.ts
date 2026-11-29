@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
 
-const API = 'http://127.0.0.1:8000/api/v1'
+const API = process.env.E2E_MAIN_API_URL ?? 'http://127.0.0.1:8100/api/v1'
 const PASSWORD = 'e2ePass123'
 const SCREENSHOT_DIR = '../docs/screenshots/04-c-1'
 const BACKEND_PYTHON =
@@ -285,18 +285,23 @@ test('dashboard, task list, theme control and narrow layout screenshots', async 
   expect(pageErrors).toEqual([])
 })
 
-test('placeholder modules are honest and return to the dashboard', async ({ page, request }) => {
+test('approval center shows its real empty state and returns to the dashboard', async ({
+  page,
+  request,
+}) => {
   const email = uniqueEmail('nav')
   await registerUser(request, email)
   await loginUi(page, email)
   await waitForToastsToClear(page)
 
+  // 人工审批 is a delivered page now: it must render the real empty list, not a
+  // placeholder and not demo approvals.
   await page.getByRole('link', { name: /人工审批/ }).click()
   await expect(page.getByRole('heading', { level: 1, name: '人工审批' })).toBeVisible()
-  await expect(page.getByText('人工审批模块暂未开放')).toBeVisible()
-  await expect(page.getByText('无演示数据')).toBeVisible()
+  await expect(page.locator('[data-approvals-page]')).toBeVisible()
+  await expect(page.getByText('暂无待审批记录')).toBeVisible()
 
-  await page.getByRole('link', { name: /返回工作台/ }).click()
+  await page.getByRole('link', { name: /总览/ }).first().click()
   await expect(page.getByRole('heading', { level: 1, name: '任务工作台' })).toBeVisible()
 })
 

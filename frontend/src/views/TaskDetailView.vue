@@ -8,7 +8,6 @@ import {
   FileQuestion,
   FolderOpen,
   RefreshCw,
-  ShieldAlert,
   XCircle,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
@@ -22,16 +21,26 @@ import TokenUsageCard from '@/components/app/TokenUsageCard.vue'
 import ExecutionTimeline from '@/components/app/ExecutionTimeline.vue'
 import ToolCallsPanel from '@/components/app/ToolCallsPanel.vue'
 import FinalAnswerCard from '@/components/app/FinalAnswerCard.vue'
+import RealtimeStatus from '@/components/app/RealtimeStatus.vue'
+import RealtimeEvents from '@/components/app/RealtimeEvents.vue'
+import TaskApprovalCard from '@/components/app/TaskApprovalCard.vue'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useTaskDetailStore } from '@/stores/taskDetail'
+import { useRunStreamStore, type RealtimeStatus as RealtimeStatusValue } from '@/stores/runStream'
+import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/lib/format'
+import type { RunStatus } from '@/types/api'
 
 const route = useRoute()
 const router = useRouter()
 const store = useTaskDetailStore()
+const stream = useRunStreamStore()
+const auth = useAuthStore()
+
+const TERMINAL_RUN_STATUSES = new Set<RunStatus>(['completed', 'failed', 'cancelled'])
 
 const cancelOpen = ref(false)
 const cancelError = ref<string | null>(null)
@@ -42,14 +51,84 @@ const routeRunId = computed(() =>
   typeof route.params.runId === 'string' && route.params.runId ? route.params.runId : null,
 )
 
+const displayedRealtimeStatus = computed<RealtimeStatusValue>(() => {
+  if (store.task && store.isTerminal) {
+    return 'ended'
+  }
+  if (store.run && TERMINAL_RUN_STATUSES.has(store.run.status)) {
+    return 'ended'
+  }
+  return stream.status
+})
+
+const lastSyncedText = computed(() => {
+  if (store.isTerminal) {
+    return '任务已进入终态，已停止自动刷新'
+  }
+  if (!store.lastUpdated) {
+    return ''
+  }
+  const time = new Date(store.lastUpdated).toLocaleTimeString('zh-CN', { hour12: false })
+  if (stream.status === 'live') {
+    return `实时更新中 · 最近同步 ${time}`
+  }
+  if (stream.status === 'connecting' || stream.status === 'reconnecting') {
+    return `正在连接实时更新 · 最近同步 ${time}`
+  }
+  return `实时更新暂不可用 · 每 5 秒使用权威 REST 同步（最近 ${time}）`
+})
+
+const footerHint = computed(() => {
+  if (store.isTerminal) {
+    return '执行已结束；本页展示来自权威 REST 接口的历史记录，分页数量会明确标注。'
+  }
+  if (stream.status === 'live') {
+    return '实时更新中；执行步骤、工具调用与最终回答仍以权威 REST 数据为准，分页数量会明确标注。'
+  }
+  if (stream.status === 'unavailable' || stream.status === 'projection_error') {
+    return '实时更新暂不可用；当前使用有界 REST 同步，不宣称已恢复全部实时事件。'
+  }
+  return '正在建立实时更新；当前展示已确认的权威数据，分页数量会明确标注。'
+})
+
+function syncStream(): void {
+  if (disposed) {
+    return
+  }
+  const task = store.task
+  const run = store.run
+  if (!task || !run) {
+    stream.stop('unmount')
+    return
+  }
+  if (store.isTerminal || TERMINAL_RUN_STATUSES.has(run.status)) {
+    stream.stop('unmount')
+    return
+  }
+  if (stream.runId === run.id && stream.status !== 'idle' && stream.status !== 'ended') {
+    return
+  }
+  void stream.start({
+    taskId: task.id,
+    runId: run.id,
+    taskStatus: task.status,
+    runStatus: run.status,
+  })
+}
+
 async function load(): Promise<void> {
   if (!taskId.value) {
     return
   }
   await store.openTask(taskId.value, routeRunId.value)
   if (!disposed) {
-    store.startPolling(taskId.value)
+    store.startPolling(taskId.value, 'fallback')
+    syncStream()
   }
+}
+
+function onApprovalDecided(): void {
+  void store.syncLive()
 }
 
 function selectRun(runId: string): void {
@@ -88,12 +167,15 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true
+  // reset 同时中止连接并清空当前 Run 的事件/游标缓存，避免下次挂载短暂显示旧页面数据。
+  stream.reset()
   store.stopPolling()
   // 使卸载后仍在途的请求失效，避免旧任务/旧 Run 的响应写回 Store。
   store.reset()
 })
 
 watch(taskId, () => {
+  stream.stop('unmount')
   void load()
 })
 
@@ -102,6 +184,19 @@ watch(routeRunId, (value) => {
     void store.selectRun(value)
   }
 })
+
+watch([() => store.selectedRunId, () => store.run?.status, () => store.task?.status], () => {
+  syncStream()
+})
+
+watch(
+  () => auth.isAuthenticated,
+  (authenticated) => {
+    if (!authenticated) {
+      stream.stop('logout')
+    }
+  },
+)
 </script>
 
 <template>
@@ -242,22 +337,12 @@ watch(routeRunId, (value) => {
             </CardContent>
           </Card>
 
-          <Card v-if="store.waitingApproval">
-            <CardContent class="flex items-start gap-3 pt-5">
-              <div
-                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-warning/10 text-amber-700 dark:text-amber-300"
-              >
-                <ShieldAlert class="h-4 w-4" aria-hidden="true" />
-              </div>
-              <div class="min-w-0 space-y-1">
-                <p class="text-sm font-medium">等待人工审批</p>
-                <p class="text-[11px] leading-relaxed text-muted-foreground">
-                  Agent
-                  已暂停，审批通过后才会继续。审批请求列表没有任务过滤参数，本页不声称关联具体审批记录；批准与拒绝操作将在后续批次提供。
-                </p>
-              </div>
-            </CardContent>
-          </Card>
+          <TaskApprovalCard
+            v-if="store.waitingApproval && store.task"
+            :task-id="store.task.id"
+            :approval-id="stream.pendingApprovalId"
+            @decided="onApprovalDecided"
+          />
 
           <Card>
             <CardHeader class="border-b bg-muted/30">
@@ -297,17 +382,27 @@ watch(routeRunId, (value) => {
             {{ store.taskError }}
           </div>
 
+          <RealtimeStatus
+            :status="displayedRealtimeStatus"
+            :error-message="stream.errorMessage"
+            :retry-attempt="stream.retryAttempt"
+            :retry-delay-ms="stream.retryDelayMs"
+            :last-event-at="stream.lastEventAt"
+            :last-event-id="stream.lastEventId"
+            :last-event-name="stream.lastEventName"
+            :task-status="store.task?.status ?? null"
+            @retry="stream.retryNow()"
+          />
+
           <p
             v-if="store.lastUpdated"
             class="text-right text-[10px] text-muted-foreground"
             data-last-updated
           >
-            {{
-              store.isTerminal
-                ? '任务已进入终态，已停止自动刷新'
-                : '每 5 秒刷新一次，页面隐藏时暂停'
-            }}
+            {{ lastSyncedText }}
           </p>
+
+          <RealtimeEvents v-if="stream.recentEvents.length > 0" :events="stream.recentEvents" />
 
           <RunSummary
             :run="store.run"
@@ -352,8 +447,7 @@ watch(routeRunId, (value) => {
       </div>
 
       <p class="text-[11px] leading-relaxed text-muted-foreground">
-        本页是 REST 历史视图，不是 SSE
-        实时事件流；执行步骤与工具记录只覆盖已加载分页，页面会明确标注加载数量。
+        {{ footerHint }}
       </p>
     </template>
 

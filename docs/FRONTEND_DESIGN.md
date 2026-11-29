@@ -2,8 +2,8 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.2.0 |
-| 文档状态 | Phase 02 Batch 04-C-2 基线（任务详情、执行记录与执行日志） |
+| 文档版本 | v1.3.0 |
+| 文档状态 | Phase 02 Batch 04-C-3 基线（SSE 实时执行、人工审批与体验优化） |
 | 编制日期 | 2026-11-29 |
 | 适用范围 | `frontend/` 技术栈、视觉系统、页面结构、状态管理、API 契约、安全与测试 |
 | 关联决策 | `docs/DECISIONS.md` ADR-014 |
@@ -23,13 +23,17 @@
    健康状态分区与工具调用空状态；不改变页面结构、视觉体系与既有 API 契约。
 7. （Batch 04-C-2）交付 TaskDetail、Run 切换、执行步骤/多计划版本、工具输入输出、
    Run 级 Token Usage、最终回答安全渲染与执行日志任务选择页；不实现 SSE 与审批决策。
+8. （Batch 04-C-3）交付 Run 级 SSE 实时视图、断线续传与 SSE/REST 权威同步、审批中心、
+   任务详情人工审批卡片（批准/拒绝）、结构化最终回答三层展示与精度感知时长格式；
+   保持后端生产代码与数据库结构不变。
 
 ### 1.2 明确不在本批次范围
 
-- 完整 SSE 客户端、Last-Event-ID 续传与实时事件时间线（04-C-3）。
-- 审批批准/拒绝交互、知识库、多 Agent、MCP。
-- 后端业务逻辑、认证架构、数据库 Schema、Migration。
+- SSE 之外的新传输层（WebSocket）、Redis Pub/Sub 事件源替代、分布式 Runtime。
+- 新的业务工具、知识库/RAG、MCP、多 Agent。
+- 后端业务逻辑、认证架构、数据库 Schema、Migration、Python 依赖。
 - HttpOnly Cookie、Token 持久化。
+- Batch 04-D（视觉一致性、真实 Qwen 多场景验收、演示流程等）需等待明确指令。
 
 ---
 
@@ -70,11 +74,15 @@ frontend/
 │   │   ├── ui/                # Button/Card/Badge/Input/Dialog/Tooltip...
 │   │   └── app/               # AppLogo/ThemeToggle/SidebarNav/TaskCreateDialog...
 │   ├── layouts/DefaultLayout.vue
-│   ├── lib/                   # labels/format/errors/theme/stage/poller/utils
+│   ├── lib/
+│   │   ├── sse/               # parser.ts（SSE 帧解析）、transport.ts（Fetch 流）
+│   │   └── ...                # labels/format/errors/theme/stage/poller/finalAnswer
 │   ├── router/index.ts
-│   ├── stores/                # auth/theme/health/dashboard/taskList
+│   ├── stores/                # auth/theme/health/dashboard/taskList/taskDetail/
+│   │                          # runStream/approvals
 │   ├── types/api.ts           # 后端公开 DTO
-│   └── views/                 # LoginView/HomeView/TaskList/PlaceholderView
+│   └── views/                 # Login/Home/TaskList/TaskDetail/Approvals/
+│                              # ExecutionLog/Placeholder
 ├── mock/devApiPlugin.ts       # 仅 Vite dev --mode mock，不进入客户端 bundle
 ├── tests/
 │   ├── unit/ components/      # Vitest
@@ -155,6 +163,18 @@ frontend/
 - `safeRedirect` 拒绝协议相对 URL 与 `/login` 自身，避免 open redirect。
 - 页面标题由路由 meta 更新。
 
+### 5.5 SSE 认证与连接安全（04-C-3）
+
+- 使用 `fetch` + `ReadableStream`，不使用 `EventSource`；因此可携带
+  `Authorization: Bearer <access_token>`。
+- Token 只出现在请求 Header；**绝不**写入 URL、查询参数、localStorage/sessionStorage、
+  console 或错误提示。`Last-Event-ID` 只在游标大于 0 时发送。
+- `credentials: 'omit'`、`redirect: 'error'`；仅接受 `text/event-stream` 响应。
+- 401 由 SSE Store 触发一次单飞刷新；刷新失败进入 `auth_expired` 并提示重新登录；
+  403/404 立即停止，不循环重连。
+- 退出登录、Token 清空、路由卸载、Run 切换或任务终态都会中止连接，并以代际计数丢弃
+  迟到帧，避免旧 Run 数据写入新页面。
+
 ---
 
 ## 六、页面设计
@@ -164,8 +184,8 @@ frontend/
 - 桌面：固定左侧栏 + 顶部状态栏 + 内容区。
 - 移动：顶部菜单按钮打开 reka-ui Dialog 抽屉（焦点陷阱、Esc 关闭）。
 - 顶部：页面标题、健康状态、主题控件、用户头像。
-- 侧边栏：总览、任务管理、Agent 引擎、人工审批、知识库、执行日志；未交付项标注
-  “即将开放”，路由到诚实的占位页。
+- 侧边栏：总览、任务管理、Agent 引擎、人工审批、知识库、执行日志；人工审批已可用，
+  未交付项标注“即将开放”，路由到诚实的占位页。
 - 底部：用户信息与退出登录。
 
 ### 6.2 HomeView（任务工作台）
@@ -239,8 +259,7 @@ Checkpoint `disabled` 只说明可选组件关闭，不表达为整个系统故�
 
 ### 6.5 PlaceholderView
 
-Agent 引擎、人工审批、知识库统一占位，显示“尚未交付”“无演示数据”，
-不发起接口调用。
+Agent 引擎、知识库统一占位，显示“尚未交付”“无演示数据”，不发起接口调用。
 
 ### 6.6 TaskDetailView（04-C-2）
 
@@ -254,11 +273,25 @@ Agent 引擎、人工审批、知识库统一占位，显示“尚未交付”�
   用户选择历史 Run 后，轮询刷新不得自动切回最新。
 - URL 指定的 Run 必须校验 `RunDetail.task_id === Task.id`；跨任务组合拒绝展示。
 - 取消任务复用确认对话框；成功后刷新 Task/Run，409 显示中文状态冲突；终态隐藏取消。
-- 任务终态停止自动轮询；非终态每 5 秒刷新，页面隐藏暂停。
+- 任务终态停止自动轮询；非终态在 SSE 未存活时每 5 秒 REST 同步，SSE 存活时降为
+  30 秒校准；页面隐藏暂停。
 - 切换 Task/Run 或卸载时通过 `AbortController` 取消旧请求，并以代际计数拒绝迟到响应。
 
-等待审批时只展示真实 Task 状态与只读说明。审批列表没有 `task_id` 过滤参数，
-因此本批次不声称关联具体审批记录，也不提供批准/拒绝操作。
+等待审批时展示 `TaskApprovalCard`：优先使用 SSE `approval_requested` 的 `approval_id`，
+校验 `task_id` 后读取审批详情；没有 SSE id 时只做有界分页扫描，并按 `task_id` 关联。
+找不到可靠记录时明确说明“不猜测归属”，不展示虚假审批。批准/拒绝必须二次确认，
+成功后刷新权威 REST；批准成功只表示授权记录已写入，不表示工具已执行。
+
+#### 6.6.1 实时状态与最终回答（04-C-3）
+
+- 顶部实时状态条：`connecting / live / reconnecting / paused / unavailable /
+  projection_error / auth_expired / ended`；断开或不可用**不等于任务失败**。
+- `pending` 显示“等待调度”，`waiting_approval` 显示“等待人工审批”，不宣称正在执行。
+- 任务/Run 进入终态后立即停止 SSE 并做最终 REST 同步；历史终态 Run 只走 REST。
+- 最终回答仍以 REST `final_answer` 为准；SSE 只用于触发刷新，不用事件预览拼接回答。
+- 结构化回答（识别 `verification` schema 时）分三层：任务结果、验证摘要（含可展开检查
+  与验收条件）、可折叠原始 JSON + 复制；不硬编码工具结果，不认识或非法时回退安全
+  Markdown，不生成替代散文。
 
 ### 6.7 ExecutionLogView（04-C-2）
 
@@ -292,6 +325,85 @@ TaskDetail 查看对应 Run 记录；没有任务时显示明确空态。不生�
 - `v-html` 只接收 `lib/markdown.ts` 的处理结果；原始 HTML 被转义，脚本不可执行。
 - 失败、取消、未完成或 completed 但无回答时显示诚实提示，不生成替代回答。
 
+### 6.8 Run 级 SSE 实时视图（04-C-3）
+
+端点：`GET /api/v1/runs/{run_id}/stream`，只对**当前选中且非终态**的 Run 建立连接；
+历史终态 Run 只用 REST，不重放旧连接。
+
+#### 6.8.1 解析与传输
+
+- `lib/sse/parser.ts` 实现标准 SSE 帧：`id` / `event` / `data` / `retry` / 注释；
+  支持多行 `data`、LF/CRLF、BOM、跨 chunk 分割与 UTF-8 多字节边界。
+- 单事件上限 64 KiB、缓冲区上限 128 KiB；超限或 EOF 时残留的半帧丢弃，不产生半截事件。
+- `lib/sse/transport.ts` 使用 fetch + ReadableStream + `TextDecoder(stream: true)`；
+  仅接受 `text/event-stream`；错误响应体读取有上限。
+- 连接只允许一个活动实例；切换 Run、卸载、退出、终态都会 `AbortController.abort()`，
+  并以代际计数丢弃迟到帧。
+
+#### 6.8.2 状态语义
+
+| 状态 | 含义 |
+|---|---|
+| `connecting` | 正在建立首个连接 |
+| `live` | 已收到服务端流，等待公开事件 |
+| `reconnecting` | 断线后的有界重连中，显示次数与预计延迟 |
+| `paused` | 页面隐藏，主动暂停；返回可见后从游标继续 |
+| `unavailable` | 重连耗尽或不可恢复；切换有界 REST 同步 |
+| `projection_error` | 服务端无法公开某条已持久化事件；记录可能不完整 |
+| `auth_expired` | 401 刷新失败；需重新登录 |
+| `ended` | 终态事件已到达或任务/Run 已终态；不再连接 |
+
+以上状态只表达连接与事件投影，**不表达任务成功或失败**；任务结果始终看 REST 状态。
+
+页面在状态条下方展示“公开实时事件”面板：只列出来自公开投影的真实事件，按 id 去重，
+默认跟随最新事件，可暂停/恢复跟随；内存只保留最近 100 条。面板不生成业务实体，
+其下方明确声明执行步骤、工具结果、Token 与最终回答仍以 REST 为准。
+
+#### 6.8.3 续传、去重与重试
+
+- 重连携带 `Last-Event-ID`；游标只在事件成功解析并处理**之后**推进。
+- `id <= 当前游标` 视为重放，直接忽略，不重复生成步骤/工具/审批记录。
+- 每个 Run 的游标 Map 上限 20 项，最近事件内存上限 100 条，不使用无界 ID 集合；
+  事件面板只属于当前 Run，切换 Run 清空，游标重置也清空，避免重放重复展示。
+- 退避为 1–15 秒指数退避，最多 6 次；服务端 `retry:` 只调整基准值。
+- 失败预算只在收到**新的业务事件**或连接稳定存活 ≥10 秒后重置；心跳、短暂连上
+  立即 EOF 不算进展，否则连接抖动会形成无界重连。
+- `token_expired` 最多触发 2 次刷新，超过后进入 `auth_expired`，不形成刷新风暴。
+- 401 单飞刷新一次；403/404 停止；429/503 有界重试；400 游标重置一次后仍失败则停止。
+- 注释 `token_expired` 触发刷新后重连；`connection_expired` 立即重连；
+  `server_shutdown` 使用更长退避；`error` 事件 `event_projection_failed` 进入
+  `projection_error` 并停止。
+- 不合法 JSON、非法事件名或非法事件序号：不推进游标、不伪造业务事件，切换 REST。
+
+#### 6.8.4 SSE 与 REST 同步
+
+- REST 是唯一权威来源：SSE 只触发 `syncLive()`，不直接写入步骤、工具结果、Token 或
+  最终回答；不用 SSE 事件计算 Token，也不用预览拼装 `final_answer`。
+- 事件合并为 400 ms 防抖刷新；终态事件立即同步，并最多重试 4 次等待终态落地。
+- 只有权威 REST 已确认终态时才显示“已结束”；若最终同步暂时失败，进入
+  `unavailable` 并保留有界 5 秒 REST 刷新，后续确认终态后停止，不宣称已结束。
+- 手动“重试”会先中止旧连接并提升代际，旧连接的迟到帧不会写入新状态；终态已到但
+  同步失败时，“重试”只重新执行 REST 同步，不重建 SSE。
+- 合并按实体 ID 更新，不清空已加载分页；切换任务/Run 后的迟到响应由代际计数丢弃。
+- 轮询策略：无活动 SSE 时 5 秒 fallback；SSE `live` 时 30 秒校准；终态停止；
+  手动刷新保留；用户选择的历史 Run 不被实时刷新切回最新。
+- 任务切换/手动刷新会提升代际并释放单一飞行锁；被取代的旧同步不得让后续 SSE
+  同步永久排队。
+
+### 6.9 ApprovalsView（04-C-3）
+
+- 路由 `/approvals`；标签页：待审批 / 已批准 / 已拒绝 / 已过期；服务端分页。
+- 列表行展示真实 `task_id`、标题、工具、风险级别、状态与时间；**不展示 `run_id`**，
+  因为公开 DTO 没有该字段，不猜测 Run 归属。
+- 详情对话框展示公开请求数据、风险、过期时间与决策原因；批准/拒绝均需二次确认。
+- 提交中禁用重复提交；409 表示已决策/已过期，重新拉取详情并提示；404 提示记录不存在。
+- 网络中断导致提交结果未知时，必须重新读取真实状态：已生效则按成功确认，否则显示失败。
+- 退出登录/Token 清空会清空审批列表、详情与任务审批缓存，避免跨账号短暂显示旧记录。
+- 任务切换或快速连续打开时，旧请求由代际计数丢弃；加载开始即清空上一条任务审批。
+- 批准成功只代表授权写入成功，界面明确“不代表工具已执行，Agent 恢复后的结果以真实
+  执行记录为准”；拒绝后的 Task/Run/工具结果状态以真实 Runtime 为准。
+- 任务详情等待审批卡片与审批中心共享同一 Store 与安全关联规则。
+
 ---
 
 ## 七、API 契约与已知偏差
@@ -302,8 +414,8 @@ TaskDetail 查看对应 Run 记录；没有任务时显示明确空态。不生�
 |---|---|
 | Auth | register / login / refresh / logout |
 | Tasks | create / list / get / cancel |
-| Runs | list by task / get / steps / tool-calls / tool-results |
-| Approvals | list / get / approve / reject（API 模块就绪，页面后续批次） |
+| Runs | list by task / get / steps / tool-calls / tool-results / **stream（SSE）** |
+| Approvals | list / get / approve / reject（页面已接入） |
 | Conversations | list / create / get / messages（API 模块就绪） |
 | Health | `/health/ready`（根路径，不带 `/api/v1`） |
 
@@ -312,7 +424,17 @@ TaskDetail 查看对应 Run 记录；没有任务时显示明确空态。不生�
 - `Task.total_tokens` / `total_cost` 创建后不再更新；工作台不展示任务 Token 汇总，
   仅在 Run 的 `token_usage.total_tokens` 非空时展示运行级用量。
 - 后端无 `current_stage`；执行流程完全由 Task/Run/Step/ToolCall 数据派生。
-- 审批列表无 `task_id` 过滤参数；本批次只展示计数，不做客户端伪造过滤。
+- 审批列表无 `task_id` 过滤参数；前端只按 SSE `approval_id`（校验 `task_id`）或限定页
+  扫描关联，找不到时不猜测归属。
+- 审批 DTO 只有 `task_id`，没有 `run_id`；界面不得声称审批属于某个 Run。
+- 审批状态为 `pending / approved / rejected / expired`；相同决定幂等 200，
+  冲突/过期 409；过期由服务端持久化为 `expired` 后返回 409。
+- SSE 事件 ID 是 Run 级 `sequence_number`，**不连续**属正常；客户端不得要求连续，
+  只按 `id` 单调递增去重。`PUBLIC_EVENT_TYPES` 白名单之外的事件不会出现。
+- SSE 注释帧用于 `heartbeat`、`token_expired`、`connection_expired`、`server_shutdown`；
+  `error` 事件的 `event_projection_failed` 表示公开投影失败，客户端应停止并切换 REST。
+- 服务端连接有最长时限与心跳；客户端收到 EOF 后必须按 `Last-Event-ID` 重连，
+  不能把 EOF 当作任务结束。
 - Run 列表按 `run_number ASC, id ASC`；最新 Run 是最大 `run_number`，不能假设第一项最新。
 - Step 列表按 `plan_version ASC, step_index ASC, id ASC`；支持 `plan_version` 过滤。
 - ToolCall 按 `created_at ASC, id ASC`；ToolResult 按 `tool_call_id`、`attempt_number` 排序，
@@ -324,7 +446,7 @@ TaskDetail 查看对应 Run 记录；没有任务时显示明确空态。不生�
 - `/health/ready` 只返回 postgres / redis / checkpoint；不返回 Agent Runtime 状态，
   前端不得由配置推断，统一显示“未提供”。
 - 重复取消任务返回 409；前端映射为中文状态冲突。
-- 审批相同决定幂等返回 200，冲突/过期返回 409；后续页面必须按此实现。
+- 审批相同决定幂等返回 200，冲突/过期返回 409；审批页与任务详情审批卡片已按此实现。
 - 文档中的 `GET /runs/{id}/events` 尚未实现；SSE 只有 `GET /runs/{id}/stream`。
 - `before + page > 1` 的服务端 422 规则尚未强制；前端 `listMessages` 自行禁止该组合。
 - 附件上传、知识库、Agent 管理 API 当前不存在。
@@ -350,8 +472,11 @@ View ──> Pinia Store ──> api/*.ts ──> Axios client ──> Backend
 - `health`：30 秒轮询。
 - `dashboard`：KPI + 最近任务 + 焦点 Run 详情，15 秒轮询。
 - `taskList`：筛选、分页、取消、10 秒轮询。
-- `taskDetail`：Task/Run/Step/ToolCall/ToolResult 的选中 Run 视图、分页加载与
-  5 秒轮询（终态停止）；代际计数防止任务/Run 切换后的慢响应覆盖。
+- `taskDetail`：Task/Run/Step/ToolCall/ToolResult 的选中 Run 视图、分页加载、
+  `syncLive()` 权威合并与 fallback/calibration 轮询模式；代际计数防止切换后的慢响应覆盖。
+- `runStream`：SSE 连接生命周期、状态、游标（有界）、重连退避、终态同步与授权刷新；
+  只触发 REST 同步，不持有业务实体。
+- `approvals`：审批列表/详情/任务关联、决策提交、重复提交保护与 409 重新拉取。
 - 轮询器统一为 `createVisibilityPoller`：不叠加定时器、页面隐藏暂停。
 
 ---
@@ -384,7 +509,7 @@ View ──> Pinia Store ──> api/*.ts ──> Axios client ──> Backend
 
 ### 11.1 单元 / 组件（Vitest）
 
-覆盖（04-C-2 共 24 个文件 / 148 个用例；04-C-1.1 为 14 / 85）：
+覆盖（04-C-3 共 **32 个文件 / 220 个用例**；04-C-2 为 24 / 148；04-C-1.1 为 14 / 85）：
 
 - 主题读写、系统监听单例、文档 class、无认证存储；
 - HTTP Bearer 注入、单飞刷新、安全重试、登录端点排除、错误静默；
@@ -405,23 +530,37 @@ View ──> Pinia Store ──> api/*.ts ──> Axios client ──> Backend
 - 04-C-2 新增：TaskDetail Store（最新/历史 Run、归属校验、乱序、分页、409）、
   TaskDetailView、ExecutionTimeline（多计划版本）、ToolCallsPanel、TokenUsageCard、
   FinalAnswerCard、LoginView 以及安全 Markdown 渲染。
+- 04-C-3 新增：SSE 解析器（多行 data、CRLF、BOM、跨 chunk、上限、半帧丢弃）、
+  Fetch 传输（Header/游标/内容类型/中止）、RunStream Store（状态机、重连退避、
+  401 单飞、403/404 停止、400 游标重置、终态、可见性、去重、有界内存）、
+  SSE/REST 同步、审批 Store（列表/详情/关联/409/重复提交）、结构化最终回答解析与组件、
+  公开实时事件面板（真实事件、顺序、跟随开关）、精度感知时长格式、
+  TaskDetailView 实时与审批卡片测试。归档前审查补充：手动重试中止旧连接与迟到帧、
+  心跳不重置重连预算、终态同步失败的有界恢复、token_expired 刷新上限、
+  审批缓存退出清理与跨任务竞态、未知提交结果按权威状态确认、反斜杠链接拒绝、
+  Abort 后 reader 取消。
 
 ### 11.2 E2E（Playwright）
 
 - 真实 Uvicorn + 隔离 pgserver PostgreSQL + 进程内最小 Redis PING 服务；
 - 主套件 Runtime / Qwen / Checkpoint / 限流关闭；不调用任何真实模型；
-- 04-C-2 共 **27 个 E2E 用例**（主套件 26 + 真实 Runtime 1），覆盖：
+- 专用端口避免接触本地真实服务：主套件后端 **8100**、前端 **5273**；
+  真实 Runtime 套件后端 **8101**、前端 **5274**（默认值，均可用环境变量覆盖）；
+- 04-C-3 共 **30 个 E2E 用例**（主套件 26 + 真实 Runtime 4），覆盖：
   04-C-1 的登录、主题、任务列表/KPI、健康、错误态与截图基线；
-  TaskDetail 从首页/任务列表进入、历史 Run 切换、多计划版本、工具重试与输入输出、
-  Token Usage、最终回答、取消任务、等待审批、跨用户 404、详情 API 失败、执行日志
-  任务选择、刷新后重新登录、浅色/深色/390px 与无横向溢出；
-- 真实 Runtime 验收：独立 8001 后端启用真实 Runtime + 真实 Checkpoint + 真实
-  calculator 工具，仅用进程内确定性 Provider 替代外部模型；创建真实任务并轮询至
-  completed，验证 Run/Step/ToolCall/ToolResult/Token/最终回答持久化，再由 5174
-  前端通过 REST 展示；不调用千问；
+  04-C-2 的 TaskDetail、历史 Run、多计划版本、工具重试、Token、最终回答、取消、
+  跨用户 404、执行日志与响应式；
+- 04-C-3 真实 Runtime/FakeProvider 套件：真实 FastAPI + PostgreSQL + Checkpoint +
+  LangGraph interrupt/resume + ApprovalService + RecoveryService，仅外部模型由确定性
+  Provider 替代；覆盖 SSE live、服务端 `connection_expired` 后 Last-Event-ID 重连、
+  事件去重、审批中心与任务详情批准、恢复至 completed、结构化最终回答、真实拒绝链
+  （failed + `approval_rejected`）、慢速执行中的 live 状态与终态结束、Token 不出现在
+  URL、Authorization Header 安全；
+- 测试专用 `test_approval_tool` 只存在于 `tests/e2e/runtime_app.py` 的独立装配，
+  不进入生产 Tool Registry；无外部副作用；
 - 夹具通过 `tests/e2e/seed_task_states.py` 写入隔离数据库的真实表结构；
   主套件 Runtime 关闭，因此不伪造 Agent 执行；
-- 每个测试使用独立注册用户；不共享业务数据库。
+- 每个测试使用独立注册用户；不共享业务数据库，不使用真实千问或真实 API Key。
 
 ### 11.3 门禁命令
 
@@ -476,14 +615,34 @@ npm run test:e2e
 Checkpoint + calculator 工具与确定性测试 Provider；其余详情/登录截图来自隔离
 测试夹具，均在页面中明确区分，不使用 Mock 生产数据。
 
+04-C-3 截图位于 `docs/screenshots/04-c-3/`：
+
+| 文件 | 内容 |
+|---|---|
+| `realtime-running-light.png` | 慢速执行中的 live 状态与真实权威数据 |
+| `realtime-reconnecting-light.png` | 服务端连接到期后的重连状态 |
+| `waiting-approval-light.png` | 任务详情等待人工审批卡片 |
+| `approval-confirm-light.png` | 批准二次确认（风险、工具、备注） |
+| `approval-reject-confirm-light.png` | 拒绝二次确认（真实备注） |
+| `approval-detail-light.png` | 审批中心详情对话框 |
+| `approvals-list-light.png` | 审批中心待审批列表 |
+| `approvals-rejected-light.png` | 已拒绝标签页 |
+| `approval-resumed-light.png` | 批准后恢复执行并进入 completed |
+| `approval-rejected-light.png` | 拒绝后任务失败、无最终回答 |
+| `final-answer-structured-light.png` | 结构化最终回答三层展示（展开原始 JSON） |
+| `task-detail-dark.png` | 任务详情深色 |
+| `task-detail-mobile.png` | 390px 任务详情 |
+
+这些截图来自隔离的真实 Runtime + FakeProvider E2E（8101/5274），不是设计稿；
+审批工具为测试专用，无外部副作用。截图中不含 Token、密码或 API Key。
+
 ---
 
 ## 十三、后续批次
 
-0. Batch 04-C-2 已交付，等待用户界面、架构与真实执行验收；未获明确指令前不得进入 04-C-3。
-1. Batch 04-C-3：Run 级 SSE Fetch + ReadableStream 客户端、`Last-Event-ID` 续传、
-   事件时间线与审批批准/拒绝交互。
-2. 审批交互页：列表、风险详情、批准/拒绝、过期处理。
-3. 知识库：等待后端文档 API 落地。
-4. 会话与消息页面：已有 API 模块可复用。
-5. 认证持久化方案：需要单独安全决策，当前明确不做。
+0. Batch 04-C-3 已交付，等待用户界面、架构与真实执行验收；未获明确指令前不得进入 04-D。
+1. Batch 04-D：视觉一致性精修、最终回答多场景兼容、SSE 长时稳定性、真实 Qwen
+   多场景验收、失败/恢复与取消/审批冲突、演示流程与上线准备。
+2. 知识库：等待后端文档 API 落地。
+3. 会话与消息页面：已有 API 模块可复用。
+4. 认证持久化方案：需要单独安全决策，当前明确不做。

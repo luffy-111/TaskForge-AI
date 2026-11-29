@@ -5,6 +5,8 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import EmptyState from '@/components/app/EmptyState.vue'
 import MarkdownContent from '@/components/app/MarkdownContent.vue'
+import StructuredFinalAnswer from '@/components/app/StructuredFinalAnswer.vue'
+import { parseFinalAnswer } from '@/lib/finalAnswer'
 import type { TaskDetail } from '@/types/api'
 
 const props = defineProps<{
@@ -12,6 +14,7 @@ const props = defineProps<{
 }>()
 
 const answer = computed(() => props.task.final_answer?.trim() ?? '')
+const structured = computed(() => parseFinalAnswer(props.task.final_answer))
 
 const message = computed<string | null>(() => {
   if (props.task.status === 'completed') {
@@ -37,11 +40,18 @@ const message = computed<string | null>(() => {
       <Badge variant="outline">任务级</Badge>
     </CardHeader>
     <CardContent class="pt-4">
-      <MarkdownContent
-        v-if="task.status === 'completed' && answer"
-        :content="task.final_answer ?? ''"
-        data-final-answer="present"
-      />
+      <div v-if="task.status === 'completed' && answer" data-final-answer="present">
+        <StructuredFinalAnswer
+          v-if="structured"
+          :answer="structured"
+          :raw="task.final_answer ?? ''"
+        />
+        <MarkdownContent v-else :content="task.final_answer ?? ''" />
+        <p class="mt-4 border-t pt-3 text-[10px] leading-relaxed text-muted-foreground">
+          任务级最终回答，不随选中 Run 变化；Run Token 与执行记录以当前选中 Run 为准。
+          结构化视图只展示后端已返回的字段，不补造结果。
+        </p>
+      </div>
       <EmptyState
         v-else
         :title="message ?? '暂无最终回答'"

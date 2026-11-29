@@ -146,8 +146,9 @@ function onCreated(): void {
             <CardContent class="space-y-2 pt-5">
               <p class="text-xs font-semibold">本批次能力边界</p>
               <p class="text-[11px] leading-relaxed text-muted-foreground">
-                任务详情、Run 级 SSE 实时流、审批交互与知识库将在后续批次提供。当前页面只展示已有
-                REST API 的真实数据，不填充演示指标。
+                任务详情、Run 级 SSE
+                实时执行与人工审批已开放；知识库仍在后续批次。工作台指标只展示已有 REST API
+                的真实数据，不填充演示指标。
               </p>
               <p class="text-[10px] text-muted-foreground">
                 数据更新于 {{ lastUpdated }} · 每 15 秒轮询，页面隐藏时暂停。

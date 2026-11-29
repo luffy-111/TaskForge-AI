@@ -40,8 +40,10 @@ export function isSafeLink(href: string): boolean {
   if (normalized.startsWith('#')) {
     return true
   }
+  // 站内绝对路径：拒绝协议相对链接，也拒绝 /\evil.example 这类会被浏览器
+  // 规范化成 //evil.example 的反斜杠变体。
   if (normalized.startsWith('/') && !normalized.startsWith('//')) {
-    return true
+    return !normalized.includes('\\')
   }
   return (
     normalized.startsWith('http://') ||

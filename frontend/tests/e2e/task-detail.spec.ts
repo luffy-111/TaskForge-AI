@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
 
-const API = 'http://127.0.0.1:8000/api/v1'
+const API = process.env.E2E_MAIN_API_URL ?? 'http://127.0.0.1:8100/api/v1'
 const PASSWORD = 'e2ePass123'
 const SCREENSHOT_DIR = '../docs/screenshots/04-c-2'
 mkdirSync(resolve(SCREENSHOT_DIR), { recursive: true })
@@ -207,10 +207,7 @@ test('cancels a real pending task and keeps execution history reachable', async 
   expect(body.data.status).toBe('cancelled')
 })
 
-test('shows waiting approval as read-only without inventing approval records', async ({
-  page,
-  request,
-}) => {
+test('shows the real seeded approval record for a waiting task', async ({ page, request }) => {
   const email = uniqueEmail('detail-approval')
   await registerUser(request, email)
   seedTaskStates(email, 'waiting_approval')
@@ -223,8 +220,18 @@ test('shows waiting approval as read-only without inventing approval records', a
 
   await expect(page.locator('[data-task-detail]')).toContainText('等待审批')
   await expect(page.getByText('等待人工审批', { exact: true })).toBeVisible()
-  await expect(page.getByText(/本页不声称关联具体审批记录/)).toBeVisible()
-  await expect(page.getByRole('button', { name: /批准|拒绝/ })).toHaveCount(0)
+  // The seeded approval is the only pending record with this task_id. The card must
+  // associate it through the public task_id field, not invent one from a tool name.
+  await expect(page.locator('[data-task-approval]')).toContainText('E2E 高风险工具审批')
+  await expect(page.locator('[data-task-approval]')).toContainText('高风险')
+  await expect(page.locator('[data-task-approval]')).toContainText('隔离测试夹具：等待人工审批')
+  await expect(
+    page.locator('[data-task-approval]').getByRole('button', { name: '批准' }),
+  ).toBeVisible()
+  await expect(
+    page.locator('[data-task-approval]').getByRole('button', { name: '拒绝' }),
+  ).toBeVisible()
+  // No decision is submitted by this test; the task stays waiting_approval.
   await expect(page.getByText('工具尚未返回结果。')).toBeVisible()
 })
 
@@ -294,7 +301,7 @@ test('execution log page selects a task instead of fabricating a global log', as
   await page.getByRole('link', { name: /执行日志/ }).click()
   await expect(page.getByRole('heading', { level: 1, name: '执行日志' })).toBeVisible()
   await expect(page.getByText('还没有可查看的任务')).toBeVisible()
-  await expect(page.getByText(/不虚构全局日志/)).toBeVisible()
+  await expect(page.getByText('创建任务后，可在此选择任务并查看其 Run 执行记录。')).toBeVisible()
 
   const email = uniqueEmail('logs-select')
   await registerUser(request, email)

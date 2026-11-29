@@ -57,8 +57,11 @@ const grouped = computed(() => groupToolResults(props.calls, props.results))
           <Wrench class="h-4 w-4 text-primary" aria-hidden="true" />
           工具调用
         </CardTitle>
-        <p class="text-xs text-muted-foreground">
-          输入与输出为后端白名单投影；按 tool_call_id 精确关联结果
+        <p
+          class="text-xs text-muted-foreground"
+          title="输入与输出为后端白名单投影；按 tool_call_id + attempt_number 精确关联。"
+        >
+          查看工具使用的参数和实际返回结果。
         </p>
       </div>
       <Badge variant="outline">{{ callsTotal }} 次调用</Badge>

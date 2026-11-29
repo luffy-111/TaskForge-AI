@@ -21,6 +21,7 @@ from typing import Any
 
 import pgserver
 import uvicorn
+from pydantic import BaseModel, ConfigDict, Field
 
 BACKEND_DIR = Path(__file__).resolve().parents[3] / "backend"
 if str(BACKEND_DIR) not in sys.path:
@@ -38,7 +39,11 @@ from app.providers.schemas import LLMRequest, LLMResponse, ModelCapabilities  # 
 from app.providers.schemas import TokenUsage as ProviderTokenUsage  # noqa: E402
 from app.services.approval import ApprovalService  # noqa: E402
 from app.services.finalization import FinalizationService  # noqa: E402
-from app.tools.registry import build_default_registry  # noqa: E402
+from app.tools.base import BaseTool  # noqa: E402
+from app.tools.calculator import CalculatorTool  # noqa: E402
+from app.tools.current_time import CurrentTimeTool  # noqa: E402
+from app.tools.registry import ToolRegistry  # noqa: E402
+from app.tools.schemas import ToolContext, ToolDefinition, ToolResult  # noqa: E402
 from run_backend import FakeRedisServer, _run_alembic  # noqa: E402
 
 # psycopg 的异步连接池不支持 Windows 默认的 ProactorEventLoop；
@@ -47,7 +52,9 @@ if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 HOST = "127.0.0.1"
-PORT = 8001
+# Dedicated E2E ports: never inherit the real Qwen dev Runtime on 8000/5173.
+PORT = int(os.environ.get("E2E_RUNTIME_BACKEND_PORT", "8101"))
+WEB_PORT = int(os.environ.get("E2E_RUNTIME_WEB_PORT", "5274"))
 JWT_SECRET = "e2e-runtime-secret-0123456789abcdef0123456789abcdef"
 
 PLAN_PAYLOAD: dict[str, object] = {
@@ -64,6 +71,84 @@ PLAN_PAYLOAD: dict[str, object] = {
     ],
     "acceptance_criteria": ["最终结果为 5187"],
 }
+
+# Test-only marker: the Planner prompt contains the objective; this string
+# selects the approval plan. It never reaches production code or the real Qwen.
+APPROVAL_OBJECTIVE_MARKER = "需要人工审批的受控工具"
+SLOW_OBJECTIVE_MARKER = "慢速实时验收"
+APPROVAL_PLAN_PAYLOAD: dict[str, object] = {
+    "steps": [
+        {
+            "id": "approval_step",
+            "name": "请求审批并执行受控工具",
+            "description": "调用仅存在于测试装配中的 test_approval_tool，无外部副作用。",
+            "tool_name": "test_approval_tool",
+            "tool_args": {"value": "approved-test-value"},
+            "depends_on": [],
+            "completion_criteria": ["test_approval_tool 返回 approved-test-value"],
+        }
+    ],
+    "acceptance_criteria": ["审批通过后受控工具返回 approved-test-value"],
+}
+
+
+class TestApprovalParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value: str = Field(min_length=1, max_length=100)
+
+
+class TestApprovalTool(BaseTool):
+    """Test-only medium-risk tool requiring approval; no external side effects."""
+
+    parameter_model = TestApprovalParams
+
+    def __init__(self) -> None:
+        self._definition = ToolDefinition(
+            name="test_approval_tool",
+            description=(
+                "Test-only controlled tool that requires human approval and "
+                "returns the provided value without external side effects."
+            ),
+            parameters_schema=TestApprovalParams.model_json_schema(),
+            returns_schema={
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string"},
+                    "executed": {"type": "boolean"},
+                    "tool": {"type": "string"},
+                },
+                "required": ["value", "executed", "tool"],
+            },
+            risk_level="medium",
+            timeout_seconds=5,
+            supports_idempotency=True,
+            requires_approval=True,
+            has_external_side_effects=False,
+            max_retries=1,
+            version="1.0.0",
+        )
+
+    @property
+    def definition(self) -> ToolDefinition:
+        return self._definition
+
+    async def execute(self, params: BaseModel, context: ToolContext) -> ToolResult:
+        if not isinstance(params, TestApprovalParams):
+            raise TypeError("test_approval_tool 参数类型不正确")
+        return ToolResult(
+            outcome="succeeded",
+            data={
+                "value": params.value,
+                "executed": True,
+                "tool": "test_approval_tool",
+            },
+        )
+
+
+def build_runtime_registry() -> ToolRegistry:
+    """Only this isolated E2E assembly registers the test approval tool."""
+    return ToolRegistry([CalculatorTool(), CurrentTimeTool(), TestApprovalTool()])
 
 
 class RuntimeFakeProvider(BaseProvider):
@@ -96,7 +181,12 @@ class RuntimeFakeProvider(BaseProvider):
         attempt_guard: AttemptGuard | None = None,
     ) -> LLMResponse:
         permit = await attempt_guard.before_attempt(60.0) if attempt_guard is not None else None
-        payload = _verifier_payload(request) if _is_verifier(request) else PLAN_PAYLOAD
+        verifier = _is_verifier(request)
+        if not verifier:
+            # Keep the real "running" phase observable for SSE/UI acceptance.
+            # Only the external model transport is delayed; graph/tools are real.
+            await asyncio.sleep(4.0 if SLOW_OBJECTIVE_MARKER in _objective_text(request) else 1.0)
+        payload = _verifier_payload(request) if verifier else _plan_payload(request)
         usage = ProviderTokenUsage(
             input_tokens=120,
             output_tokens=30,
@@ -125,6 +215,17 @@ def _is_verifier(request: LLMRequest) -> bool:
     )
 
 
+def _objective_text(request: LLMRequest) -> str:
+    return "\n".join(message.content or "" for message in request.messages)
+
+
+def _plan_payload(request: LLMRequest) -> dict[str, object]:
+    """Select the deterministic plan from the objective, never from tool input."""
+    if APPROVAL_OBJECTIVE_MARKER in _objective_text(request):
+        return APPROVAL_PLAN_PAYLOAD
+    return PLAN_PAYLOAD
+
+
 def _verifier_payload(request: LLMRequest) -> dict[str, Any]:
     user = next(
         (message.content for message in reversed(request.messages) if message.role == "user"),
@@ -146,12 +247,12 @@ def _verifier_payload(request: LLMRequest) -> dict[str, Any]:
     evidence.append({"kind": "tool_result", "id": succeeded[0]["id"]})
     return {
         "status": "target_achieved",
-        "summary": "真实 Graph 与工具执行验证通过：calculator 返回 5187。",
+        "summary": "真实 Graph 与工具执行验证通过：持久化工具证据满足验收条件。",
         "unmet_criteria": [],
         "failure_reason": None,
         "evidence": evidence,
         "replannable": False,
-        "answer_basis": ["calculator 的真实持久化结果为 5187，满足验收标准。"],
+        "answer_basis": ["工具的真实持久化结果满足验收标准。"],
     }
 
 
@@ -171,7 +272,7 @@ async def _build_app(settings: Settings) -> tuple[Any, Database, CheckpointManag
         session_factory=database.session_factory,
         checkpoints=checkpoints,
         provider=provider,
-        registry=build_default_registry(),
+        registry=build_runtime_registry(),
     )
     components = RuntimeComponents(
         handler=handler,
@@ -222,7 +323,7 @@ def main() -> int:
             "ENVIRONMENT": "test",
             "DEBUG": "false",
             "RATE_LIMIT_ENABLED": "false",
-            "CORS_ORIGINS": "http://127.0.0.1:5174,http://localhost:5174",
+            "CORS_ORIGINS": f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
         }
     )
     _run_alembic(database_url, env)
@@ -235,11 +336,21 @@ def main() -> int:
         environment="test",
         debug=False,
         rate_limit_enabled=False,
-        cors_origins="http://127.0.0.1:5174,http://localhost:5174",
+        cors_origins=f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
         runtime_enabled=True,
         checkpoint_enabled=True,
         checkpoint_setup_on_startup=True,
-        recovery_enabled=False,
+        recovery_enabled=True,
+        recovery_scan_interval_seconds=0.5,
+        dispatcher_interval_seconds=0.2,
+        lease_ttl_seconds=3,
+        lease_heartbeat_seconds=1.0,
+        approval_ttl_seconds=600,
+        sse_poll_interval_seconds=0.2,
+        sse_heartbeat_interval_seconds=1.0,
+        sse_access_recheck_seconds=0.5,
+        sse_max_connection_seconds=6,
+        sse_send_timeout_seconds=2.0,
         qwen_enabled=False,
     )
 

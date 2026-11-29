@@ -2,6 +2,7 @@ import type { Component } from 'vue'
 import { BookOpen, Bot, LayoutDashboard, ListTodo, ScrollText, ShieldCheck } from 'lucide-vue-next'
 import type {
   ApprovalStatus,
+  PublicEventName,
   RiskLevel,
   RunStatus,
   StepStatus,
@@ -34,8 +35,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     label: '人工审批',
     to: '/approvals',
     icon: ShieldCheck,
-    available: false,
-    hint: '即将开放',
+    available: true,
   },
   {
     name: 'knowledge',
@@ -101,6 +101,25 @@ export const RISK_LEVEL_LABELS: Record<RiskLevel, string> = {
   medium: '中风险',
   high: '高风险',
   critical: '严重风险',
+}
+
+export const PUBLIC_EVENT_LABELS: Record<PublicEventName, string> = {
+  task_started: '任务开始',
+  task_completed: '任务完成',
+  task_failed: '任务失败',
+  task_cancelled: '任务取消',
+  step_started: '步骤开始',
+  step_completed: '步骤完成',
+  step_failed: '步骤失败',
+  tool_call_started: '工具调用开始',
+  tool_call_completed: '工具调用完成',
+  tool_call_failed: '工具调用失败',
+  approval_requested: '请求人工审批',
+  approval_approved: '审批已批准',
+  approval_rejected: '审批已拒绝',
+  plan_created: '计划已创建',
+  plan_updated: '计划已更新',
+  error: '实时错误',
 }
 
 export function taskStatusLabel(status: string): string {

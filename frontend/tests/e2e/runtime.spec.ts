@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test, type APIRequestContext } from '@playwright/test'
 
-const RUNTIME_API = 'http://127.0.0.1:8001/api/v1'
+const RUNTIME_API = process.env.E2E_RUNTIME_API_URL ?? 'http://127.0.0.1:8101/api/v1'
 const PASSWORD = 'e2ePass123'
 const SCREENSHOT_DIR = resolve('../docs/screenshots/04-c-2')
 

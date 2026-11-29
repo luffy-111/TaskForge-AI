@@ -39,11 +39,8 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'approvals',
         name: 'approvals',
-        component: () => import('@/views/PlaceholderView.vue'),
-        meta: {
-          title: '人工审批',
-          description: '审批列表、风险详情与批准/拒绝操作将在后续批次交付。',
-        },
+        component: () => import('@/views/ApprovalsView.vue'),
+        meta: { title: '人工审批' },
       },
       {
         path: 'agents',

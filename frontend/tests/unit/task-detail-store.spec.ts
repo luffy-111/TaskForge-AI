@@ -235,6 +235,37 @@ describe('task detail store', () => {
     expect(store.task?.id).toBe('task-2')
   })
 
+  it('releases the sync guard when a manual refresh supersedes an in-flight sync', async () => {
+    installHappyPath()
+    const store = useTaskDetailStore()
+    await store.openTask('task-1')
+
+    let resolveTask!: (value: TaskDetail) => void
+    const deferred = new Promise<TaskDetail>((resolve) => {
+      resolveTask = resolve
+    })
+    vi.mocked(taskApi.get).mockReset()
+    vi.mocked(taskApi.get)
+      .mockImplementationOnce(() => deferred)
+      .mockResolvedValue({ ...task, status: 'running', completed_at: null })
+
+    const sync = store.syncLive()
+    await Promise.resolve()
+    expect(store.syncing).toBe(true)
+
+    // refresh bumps the generation while the SSE-triggered sync is still pending.
+    const refreshing = store.refresh()
+    resolveTask(task)
+    await Promise.all([sync, refreshing])
+
+    // The stale sync must still release its single-flight flag; otherwise every
+    // later SSE/REST sync would only queue forever.
+    expect(store.syncing).toBe(false)
+    const callsBefore = vi.mocked(taskApi.get).mock.calls.length
+    await store.syncLive()
+    expect(vi.mocked(taskApi.get).mock.calls.length).toBeGreaterThan(callsBefore)
+  })
+
   it('appends more steps with explicit pagination state', async () => {
     installHappyPath()
     vi.mocked(runApi.listSteps).mockImplementation(async (_runId, _planVersion, pageNumber) =>

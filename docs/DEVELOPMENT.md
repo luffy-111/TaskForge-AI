@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.5.0 |
+| 文档版本 | v1.6.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.5.0（2026-11-29）：补充本地 Runtime 启用方式、Windows 正式启动命令、Runtime/Provider/Checkpoint 启动门禁与真实 Qwen 全链路验收证据（qwen3.7-plus；2 次模型调用 / 1 次工具调用 / Token 2130-679-2809 / calculator 5187）。v1.4.0：Phase 02 Batch 04-C-2 前端规范更新——TaskDetail/执行记录、安全 Markdown、Run 级 Token、真实 Runtime + FakeProvider E2E。v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
+| 修订记录 | v1.6.0（2026-11-29）：Phase 02 Batch 04-C-3 前端规范更新——Run 级 SSE（Fetch + ReadableStream + Last-Event-ID）、SSE/REST 权威同步、人工审批批准/拒绝、结构化最终回答、隔离 E2E 专用端口 8100/8101/5273/5274。v1.5.0（2026-11-29）：补充本地 Runtime 启用方式、Windows 正式启动命令、Runtime/Provider/Checkpoint 启动门禁与真实 Qwen 全链路验收证据（qwen3.7-plus；2 次模型调用 / 1 次工具调用 / Token 2130-679-2809 / calculator 5187）。v1.4.0：Phase 02 Batch 04-C-2 前端规范更新——TaskDetail/执行记录、安全 Markdown、Run 级 Token、真实 Runtime + FakeProvider E2E。v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
 | 适用范围 | TaskForge AI 开发流程、代码规范、测试规范、Git 规范、Claude Code 协作规范 |
 
 ---
@@ -1012,29 +1012,44 @@ npm run test:e2e
 
 `npm run test:e2e` 会启动：
 
-1. 隔离的 pgserver PostgreSQL + Alembic（主套件，端口 8000）；
+1. 隔离的 pgserver PostgreSQL + Alembic（主套件，端口 **8100**）；
 2. 仅用于就绪检查的进程内最小 Redis PING 服务；
 3. Runtime / Qwen / Checkpoint / 限流关闭的 Uvicorn（主套件）；
-4. Vite dev server（5173，代理 8000）；
-5. 真实 Runtime + 真实 Checkpoint + 确定性 Provider 的隔离 Uvicorn（8001）；
-6. 第二个 Vite dev server（5174，代理 8001，仅用于真实 Runtime 验收）。
+4. Vite dev server（**5273**，代理 8100）；
+5. 真实 Runtime + 真实 Checkpoint + 确定性 Provider 的隔离 Uvicorn（**8101**）；
+6. 第二个 Vite dev server（**5274**，代理 8101，仅用于真实 Runtime 验收）。
+
+端口均可用 `E2E_MAIN_BACKEND_PORT` / `E2E_RUNTIME_BACKEND_PORT` /
+`E2E_MAIN_WEB_PORT` / `E2E_RUNTIME_WEB_PORT` 覆盖。专用端口用于避开本地正在运行的
+真实 Qwen 开发服务（8000/5173），测试不会停止或复用这些服务。
 
 真实 Runtime 套件不调用千问，也不修改生产代码；FakeProvider 只替代外部模型传输，
 Agent 图、工具执行、审计持久化与终局提交均走真实实现。
 
-> 该 8001/5174 套件是 **FakeProvider 验收**（Token 240 / 60 / 300），与 2026-11-29
-> 在本地 8000/5173 执行的 **真实 Qwen 验收**（`qwen3.7-plus`，Token 2130 / 679 / 2809）
-> 是两条独立证据链，禁止混用 Token 或互相替代。真实 Qwen 验收不上传为自动化测试，
-> 由人工按 `docs/PHASE_02_BATCH_04C2_REPORT.md` P-1 节复核。
+> 该 8101/5274 套件是 **FakeProvider 验收**（04-C-3 审批链 Token 240 / 60 / 300），
+> 与 2026-11-29 在本地 8000/5173 执行的 **真实 Qwen 验收**（`qwen3.7-plus`，
+> Token 2130 / 679 / 2809）是两条独立证据链，禁止混用 Token 或互相替代。
+> 真实 Qwen 验收不上传为自动化测试，由人工按
+> `docs/PHASE_02_BATCH_04C2_REPORT.md` P-1 节复核。
 
-### 4.9 SSE 客户端（后续批次）
+### 4.9 SSE 客户端（04-C-3 已实现）
 
-- 仅 Run 级 `GET /api/v1/runs/{run_id}/stream`。
+- 仅 Run 级 `GET /api/v1/runs/{run_id}/stream`；只连接当前选中且非终态 Run。
 - 使用 Fetch + ReadableStream（不是 EventSource），以支持 Bearer Header 与
-  `Last-Event-ID`。
-- 必须处理 `retry: 3000`、`: heartbeat`、`: token_expired`、`: server_shutdown`、
-  事件 id 缺口与 `event_projection_failed`。
-- 04-C-1 仅保留类型，不建立连接。
+  `Last-Event-ID`；Token 只在 Header，不进入 URL/存储/日志。
+- 解析器支持 `id/event/data/retry/comment`、多行 data、LF/CRLF、BOM、跨 chunk 与
+  UTF-8 边界；单事件 64 KiB、缓冲区 128 KiB 上限；EOF 半帧丢弃。
+- 必须处理 `retry:`、`: heartbeat`、`: token_expired`、`: connection_expired`、
+  `: server_shutdown`、事件 id 缺口与 `event_projection_failed`。
+- 游标只在事件成功处理后推进；重复/重放 id 忽略；每 Run 游标上限 20，最近事件
+  内存上限 100，不使用无界 ID 集合；切换 Run 与游标重置都清空事件展示缓存。
+- 退避 1–15 秒、最多 6 次；失败预算只在新业务事件或连接稳定 ≥10 秒后重置，
+  心跳/短暂连上立即 EOF 不重置；`token_expired` 刷新最多 2 次。
+- 401 单飞刷新一次，403/404 停止，429/503 有界重试，400 游标重置一次；终态事件
+  必须由 REST 确认后才显示“已结束”，确认失败则保留有界 5 秒刷新。
+- 手动重试先中止旧连接并提升代际，旧流迟到帧不得写入新状态。
+- 切换/卸载/退出/终态必须 `AbortController.abort()`，并以代际计数丢弃迟到帧。
+- SSE 只触发 REST 同步，不直接生成实体；不用 SSE 计算 Token 或拼装最终回答。
 
 ### 4.10 任务详情与执行记录（04-C-2）
 
@@ -1047,7 +1062,19 @@ Agent 图、工具执行、审计持久化与终局提交均走真实实现。
 - 最终回答仅来自 `final_answer`；使用 `markdown-it`（`html:false` + 链接白名单 +
   图片不加载）渲染，`v-html` 只接收该受控输出。
 - 分页区域必须显示“已加载 X / Y”；不得把第一页宣称为完整历史。
-- 本批次是 REST 历史视图，不是 SSE 实时日志；不得宣称实时性。
+- 04-C-3 起本页叠加 SSE 实时状态；历史终态 Run 仍只用 REST 历史视图。
+
+### 4.11 人工审批（04-C-3）
+
+- 审批中心 `/approvals`：待审批/已批准/已拒绝/已过期四个标签页，服务端分页。
+- 审批公开 DTO 没有 `run_id`；页面不得声称审批属于某个 Run。
+- 列表没有任务过滤参数；任务详情只能按 SSE `approval_id`（校验 `task_id`）或限定页
+  扫描关联，找不到时明确不猜测归属。
+- 批准/拒绝必须二次确认，禁止自动批准与重复提交；409 后重新拉取详情。
+- 网络中断导致提交结果未知时必须重新读取权威状态；退出登录清空审批缓存。
+- 批准成功不等于工具已执行；拒绝后的 Task/Run/ToolResult 状态以真实 Runtime 为准。
+- 测试专用审批工具 `test_approval_tool`（medium risk、requires_approval、无外部副作用）
+  只允许存在于 `frontend/tests/e2e/runtime_app.py` 的隔离装配，不得进入生产 Tool Registry。
 
 ## 五、测试规范
 
@@ -1233,9 +1260,13 @@ class TestAgentGraph:
 - 不读取/调用真实千问，不消耗模型余额。
 - 每个测试注册独立用户，不共享业务数据库。
 - 全局 setup/teardown 清理 `tf_e2e_pg_*` 临时集群。
-- 04-C-2 增加真实 Runtime 套件：`runtime_app.py` 在 8001 启用真实 Runtime、
-  Checkpoint 与 calculator，仅替换外部模型传输；`runtime.spec.ts` 轮询真实任务至
-  completed，校验持久化证据并由浏览器展示。禁止用直接改状态或 seed 冒充该验收。
+- 04-C-2 增加真实 Runtime 套件：`runtime_app.py` 启用真实 Runtime、Checkpoint 与
+  calculator，仅替换外部模型传输；`runtime.spec.ts` 轮询真实任务至 completed，校验
+  持久化证据并由浏览器展示。禁止用直接改状态或 seed 冒充该验收。
+- 04-C-3 增加真实审批链：`runtime_app.py` 追加测试专用 `test_approval_tool` 与
+  `runtime-approval.spec.ts`；验证 SSE live、服务端连接到期后的 `Last-Event-ID` 重连、
+  去重、UI 批准后 Recovery 恢复、结构化最终回答，以及真实拒绝链（failed +
+  `approval_rejected`）。审批工具无外部副作用，只存在于隔离装配。
 
 **规范**：
 
@@ -1243,8 +1274,10 @@ class TestAgentGraph:
 - 认证 Token 不落盘：断言 localStorage 只有 `taskforge.theme`。
 - 关键流程必须覆盖登录校验、主题持久化、任务创建/取消、移动端布局。
 - 详情/执行记录必须覆盖历史 Run、多计划版本、工具尝试、Token 与最终回答。
-- 截图保存到 `docs/screenshots/04-c-1/` 与 `docs/screenshots/04-c-2/`，
-  必须来自真实运行后端；fullPage 截图前先回到顶部，避免 fixed 元素错位。
+- SSE 必须覆盖连接状态、`Last-Event-ID` 续传、去重、审批批准/拒绝与终态同步。
+- 截图保存到 `docs/screenshots/04-c-1/`、`04-c-2/` 与 `04-c-3/`，
+  必须来自真实运行后端；fullPage 截图前先回到顶部并等待瞬时 toast 消失，避免 fixed
+  元素被绘制在滚动位置；对话框使用视口截图。
 
 **示例**：
 

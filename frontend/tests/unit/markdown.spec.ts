@@ -57,6 +57,7 @@ describe('safe markdown rendering', () => {
     expect(isSafeLink('/tasks/123')).toBe(true)
     expect(isSafeLink('#section')).toBe(true)
     expect(isSafeLink('//evil.example.com')).toBe(false)
+    expect(isSafeLink('/\\evil.example.com')).toBe(false)
     expect(isSafeLink('javascript:alert(1)')).toBe(false)
     expect(isSafeLink(' java\tscript:alert(1)')).toBe(false)
     expect(isSafeLink('data:text/html,x')).toBe(false)

@@ -42,8 +42,34 @@ vi.mock('@/api/runs', () => ({
   },
 }))
 
+vi.mock('@/api/approvals', () => ({
+  approvalApi: {
+    list: vi.fn(),
+    get: vi.fn(),
+    decide: vi.fn(),
+  },
+}))
+
+vi.mock('@/lib/sse/transport', () => {
+  class SseAbortError extends Error {}
+  class SseHttpError extends Error {
+    status = 0
+  }
+  return {
+    SseAbortError,
+    SseHttpError,
+    consumeSseStream: vi.fn(
+      (options: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          options.signal.addEventListener('abort', () => reject(new SseAbortError()))
+        }),
+    ),
+  }
+})
+
 import { taskApi } from '@/api/tasks'
 import { runApi } from '@/api/runs'
+import { approvalApi } from '@/api/approvals'
 import TaskDetailView from '@/views/TaskDetailView.vue'
 
 const task: TaskDetail = {
@@ -153,6 +179,7 @@ function installHappyPath(): void {
   vi.mocked(runApi.listSteps).mockResolvedValue(page([step]))
   vi.mocked(runApi.listToolCalls).mockResolvedValue(page([call]))
   vi.mocked(runApi.listToolResults).mockResolvedValue(page([result]))
+  vi.mocked(approvalApi.list).mockResolvedValue(page([]))
 }
 
 async function mountDetail(path = '/tasks/task-1') {
@@ -186,6 +213,10 @@ beforeEach(() => {
   vi.mocked(runApi.listSteps).mockReset()
   vi.mocked(runApi.listToolCalls).mockReset()
   vi.mocked(runApi.listToolResults).mockReset()
+  vi.mocked(approvalApi.list).mockReset()
+  vi.mocked(approvalApi.get).mockReset()
+  vi.mocked(approvalApi.decide).mockReset()
+  vi.mocked(approvalApi.list).mockResolvedValue(page([]))
   poller.start.mockReset()
   poller.stop.mockReset()
 })
@@ -206,6 +237,21 @@ describe('TaskDetailView', () => {
     expect(wrapper.text()).toContain('最终结果')
     // Task.total_tokens is not a reliable metric and must not be displayed as a task total.
     expect(wrapper.text()).not.toContain('任务总 Token')
+    // Terminal tasks are authoritative history: no automatic polling or stream.
+    expect(poller.start).not.toHaveBeenCalled()
+    expect(poller.stop).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('starts bounded polling for an active task and stops on unmount', async () => {
+    installHappyPath()
+    vi.mocked(taskApi.get).mockResolvedValue({
+      ...task,
+      status: 'running',
+      final_answer: null,
+      completed_at: null,
+    })
+    const { wrapper } = await mountDetail()
     expect(poller.start).toHaveBeenCalled()
     wrapper.unmount()
     expect(poller.stop).toHaveBeenCalled()
@@ -247,7 +293,7 @@ describe('TaskDetailView', () => {
     })
     const { wrapper } = await mountDetail()
     expect(wrapper.text()).toContain('等待人工审批')
-    expect(wrapper.text()).toContain('本页不声称关联具体审批记录')
+    expect(wrapper.text()).toContain('公开审批列表不支持按任务过滤')
     expect(wrapper.text()).toContain('任务尚未进入终态')
   })
 

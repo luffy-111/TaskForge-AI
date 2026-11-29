@@ -16,7 +16,7 @@ import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import StatusBadge from '@/components/app/StatusBadge.vue'
 import EmptyState from '@/components/app/EmptyState.vue'
-import { formatDateTime, formatDurationMs } from '@/lib/format'
+import { durationBetween, formatDateTimeSeconds } from '@/lib/format'
 import type { ExecutionStep, RunDetail, StepStatus } from '@/types/api'
 
 const props = withDefaults(
@@ -137,14 +137,7 @@ function iconClass(status: StepStatus): string {
 }
 
 function duration(step: ExecutionStep): string {
-  if (step.started_at && step.completed_at) {
-    const start = new Date(step.started_at).getTime()
-    const end = new Date(step.completed_at).getTime()
-    if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) {
-      return formatDurationMs(end - start)
-    }
-  }
-  return '—'
+  return durationBetween(step.started_at, step.completed_at)
 }
 </script>
 
@@ -158,8 +151,11 @@ function duration(step: ExecutionStep): string {
           <ListTree class="h-4 w-4 text-primary" aria-hidden="true" />
           执行步骤
         </CardTitle>
-        <p class="text-xs text-muted-foreground">
-          按真实 plan_version 分组；默认展开最新计划，历史版本保留可查
+        <p
+          class="text-xs text-muted-foreground"
+          title="按真实 plan_version 分组；默认展开最新计划，历史版本保留可查。"
+        >
+          查看当前执行计划，也可展开历史版本。
         </p>
       </div>
       <div class="flex flex-col items-end gap-1">
@@ -273,7 +269,8 @@ function duration(step: ExecutionStep): string {
                   <span class="font-mono">{{ step.logical_id }}</span>
                   <span class="inline-flex items-center gap-1">
                     <Clock3 class="h-3 w-3" aria-hidden="true" />
-                    {{ formatDateTime(step.started_at) }} → {{ formatDateTime(step.completed_at) }}
+                    {{ formatDateTimeSeconds(step.started_at) }} →
+                    {{ formatDateTimeSeconds(step.completed_at) }}
                   </span>
                   <span>耗时 {{ duration(step) }}</span>
                 </div>
@@ -304,7 +301,7 @@ function duration(step: ExecutionStep): string {
         </div>
 
         <p class="text-[10px] leading-relaxed text-muted-foreground">
-          本视图来自 REST 历史记录，不是 SSE 实时事件流；步骤状态不代表模型隐藏推理过程。
+          步骤状态来自后端持久化记录，不代表模型隐藏推理过程。
         </p>
       </template>
     </CardContent>

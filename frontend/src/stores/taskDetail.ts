@@ -15,9 +15,12 @@ import type {
 } from '@/types/api'
 
 const POLL_INTERVAL_MS = 5_000
+const CALIBRATION_INTERVAL_MS = 30_000
 const RUN_PAGE_SIZE = 100
 const RUN_MAX_PAGES = 10
 const DETAIL_PAGE_SIZE = 100
+
+export type RealtimeMode = 'fallback' | 'calibration' | 'off'
 
 const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'cancelled'])
 const CANCELLABLE_TASK_STATUSES = new Set(['pending', 'running', 'waiting_approval'])
@@ -25,6 +28,23 @@ const CANCELLABLE_TASK_STATUSES = new Set(['pending', 'running', 'waiting_approv
 function mergeById<T extends { id: string }>(current: T[], incoming: T[]): T[] {
   const seen = new Set(current.map((item) => item.id))
   const merged = current.slice()
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id)
+      merged.push(item)
+    }
+  }
+  return merged
+}
+
+/** 更新同 ID 实体并追加新实体；不会丢弃已加载的后续分页。 */
+function upsertById<T extends { id: string }>(current: T[], incoming: T[]): T[] {
+  const incomingById = new Map(incoming.map((item) => [item.id, item]))
+  const seen = new Set<string>()
+  const merged = current.map((item) => {
+    seen.add(item.id)
+    return incomingById.get(item.id) ?? item
+  })
   for (const item of incoming) {
     if (!seen.has(item.id)) {
       seen.add(item.id)
@@ -71,12 +91,18 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
 
   const cancelling = ref(false)
   const refreshing = ref(false)
+  const syncing = ref(false)
+  const realtimeMode = ref<RealtimeMode>('fallback')
   const lastUpdated = ref<number | null>(null)
 
   let currentTaskId: string | null = null
   let generation = 0
   let runGeneration = 0
-  let poller: ReturnType<typeof createVisibilityPoller> | null = null
+  let fastPoller: ReturnType<typeof createVisibilityPoller> | null = null
+  let calibrationPoller: ReturnType<typeof createVisibilityPoller> | null = null
+  let pendingSync = false
+  let syncToken = 0
+  let refreshToken = 0
   let taskAbort: AbortController | null = null
   let runAbort: AbortController | null = null
 
@@ -149,6 +175,8 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     selectedRunId.value = null
     cancelling.value = false
     refreshing.value = false
+    syncing.value = false
+    realtimeMode.value = 'off'
     lastUpdated.value = null
     clearRunData()
   }
@@ -370,6 +398,11 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     taskError.value = null
     taskNotFound.value = false
     taskLoading.value = true
+    // 新任务/新代际使旧请求失效：必须同步清空同类请求的单一飞行标记，
+    // 否则被换代但未进入 finally 的旧请求会让后续 SSE 同步永久排队。
+    refreshing.value = false
+    syncing.value = false
+    pendingSync = false
     runs.value = []
     runsTotal.value = 0
     runsError.value = null
@@ -411,6 +444,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     const gen = ++generation
     const requested = selectedRunId.value
     const signal = restartTaskSignal()
+    const token = ++refreshToken
     refreshing.value = true
     try {
       const detail = await taskApi.get(currentTaskId, signal)
@@ -432,11 +466,111 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
         taskError.value = errorMessage(cause, '任务详情加载失败，请稍后重试。')
       }
     } finally {
-      if (gen === generation) {
+      // 只有最新一次刷新可以释放锁；若 openTask 已清空标记并启动新刷新，
+      // 旧请求不得误清新请求的单一飞行状态。
+      if (token === refreshToken) {
         refreshing.value = false
+        if (pendingSync && gen === generation) {
+          pendingSync = false
+          void syncLive()
+        }
       }
     }
     maybeStopPolling()
+  }
+
+  /**
+   * SSE 触发的增量权威同步：更新实体并合并分页，不重置已加载的历史。
+   * 同一时间只允许一个同步；期间到达的事件合并为一次后续同步。
+   */
+  async function syncLive(): Promise<void> {
+    if (!currentTaskId || !task.value) {
+      return
+    }
+    if (refreshing.value || syncing.value) {
+      pendingSync = true
+      return
+    }
+    const gen = generation
+    const requested = selectedRunId.value
+    const signal = restartTaskSignal()
+    const token = ++syncToken
+    syncing.value = true
+    let stage: 'task' | 'run' = 'task'
+    try {
+      const detail = await taskApi.get(currentTaskId, signal)
+      if (gen !== generation) {
+        return
+      }
+      task.value = detail
+      taskError.value = null
+      taskNotFound.value = false
+      stage = 'run'
+
+      const first = await runApi.listForTask(currentTaskId, 1, RUN_PAGE_SIZE, signal)
+      if (gen !== generation) {
+        return
+      }
+      runs.value = sortRuns(upsertById(runs.value, first.items))
+      runsTotal.value = first.total
+      runsTruncated.value = first.total > runs.value.length
+
+      if (!requested) {
+        lastUpdated.value = Date.now()
+        return
+      }
+      const detailRun = await runApi.get(requested, signal)
+      if (gen !== generation || selectedRunId.value !== requested) {
+        return
+      }
+      if (!task.value || detailRun.task_id !== task.value.id) {
+        runError.value = '该运行不属于当前任务，无法展示其执行记录。'
+        return
+      }
+      run.value = detailRun
+      const [stepsPage, callsPage, resultsPage] = await Promise.all([
+        runApi.listSteps(requested, undefined, 1, DETAIL_PAGE_SIZE, signal),
+        runApi.listToolCalls(requested, 1, DETAIL_PAGE_SIZE, signal),
+        runApi.listToolResults(requested, undefined, 1, DETAIL_PAGE_SIZE, signal),
+      ])
+      if (gen !== generation || selectedRunId.value !== requested) {
+        return
+      }
+      steps.value = upsertById(steps.value, stepsPage.items)
+      stepsTotal.value = stepsPage.total
+      toolCalls.value = upsertById(toolCalls.value, callsPage.items)
+      callsTotal.value = callsPage.total
+      toolResults.value = upsertById(toolResults.value, resultsPage.items)
+      resultsTotal.value = resultsPage.total
+      lastUpdated.value = Date.now()
+    } catch (cause) {
+      if (isCanceled(cause) || gen !== generation) {
+        return
+      }
+      if (isAxiosError(cause) && cause.response?.status === 404) {
+        if (stage === 'task') {
+          taskNotFound.value = true
+          taskError.value = '任务不存在或无权访问。'
+        } else {
+          runError.value = '该运行不存在或无权访问。'
+        }
+      } else if (!taskError.value) {
+        taskError.value = `实时同步失败：${errorMessage(cause, '请稍后重试。')}`
+      }
+    } finally {
+      // 单一飞行锁必须释放，但只能由最新一次同步释放；被新任务取代的旧同步
+      // 不得清掉新同步的锁。
+      if (token === syncToken) {
+        syncing.value = false
+        if (pendingSync && gen === generation) {
+          pendingSync = false
+          void syncLive()
+        } else {
+          pendingSync = false
+        }
+      }
+      maybeStopPolling()
+    }
   }
 
   async function selectRun(runId: string): Promise<void> {
@@ -580,33 +714,78 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     }
   }
 
-  function maybeStopPolling(): void {
-    if (isTerminal.value) {
-      poller?.stop()
-    }
-  }
-
-  function startPolling(taskId: string): void {
-    if (poller === null) {
-      poller = createVisibilityPoller(() => {
-        if (currentTaskId === taskId && !isTerminal.value) {
-          return refresh()
+  function ensureFastPoller(): ReturnType<typeof createVisibilityPoller> {
+    if (fastPoller === null) {
+      fastPoller = createVisibilityPoller(() => {
+        if (currentTaskId && !isTerminal.value) {
+          return syncLive()
         }
         return undefined
       }, POLL_INTERVAL_MS)
     }
-    poller.start()
+    return fastPoller
+  }
+
+  function ensureCalibrationPoller(): ReturnType<typeof createVisibilityPoller> {
+    if (calibrationPoller === null) {
+      calibrationPoller = createVisibilityPoller(() => {
+        if (currentTaskId && !isTerminal.value) {
+          return syncLive()
+        }
+        return undefined
+      }, CALIBRATION_INTERVAL_MS)
+    }
+    return calibrationPoller
+  }
+
+  function maybeStopPolling(): void {
+    if (isTerminal.value) {
+      fastPoller?.stop()
+      calibrationPoller?.stop()
+      realtimeMode.value = 'off'
+    }
+  }
+
+  /** 根据 SSE 连接状态选择降级轮询或低频校准，绝不同时高频重复请求。 */
+  function setRealtimeMode(taskId: string, mode: RealtimeMode): void {
+    if (taskId !== currentTaskId) {
+      return
+    }
+    realtimeMode.value = mode
+    if (isTerminal.value || mode === 'off') {
+      fastPoller?.stop()
+      calibrationPoller?.stop()
+      return
+    }
+    if (mode === 'fallback') {
+      calibrationPoller?.stop()
+      ensureFastPoller().start()
+      return
+    }
+    fastPoller?.stop()
+    ensureCalibrationPoller().start()
+  }
+
+  function startPolling(taskId: string, mode: RealtimeMode = 'fallback'): void {
+    setRealtimeMode(taskId, mode)
     maybeStopPolling()
   }
 
   function stopPolling(): void {
-    poller?.stop()
+    fastPoller?.stop()
+    calibrationPoller?.stop()
+  }
+
+  function stopRealtime(): void {
+    stopPolling()
+    realtimeMode.value = 'off'
   }
 
   function reset(): void {
     currentTaskId = null
-    poller?.stop()
+    stopPolling()
     abortAll()
+    pendingSync = false
     clearAll()
   }
 
@@ -638,6 +817,8 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     resultsError,
     cancelling,
     refreshing,
+    syncing,
+    realtimeMode,
     lastUpdated,
     stepsHasMore,
     callsHasMore,
@@ -647,13 +828,16 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     waitingApproval,
     openTask,
     refresh,
+    syncLive,
     selectRun,
     loadMoreSteps,
     loadMoreCalls,
     loadMoreResults,
     cancelTask,
     startPolling,
+    setRealtimeMode,
     stopPolling,
+    stopRealtime,
     reset,
   }
 })

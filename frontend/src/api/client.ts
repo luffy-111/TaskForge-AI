@@ -16,6 +16,9 @@ export interface HttpConfiguration {
 
 const baseURL = import.meta.env.VITE_API_BASE_URL ?? '/api/v1'
 
+/** SSE Transport 必须复用同一 API 前缀；仅路径，不含令牌。 */
+export const API_BASE_URL = baseURL
+
 export const http: AxiosInstance = axios.create({
   baseURL,
   timeout: 30000,

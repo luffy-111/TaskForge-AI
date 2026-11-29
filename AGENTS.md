@@ -56,58 +56,66 @@ git log --oneline -5
 
 ## 当前项目状态（2026-11-29）
 
-- 当前基线：`main` / `262f76034346063ff2937fdd3efa2a3b29cbac43`（用户已提交
-  04-C-1.1）；工作区保留 Batch 04-C-2 前端、测试、文档与截图变更，尚未提交。
+- 当前基线：`main` / `4e5c7e8bb5544042f50985db2e1b3e39d0bbabf3`；工作区保留
+  Batch 04-C-3 前端、测试、文档与截图变更，尚未提交。
 - 已完成：Phase 02 Batch 01–04-A；Batch 04-B 已 Final Closure 验收为 **CLOSED**；
-  Batch 04-C-1、04-C-1.1 已验收并提交；Batch 04-C-2 已交付，真实 Qwen 验收结果已通过
-  报告审查，等待用户人工视觉验收与手动归档。
-- 04-C-2 门禁：`npm ci` 440 packages；type-check/lint/format:check 通过；
-  Vitest **24 files / 148 passed**；Playwright **27 passed**（主套件 26 + 真实 Runtime 1）；
-  build 通过；生产 bundle 无 Element Plus/Mock；后端 `uv run pytest -q` **652 passed**、
-  Ruff 200 files、mypy 123 files、`uv lock --check` 102 packages、
-  Alembic head `0003_runtime_domain`；`git status --short -- backend` 为空。
-- 04-C-2 范围：TaskDetail（`/tasks/:taskId`、`/tasks/:taskId/runs/:runId`）、Run 历史切换、
-  多计划版本执行步骤、工具输入/输出与重试、Run 级 Token Usage、最终回答安全渲染、
-  执行日志任务选择页、登录页视觉完善。仅 REST 历史视图；无 SSE、无审批决策、
-  无后端生产代码/Migration/Python 依赖变更。
-- 04-C-2 关键语义（后续批次必须沿用）：
-  - 最新 Run = 最大 `run_number`，不是列表第一项；用户选中的历史 Run 不被轮询切回；
-    URL 中的 Run 必须校验 `RunDetail.task_id === Task.id`。
-  - 任务/Run 切换与卸载必须用 `AbortController` 取消旧请求，并以代际计数拒绝迟到响应。
-  - 工具结果只按 `tool_call_id` + `attempt_number` 关联；不按工具名猜测；分页显式
-    显示“已加载 X / Y”，不宣称第一页是完整历史。
-  - Token 仅展示选中 Run 的 `token_usage`；`null` 显示未知、真实 0 保留 0；
-    不使用 `Task.total_tokens`，不估算费用。
-  - 最终回答仅来自 completed 任务的 `final_answer`；`markdown-it` 使用 `html:false`、
-    链接白名单、图片不加载，`v-html` 只接收 `lib/markdown.ts` 的输出。
-  - 执行日志是 REST 历史视图，不是 SSE 实时事件流；审批记录无任务过滤，不伪造关联。
-- 04-C-2 FakeProvider 执行验收：独立 8001 后端启用真实 FastAPI + PostgreSQL + Runtime +
-  Checkpoint + calculator，仅用确定性 FakeProvider 替代外部模型；真实任务执行至
-  completed，工具输出 5187，Run/Step/ToolCall/ToolResult/Token/最终回答持久化，
-  由 5174 前端通过 REST 展示；未调用千问。该验收 Token 为 **240 / 60 / 300**，
-  不得与真实 Qwen 验收的 Token 混用。
-- 04-C-2 真实 Qwen 全链路验收（2026-11-29，已通过报告审查）：
-  - 本地 `.env` 启用：`TASKFORGE_RUNTIME_ENABLED=true`、
-    `TASKFORGE_RECOVERY_ENABLED=true`；仅本地未跟踪文件，生产/仓库默认仍为 false。
-  - 启动门禁：Runtime 开关、`TASKFORGE_CHECKPOINT_ENABLED` + 四张 checkpoint 表、
-    Provider ready（`openai_compatible` Adapter 已注册，Base URL / Chat Path / Model /
-    Tool Calling 已配置，API Key 非空）；任一不满足则 fail-closed，不得绕过。
-  - Windows 正式启动：`cd backend && uv run python -m app.run`（Selector 事件循环）；
-    必须在 `backend/` 目录启动才能加载 `backend/.env`。
-  - 真实模型：`qwen3.7-plus`；模型调用 **2** 次、工具调用 **1** 次、输入 Token **2130**、
-    输出 Token **679**、总 Token **2809**、calculator 结果 **5187**。
-  - 持久化：Task `b785d025-e936-4985-9040-c41a5db10e2d` completed；Run
-    `c9292a00-1d02-4f0f-b123-d60a7fa0c711` completed、`lease_generation=1`；2 条
-    ExecutionStep；1 条 ToolCall（calculator）；1 条 ToolResult（succeeded）。
-  - 真实浏览器验收：任务详情展示已完成、calculator、5187、步骤名称、Run Token 2809、
-    最终回答；`pageerror`/`console.error` 均为 0；截图
-    `docs/screenshots/04-c-2/real-qwen-execution-light.png`。
-  - 旧 pending Task `e760001c…` / Run `4f540803…` 在启用前通过应用层
-    `TaskService.cancel()` 取消（非公开 Cancel API），避免二次真实执行。
-  - 已知限制：真实 `final_answer` 仍为结构化 JSON 文本，前端按安全文本渲染；
-    本轮不修改，需后续批次单独决策。
-  - `backend/.env` 受 Git 忽略且未暂存；未读取/输出 API Key 值。
-- 下一阶段：Batch 04-C-3（Run 级 SSE 客户端与审批批准/拒绝交互）**尚未开始**，
-  必须等待用户验收 04-C-2 后的明确指令。
+  Batch 04-C-1、04-C-1.1 已验收并提交；Batch 04-C-2 已交付（真实 Qwen 验收通过报告
+  审查），等待用户人工视觉验收与手动归档；Batch 04-C-3 已交付，等待人工验收。
+- 04-C-3 门禁（2026-11-29）：type-check / lint / format:check 通过；
+  Vitest **32 files / 220 passed**；Playwright **30 passed**（主套件 26 + 真实
+  Runtime/FakeProvider 4）；build 通过；生产 bundle 无 Element Plus/Mock；
+  后端 `uv run pytest -q` **652 passed**、Ruff 200 files、mypy 123 files、
+  `uv lock --check` 102 packages、Alembic head `0003_runtime_domain`；
+  `git status --short -- backend` 为空。
+- 04-C-3 范围：Run 级 SSE（Fetch + ReadableStream + Last-Event-ID）、SSE/REST 权威同步、
+  公开实时事件面板、审批中心（列表/详情/批准/拒绝）、任务详情 HITL、结构化最终回答
+  三层展示、精度感知时长与文案精简。无后端生产代码/Migration/Python 依赖变更；
+  测试专用审批工具只存在于隔离 E2E 装配；未调用真实千问。
+- 04-C-3 关键语义（后续批次必须沿用）：
+  - SSE 只连接当前选中且非终态 Run；切换/卸载/退出/Token 清空/终态必须
+    `AbortController.abort()`，并以代际计数拒绝迟到帧；历史终态 Run 只用 REST。
+  - 手动重试必须先中止旧连接并提升代际；旧连接迟到帧不得写入新状态。
+  - 游标仅在事件成功处理后推进；重放/重复 id 不重复生成实体；每 Run 游标上限 20，
+    最近事件内存上限 100；事件展示缓存随 Run 切换/游标重置清空；事件 ID 不连续属正常。
+  - 重连失败预算只在新业务事件或连接稳定 ≥10 秒后重置；心跳/短暂连上立即 EOF
+    不得重置预算；`token_expired` 刷新最多 2 次，避免无界重连或刷新风暴。
+  - 断线不代表任务失败：SSE 只改变实时状态，任务/Run/步骤/工具/Token/最终回答仍以
+    REST 为准；终态事件必须由 REST 确认后才显示“已结束”，确认失败保留有界刷新；
+    不得用 SSE 预览冒充完整 `final_answer` 或用 SSE 计算 Token。
+  - 重连使用 `Last-Event-ID` 与有界指数退避（1–15 秒、最多 6 次）；401 单飞刷新一次，
+    403/404 停止，429/503 有界重试，400 游标重置一次；区分 `token_expired` /
+    `connection_expired` / `server_shutdown` / `event_projection_failed`。
+  - 审批列表无 task/run 过滤；仅按 SSE `approval_id`（校验 `task_id`）或限定页扫描并
+    按 `task_id` 关联，禁止按工具名/时间/顺序猜测归属；审批 DTO 没有 `run_id`。
+    退出登录必须清空审批缓存；切换任务/记录必须清空旧缓存并拒绝迟到响应。
+  - 批准/拒绝必须显式确认、禁止自动批准与重复提交；409 重新拉取；网络中断导致结果
+    未知时必须重新读取权威状态；批准成功不等于工具已执行；拒绝后的
+    Task/Run/ToolResult 状态以真实 Runtime 持久化结果为准。
+  - 结构化最终回答仅在可识别且合法时分层渲染（任务结果 / 验证摘要 / 原始 JSON），
+    不硬编码 calculator/5187，不生成替代性散文；未知格式回退安全 Markdown。
+  - Token 仍只来自选中 Run 的 `token_usage`；最终回答仍只来自 completed Task 的
+    `final_answer`；Markdown 安全边界不变。
+- 04-C-3 FakeProvider + 真实 Runtime 验收：隔离 8101 后端 / 5274 前端；真实 FastAPI +
+  PostgreSQL + Checkpoint + LangGraph interrupt/resume + ApprovalService +
+  RecoveryService，仅外部模型由确定性 Provider 替代；测试专用 `test_approval_tool`
+  （medium risk、requires_approval、无外部副作用）只在该装配注册。真实链路验证：
+  SSE live → `connection_expired` → `Last-Event-ID` 重连去重 → 审批中心批准 →
+  Recovery 恢复 → completed + 结构化最终回答；另一条真实拒绝链 → Task/Run failed、
+  ToolResult `approval_rejected`。该验收 Token 为 **240 / 60 / 300**。
+- 04-C-2 FakeProvider 验收 Token **240 / 60 / 300**、真实 Qwen 验收 Token
+  **2130 / 679 / 2809**、04-C-3 FakeProvider 验收 Token **240 / 60 / 300** 是相互
+  独立的证据链，不得混用。04-C-2 真实 Qwen 事实继续有效：`qwen3.7-plus`、2 次模型
+  调用、1 次 calculator、结果 5187；本地 `.env` 启用 `TASKFORGE_RUNTIME_ENABLED=true`
+  与 `TASKFORGE_RECOVERY_ENABLED=true`，生产/仓库默认仍为 false；Windows 启动命令为
+  `cd backend && uv run python -m app.run`；Provider/Checkpoint 门禁 fail-closed；
+  旧 pending 任务通过应用层 `TaskService.cancel()` 取消（非公开 Cancel API）；
+  真实 `final_answer` 仍为结构化 JSON 文本，前端按安全文本/结构化视图渲染。
+- 04-C-3 归档前架构审查（2026-11-29）：**APPROVED**；未发现 P0，修复 6 个 P1
+  （重复连接/迟到帧、心跳重置预算、单一飞行锁卡死、终态同步无恢复、审批缓存跨账号、
+  `token_expired` 无界刷新）与 8 个 P2；详见
+  `docs/PHASE_02_BATCH_04C3_ARCH_REVIEW.md`。审查后前端 220 个 Vitest、30 个
+  Playwright 全部通过，后端 652 个测试未受影响。
+- 下一阶段：Batch 04-D **尚未开始**；必须等待用户人工验收 04-C-3、架构审查及明确指令。
+  04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 独立未关闭安全事件：历史 Qwen API Key 会话暴露事件继续未关闭，不得宣称已轮换或已关闭。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

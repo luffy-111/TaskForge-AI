@@ -57,7 +57,7 @@ onMounted(() => {
     <PageHeader
       eyebrow="执行日志"
       title="执行日志"
-      description="当前后端不提供全局 Run 或日志查询 API；请先选择任务，再查看该任务真实 Run 的执行步骤与工具记录。"
+      description="选择一个任务，查看该任务真实 Run 的执行步骤与工具记录。"
     />
 
     <div
@@ -65,7 +65,7 @@ onMounted(() => {
       role="note"
     >
       <ScrollText class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-      本页只做任务选择，不虚构全局日志或实时事件流；执行日志来自 REST 历史记录。
+      本页只做任务选择，不使用演示数据；执行记录来自后端真实持久化数据。
     </div>
 
     <ErrorState v-if="error && tasks.length === 0" :description="error" @retry="fetchPage(1)" />

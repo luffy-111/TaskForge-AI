@@ -27,7 +27,9 @@ import pgserver
 BACKEND_DIR = Path(__file__).resolve().parents[3] / "backend"
 DB_URL_FILE = Path(__file__).resolve().parents[2] / ".e2e-db-url"
 HOST = "127.0.0.1"
-PORT = 8000
+# Dedicated E2E ports: the real local dev services may still be running on 8000/5173.
+PORT = int(os.environ.get("E2E_MAIN_BACKEND_PORT", "8100"))
+WEB_PORT = int(os.environ.get("E2E_MAIN_WEB_PORT", "5273"))
 JWT_SECRET = "e2e-secret-0123456789abcdef0123456789abcdef"
 
 
@@ -182,7 +184,7 @@ def main() -> int:
             "ENVIRONMENT": "test",
             "DEBUG": "false",
             "RATE_LIMIT_ENABLED": "false",
-            "CORS_ORIGINS": "http://127.0.0.1:5173,http://localhost:5173",
+            "CORS_ORIGINS": f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
             "TASKFORGE_RUNTIME_ENABLED": "false",
             "TASKFORGE_RECOVERY_ENABLED": "false",
             "TASKFORGE_CHECKPOINT_ENABLED": "false",
