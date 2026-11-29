@@ -1,4 +1,4 @@
-"""审批持久化基础（本轮不实现公开审批 API）。"""
+"""审批持久化访问（查询、创建与决策由 Service 层约束）。"""
 
 from __future__ import annotations
 

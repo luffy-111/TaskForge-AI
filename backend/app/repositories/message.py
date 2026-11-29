@@ -27,8 +27,10 @@ class MessageRepository:
         metadata: dict[str, object] | None = None,
         created_at: datetime,
         task_id: uuid.UUID | None = None,
+        message_id: uuid.UUID | None = None,
     ) -> Message:
         message = Message(
+            id=message_id or uuid.uuid4(),
             conversation_id=conversation_id,
             user_id=user_id,
             task_id=task_id,
@@ -42,6 +44,32 @@ class MessageRepository:
         self.session.add(message)
         await self.session.flush()
         return message
+
+    async def get_by_id(self, message_id: uuid.UUID) -> Message | None:
+        """按主键读取消息；仅供内部幂等校验使用，不作为公开授权入口。"""
+        result = await self.session.execute(select(Message).where(Message.id == message_id))
+        return result.scalar_one_or_none()
+
+    async def list_assistant_messages_for_task(
+        self, *, task_id: uuid.UUID, user_id: uuid.UUID
+    ) -> list[Message]:
+        """返回 Task 已持久化的 assistant 消息（最多两条用于冲突判断）。
+
+        历史库可能没有确定性 UUID，也可能存在重复行；调用方必须完整核对，
+        不能只取第一条并把其余冲突行静默忽略。两条已足以判定“存在多条”，
+        避免损坏数据导致无界读取。
+        """
+        result = await self.session.execute(
+            select(Message)
+            .where(
+                Message.task_id == task_id,
+                Message.user_id == user_id,
+                Message.role == "assistant",
+            )
+            .order_by(Message.created_at.asc(), Message.id.asc())
+            .limit(2)
+        )
+        return list(result.scalars().all())
 
     async def list_page(
         self,

@@ -6,9 +6,9 @@ row while it owns the lease; the user control plane may decide it without an
 execution lease. A decision never executes a tool and never resumes a graph by
 itself: RecoveryService re-acquires the lease and resumes from the checkpoint.
 
-Lock order is always Task -> Run -> ToolCall -> Approval (execution creation) or
-Task -> Run -> Approval (user decision). Cancellation uses the same order, which
-prevents approval/cancel/finalization deadlocks.
+Lock order is always Task -> Run -> ToolCall -> Approval for both approval
+creation and user decisions. Cancellation uses the same order, which prevents
+approval/cancel/finalization deadlocks.
 """
 
 from __future__ import annotations
@@ -353,6 +353,24 @@ class ApprovalService:
             ).scalar_one_or_none()
             if run is None:
                 raise NotFoundError("Approval not found")
+
+            # 锁顺序保持 Task -> Run -> ToolCall -> Approval；
+            # 工具调用行锁在决策前重新校验 request_hash。
+            tool_call: ToolCallModel | None = None
+            if approval.tool_call_id is not None:
+                tool_call = (
+                    await session.execute(
+                        select(ToolCallModel)
+                        .where(
+                            ToolCallModel.id == approval.tool_call_id,
+                            ToolCallModel.run_id == approval.run_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if tool_call is None or tool_call.request_hash != approval.request_hash:
+                    raise InvalidStateError("Approval no longer matches the tool call")
+
             locked = (
                 await session.execute(
                     select(Approval)
@@ -363,6 +381,9 @@ class ApprovalService:
                         Approval.task_id == task.id,
                     )
                     .with_for_update()
+                    # 初始读取可能命中并发决策前的快照；拿到行锁后必须
+                    # 用数据库当前值覆盖 identity map，否则会重复决策。
+                    .execution_options(populate_existing=True)
                 )
             ).scalar_one_or_none()
             if locked is None:
@@ -375,6 +396,12 @@ class ApprovalService:
                     await session.rollback()
                     return snapshot
                 raise InvalidStateError("Approval has already been decided")
+
+            active_statuses = ("pending", "running", "waiting_approval")
+            if task.status not in active_statuses or run.status not in active_statuses:
+                raise InvalidStateError("Task or Run is no longer active")
+            if decision == "approved" and (tool_call is None or tool_call.status != "pending"):
+                raise InvalidStateError("Tool call is no longer pending approval")
 
             if locked.expires_at <= db_now:
                 locked.status = "expired"

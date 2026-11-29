@@ -35,6 +35,7 @@ from app.models.task_event import TaskEvent
 from app.models.tool_call import ToolCall as ToolCallModel
 from app.models.tool_result import ToolResult as ToolResultModel
 from app.repositories.task_event import TaskEventRepository
+from app.services.message_bridge import FinalMessageConflictError, MessageBridge
 
 FinalizationStatus = Literal[
     "committed",
@@ -278,6 +279,38 @@ class FinalizationService:
                         db_now,
                         "verification_after_deadline",
                         plan_version,
+                    )
+
+                try:
+                    final_message = await MessageBridge(session, task.user_id).create_final_message(
+                        task=task,
+                        run=run,
+                        final_answer=answer,
+                    )
+                except FinalMessageConflictError:
+                    return await self._blocked(
+                        session,
+                        context,
+                        task,
+                        run,
+                        db_now,
+                        "assistant_message_conflict",
+                        plan_version,
+                    )
+                if final_message is not None and final_message.created:
+                    message = final_message.message
+                    await TaskEventRepository(session).append_run_event(
+                        run_id=run.id,
+                        event_type="assistant_message_created",
+                        event_source="runtime",
+                        event_data={
+                            "task_id": str(task.id),
+                            "message_id": str(message.id),
+                            "conversation_id": str(message.conversation_id),
+                            "source": "agent_final",
+                        },
+                        fence=context.fence,
+                        allow_terminal=True,
                     )
 
                 await TaskEventRepository(session).append_run_event(
@@ -555,6 +588,8 @@ class FinalizationService:
 
     @staticmethod
     def _terminal_state(task: Task, run: ExecutionRun) -> FinalizationResult | None:
+        # already_terminal 只做幂等短路。旧版本完成的 Task 可能没有
+        # assistant Message，不据此补写、判定损坏或覆盖既有 final_answer。
         if task.status in ("completed", "failed", "cancelled") or run.status in (
             "completed",
             "failed",

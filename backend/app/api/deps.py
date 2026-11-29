@@ -5,10 +5,11 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import cast
 
 from fastapi import Depends, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.exceptions import AuthenticationError, InvalidTokenError, PermissionDeniedError
@@ -33,6 +34,11 @@ async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
 def get_settings(request: Request) -> Settings:
     settings: Settings = request.app.state.settings
     return settings
+
+
+def get_session_factory(request: Request) -> async_sessionmaker[AsyncSession]:
+    """向自行管理事务的 Service 暴露应用级 session factory。"""
+    return cast(async_sessionmaker[AsyncSession], request.app.state.db.session_factory)
 
 
 async def get_current_user(

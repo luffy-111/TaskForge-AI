@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.3.0 |
+| 文档版本 | v1.4.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.3.0：Phase 02 Batch 01 校准——40904 幂等冲突、40901 会话上限、before/page 规则、成本未知语义（total_cost 可空 + cost_status）。v1.2.0：Run 级事件序号。v1.1.0：架构审查修复。 |
+| 修订记录 | v1.4.0：Batch 04-A 增加 Run 步骤/工具查询、Approval 详情、最终 assistant Message 语义；token_usage 未知或部分缺失均为 null；审批跨用户 404。v1.3.0：Phase 02 Batch 01 校准——40904 幂等冲突、40901 会话上限、before/page 规则、成本未知语义（total_cost 可空 + cost_status）。v1.2.0：Run 级事件序号。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI REST API 和 SSE 接口规范 |
 
 ---
@@ -495,6 +495,11 @@ Authorization: Bearer <access_token>
 
 **规则（v1.3.0）**：`before` 存在时仅允许 `page=1`；`page>1 + before` 返回 422，避免“先过滤再分页”的歧义。
 
+> Batch 04-A 起，带有 `conversation_id` 的 Task 成功完成时，由终态事务写入恰好一条
+> `role=assistant`、`content_type=markdown` 的最终消息；失败/取消不写最终消息。
+> 无 Conversation 的历史/新任务不自动创建 Conversation。最终消息身份由 Task 派生，
+> 重复终态提交/恢复不会追加第二条。
+
 ---
 
 ## 四、任务接口
@@ -691,6 +696,13 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 | 幂等要求 | 幂等 |
 | 权限要求 | 仅可访问自有任务 |
 
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| page | int | 否 | 页码，默认 1 |
+| page_size | int | 否 | 每页数量，默认 20，最大 100 |
+
 **Response Schema**（200 OK）：
 
 ```json
@@ -709,10 +721,15 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
         "completed_at": "2026-11-25T10:05:00Z"
       }
     ],
-    "total": 1
+    "total": 1,
+    "page": 1,
+    "page_size": 20,
+    "total_pages": 1
   }
 }
 ```
+
+排序：`run_number` 升序，相同值以 Run UUID 升序兜底。
 
 ### 5.2 获取执行详情
 
@@ -747,6 +764,12 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
   }
 }
 ```
+
+> `token_usage` 字段名沿用本契约（`prompt_tokens` / `completion_tokens` /
+> `total_tokens`），内部映射自持久化 `input_tokens` / `output_tokens`。平台未上报
+> Usage 时三个值均为 `null`，不得写成 0；只要存在未上报调用，累计计数即不完整，
+> 三个值同样返回 `null`，不得把已知下界伪装成完整累计值。合法零 Token 返回 `0`。
+> 没有任何模型调用时 `token_usage` 可为 `null`。不公开调用次数、预算事件或 attempt 计数。
 
 ### 5.3 获取执行事件
 
@@ -907,6 +930,123 @@ async def stream_events(
 - 保持连接活跃
 - 客户端可据此检测连接状态
 
+### 5.5 获取执行步骤
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/runs/{id}/steps` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有执行 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| plan_version | int | 否 | 计划版本过滤，最小 1 |
+| page | int | 否 | 页码，默认 1 |
+| page_size | int | 否 | 每页数量，默认 20，最大 100 |
+
+**Response Schema**（200 OK）：分页信封，`items` 为执行步骤：
+
+```json
+{
+  "code": 0,
+  "message": "success",
+  "data": {
+    "items": [
+      {
+        "id": "aa0e8400-e29b-41d4-a716-446655440005",
+        "logical_id": "step-1",
+        "plan_version": 1,
+        "step_index": 0,
+        "step_type": "tool",
+        "name": "计算",
+        "description": "执行计算",
+        "status": "completed",
+        "attempt_count": 1,
+        "error_message": null,
+        "started_at": "2026-11-25T10:00:05Z",
+        "completed_at": "2026-11-25T10:01:00Z"
+      }
+    ],
+    "total": 1,
+    "page": 1,
+    "page_size": 20,
+    "total_pages": 1
+  }
+}
+```
+
+排序：`plan_version`、`step_index` 升序，相同值以 Step UUID 升序兜底。不返回
+`input_data`、`output_data`、`depends_on` 等内部计划数据。
+
+### 5.6 获取工具调用
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/runs/{id}/tool-calls` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有执行 |
+
+**Request Parameters**：`page`、`page_size`（默认 20，最大 100）。
+
+**Response Schema**（200 OK）：分页信封，`items` 字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | UUID | ToolCall ID |
+| tool_name | string | 工具名称 |
+| tool_version | string/null | 工具版本 |
+| logical_call_id | string | 逻辑调用 ID |
+| status | string | pending/running/completed/failed/timeout/uncertain |
+| risk_level | string | low/medium/high/critical |
+| requires_approval | bool | 是否需要审批 |
+| retry_count | int | 已重试次数 |
+| input | object | 仅工具白名单参数 |
+| started_at | datetime/null | 开始时间 |
+| completed_at | datetime/null | 完成时间 |
+
+不返回 `request_hash`、幂等键、lease/fence、模型 Tool Call ID 或原始参数。
+
+### 5.7 获取工具执行结果
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/runs/{id}/tool-results` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有执行 |
+
+**Request Parameters**：
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| tool_call_id | UUID | 否 | 仅查询该 Run 下的指定调用 |
+| page | int | 否 | 页码，默认 1 |
+| page_size | int | 否 | 每页数量，默认 20，最大 100 |
+
+**Response Schema**（200 OK）：分页信封，`items` 字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| id | UUID | ToolResult ID |
+| tool_call_id | UUID | 对应 ToolCall |
+| attempt_number | int | 物理尝试序号，从 1 开始 |
+| outcome | string | succeeded/failed/uncertain |
+| output | object/null | 工具白名单成功输出 |
+| error_type | string/null | 受控错误类型 |
+| error_message | string/null | 截断后的受控错误信息 |
+| execution_time_ms | int/null | 执行耗时 |
+| created_at | datetime | 创建时间 |
+
+不返回 `raw_response`；`uncertain` 与 `failed` 必须保持区分。跨 Run 的
+`tool_call_id`、跨用户 Run 均返回 404。
+
 ---
 
 ## 六、审批接口
@@ -924,9 +1064,9 @@ async def stream_events(
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| status | string | 否 | 状态过滤，默认 pending |
-| page | int | 否 | 页码 |
-| page_size | int | 否 | 每页数量 |
+| status | string | 否 | 状态过滤：pending/approved/rejected/expired，默认 pending |
+| page | int | 否 | 页码，默认 1 |
+| page_size | int | 否 | 每页数量，默认 20，最大 100 |
 
 **Response Schema**（200 OK）：
 
@@ -939,10 +1079,15 @@ async def stream_events(
       {
         "id": "bb0e8400-e29b-41d4-a716-446655440006",
         "task_id": "880e8400-e29b-41d4-a716-446655440003",
-        "title": "执行 Python 代码",
-        "description": "Agent 请求执行以下代码...",
-        "risk_level": "critical",
-        "request_data": {"code": "print('hello')"},
+        "title": "执行计算",
+        "description": "需要审批的计算",
+        "risk_level": "medium",
+        "request_data": {
+          "tool_name": "calculator",
+          "logical_call_id": "approval-step",
+          "risk_level": "medium",
+          "parameters": {"expression": "2+2"}
+        },
         "status": "pending",
         "expires_at": "2026-11-25T10:30:00Z",
         "created_at": "2026-11-25T10:00:00Z"
@@ -950,10 +1095,15 @@ async def stream_events(
     ],
     "total": 5,
     "page": 1,
-    "page_size": 20
+    "page_size": 20,
+    "total_pages": 1
   }
 }
 ```
+
+> 仅返回当前用户自有审批；跨用户记录不出现在列表。`request_data` 采用最小披露：
+> 仅包含工具名、逻辑调用 ID、风险等级与已知工具的白名单参数，不返回
+> `request_hash`、幂等键、租约/fencing 或完整内部参数。
 
 ### 6.2 批准审批
 
@@ -993,9 +1143,8 @@ async def stream_events(
 |---|---|
 | 200 | 批准成功 |
 | 401 | 未认证 |
-| 403 | 无权操作 |
-| 404 | 审批不存在 |
-| 409 | 审批已处理或已过期 |
+| 404 | 审批不存在或不属于当前用户 |
+| 409 | 审批已处理、已取消或已过期 |
 
 ### 6.3 拒绝审批
 
@@ -1028,6 +1177,27 @@ async def stream_events(
   }
 }
 ```
+
+**状态码**：同 6.2（200/401/404/409）。
+
+### 6.4 获取审批详情
+
+| 项目 | 内容 |
+|---|---|
+| HTTP Method | GET |
+| Path | `/api/v1/approvals/{id}` |
+| 认证要求 | 需要认证 |
+| 幂等要求 | 幂等 |
+| 权限要求 | 仅可访问自有审批 |
+
+**Response Schema**（200 OK）：在 6.1 列表字段基础上增加：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| decided_at | datetime/null | 决策时间；pending 为 null |
+| decision_reason | string/null | 决策原因（已截断） |
+
+跨用户/不存在返回 404；`request_data` 仍采用最小披露白名单。
 
 ---
 
@@ -1159,8 +1329,12 @@ Content-Length: 10240
 | 执行 | GET | /api/v1/tasks/{id}/runs | 是 | 执行历史 |
 | 执行 | GET | /api/v1/runs/{id} | 是 | 执行详情 |
 | 执行 | GET | /api/v1/runs/{id}/events | 是 | 执行事件 |
+| 执行 | GET | /api/v1/runs/{id}/steps | 是 | 执行步骤 |
+| 执行 | GET | /api/v1/runs/{id}/tool-calls | 是 | 工具调用 |
+| 执行 | GET | /api/v1/runs/{id}/tool-results | 是 | 工具结果 |
 | 执行 | GET | /api/v1/runs/{id}/stream | 是 | SSE 事件流 |
 | 审批 | GET | /api/v1/approvals | 是 | 待审批列表 |
+| 审批 | GET | /api/v1/approvals/{id} | 是 | 审批详情 |
 | 审批 | POST | /api/v1/approvals/{id}/approve | 是 | 批准审批 |
 | 审批 | POST | /api/v1/approvals/{id}/reject | 是 | 拒绝审批 |
 | 文件 | POST | /api/v1/files | 是 | 上传文件 |

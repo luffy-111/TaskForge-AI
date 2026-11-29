@@ -45,6 +45,8 @@ class MessageService:
         token_count: int | None = None,
         metadata: dict[str, object] | None = None,
         task_id: uuid.UUID | None = None,
+        message_id: uuid.UUID | None = None,
+        created_at: datetime | None = None,
     ) -> tuple[Message, Conversation]:
         """写入消息并原子维护会话统计。
 
@@ -64,7 +66,7 @@ class MessageService:
         if conversation is None:
             raise NotFoundError("Conversation not found")
 
-        now = datetime.now(UTC)
+        now = created_at or datetime.now(UTC)
         message = await self.messages.create(
             conversation_id=conversation.id,
             # 强制使用会话归属用户，绝不接受外部传入的 user_id
@@ -76,6 +78,7 @@ class MessageService:
             metadata=metadata,
             created_at=now,
             task_id=task_id,
+            message_id=message_id,
         )
 
         conversation.message_count += 1
