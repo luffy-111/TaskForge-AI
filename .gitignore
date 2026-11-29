@@ -45,3 +45,8 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+# ---- Playwright / Vitest artifacts ----
+frontend/test-results/
+frontend/playwright-report/
+frontend/coverage/
+frontend/.e2e-db-url

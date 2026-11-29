@@ -1,14 +1,17 @@
-<script setup lang="ts"></script>
+<script setup lang="ts">
+import { Toaster } from 'vue-sonner'
+import { useThemeStore } from '@/stores/theme'
+
+const theme = useThemeStore()
+</script>
 
 <template>
-  <router-view />
+  <RouterView />
+  <Toaster
+    position="top-right"
+    :theme="theme.resolved"
+    :rich-colors="true"
+    close-button
+    :duration="4000"
+  />
 </template>
-
-<style>
-html,
-body,
-#app {
-  height: 100%;
-  margin: 0;
-}
-</style>

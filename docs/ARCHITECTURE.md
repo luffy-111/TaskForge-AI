@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.3.0 |
+| 文档版本 | v1.4.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.3.0：Phase 02 Batch 01 设计校准——Checkpoint 写入与 fence 校验同连接/同事务的原子方案、Checkpointer CLI 初始化、未知成本语义、Runtime 组合外键。v1.2.0：lease_generation fencing。v1.1.0：架构审查修复。 |
+| 修订记录 | v1.4.0：Phase 02 Batch 04-C-1 前端技术栈校准——移除 Element Plus，确定 Vue 3 + Tailwind CSS + shadcn-vue/reka-ui，补充前端实现边界。v1.3.0：Phase 02 Batch 01 设计校准——Checkpoint 写入与 fence 校验同连接/同事务的原子方案、Checkpointer CLI 初始化、未知成本语义、Runtime 组合外键。v1.2.0：lease_generation fencing。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI 系统总体架构、模块职责、执行架构、模型接入架构 |
 
 ---
@@ -19,7 +19,8 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                    Presentation Layer                        │
-│              Vue 3 + TypeScript + Element Plus               │
+│              Vue 3 + TypeScript + Tailwind CSS               │
+│                    + shadcn-vue / reka-ui                     │
 │         （用户界面、状态管理、SSE 客户端、API 调用）            │
 ├─────────────────────────────────────────────────────────────┤
 │                       API Layer                              │
@@ -48,7 +49,7 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
 
 #### Presentation Layer（表现层）
 
-- **技术栈**：Vue 3 + TypeScript + Element Plus + Pinia + Axios
+- **技术栈**：Vue 3 + TypeScript strict + Tailwind CSS + shadcn-vue（reka-ui）+ Pinia + Axios + lucide-vue-next
 - **核心职责**：
   - 用户界面渲染与交互
   - 客户端状态管理（Pinia Store）
@@ -1262,8 +1263,14 @@ Phase 4: 分布式执行 + 服务网格
 | PostgreSQL | 15+ | 主数据库 |
 | Redis | 7+ | 缓存 |
 | Milvus | 2.3+ | 向量数据库 |
-| Vue | 3.4+ | 前端框架 |
-| TypeScript | 5+ | 前端语言 |
+| Vue | 3.5.x | 前端框架（04-C-1 锁定 3.5.46） |
+| TypeScript | 5.6.x | 前端语言（strict） |
+| Vite | 5.4.x | 前端构建 |
+| Tailwind CSS | 3.4.x | 原子化样式 |
+| shadcn-vue / reka-ui | 约定 / 2.12.x | 无样式可访问组件 |
+| Pinia | 2.3.x | 客户端状态 |
+| Axios | 1.x | REST 客户端 |
+| Vitest / Playwright | 2.1.x / 1.65.x | 单元与 E2E |
 
 **注意**：具体版本需经过兼容性验证后锁定。
 
@@ -1276,6 +1283,7 @@ Phase 4: 分布式执行 + 服务网格
 - SECURITY.md - 安全设计
 - DEVELOPMENT.md - 开发规范
 - DECISIONS.md - 架构决策记录
+- FRONTEND_DESIGN.md - 前端设计文档
 
 ---
 
@@ -1320,3 +1328,40 @@ app/services/tool_execution.py
   拒绝。系统仍只承诺 at-least-once 调度 + 幂等去重，不承诺外部工具副作用
   exactly-once。
 - 本批次未实现 Coordinator、完整 Agent Graph、审批 API、SSE、恢复扫描或心跳。
+
+---
+
+## 九、Batch 04-C-1 前端实现补充（2026-11-29）
+
+### 9.1 表现层技术栈校准
+
+- 移除 Element Plus 全局注册与样式；采用 Tailwind CSS 语义令牌、shadcn-vue 约定与
+  reka-ui 无样式组件，lucide-vue-next 图标，vue-sonner 通知。
+- 详见 `docs/FRONTEND_DESIGN.md` 与 `docs/DECISIONS.md` ADR-014。
+- 构建仍为 Vite SPA；不引入 SSR、独立前端服务端或新的后端语言。
+
+### 9.2 认证边界
+
+- access/refresh token 仅驻留内存；不使用 localStorage/sessionStorage 保存凭据。
+- 401 单飞刷新；认证恢复只自动重试 GET/HEAD/OPTIONS 或带 Idempotency-Key 的 POST。
+- 不实现 HttpOnly Cookie，不修改后端 JWT + Refresh 架构。
+- 页面刷新后需重新登录，这是当前明确行为而非缺陷。
+
+### 9.3 数据契约
+
+- 前端只消费已有真实 REST API；任务 Token 汇总与 `current_stage` 后端不存在，
+  因此不展示或仅展示 Run 级真实 `token_usage`。
+- 执行流程是 UI 派生视图，不是后端阶段字段。
+- SSE 仅预留类型；04-C-1 不建立事件流连接。
+- 文档与实现的偏差记录在 `docs/FRONTEND_DESIGN.md` 第七章。
+
+### 9.4 主题与 Mock
+
+- 仅 `taskforge.theme` 持久化；首屏内联脚本防闪烁；系统主题监听只注册一次。
+- Mock 仅作为 Vite dev middleware 在 `--mode mock` 下启用，不进入生产 bundle；
+  E2E 使用真实隔离后端，不使用 Mock。
+
+### 9.5 与冻结决策的关系
+
+本补充不修改 Python Only、FastAPI、LangGraph、千问运行时、PostgreSQL、Redis、
+Milvus、JWT+Refresh、进程内执行、单主 Agent、Checkpointer 等冻结决策。

@@ -14,22 +14,51 @@ export interface LoginPayload {
 
 export const authApi = {
   register(payload: RegisterPayload): Promise<RegisterResult> {
-    return unwrap<RegisterResult>(http.post<ApiEnvelope<RegisterResult>>('/auth/register', payload))
+    return unwrap<RegisterResult>(
+      http.post<ApiEnvelope<RegisterResult>>('/auth/register', payload, {
+        skipAuth: true,
+        skipAuthRefresh: true,
+        silent: true,
+      }),
+    )
   },
 
   login(payload: LoginPayload): Promise<LoginResult> {
-    return unwrap<LoginResult>(http.post<ApiEnvelope<LoginResult>>('/auth/login', payload))
+    return unwrap<LoginResult>(
+      http.post<ApiEnvelope<LoginResult>>('/auth/login', payload, {
+        skipAuth: true,
+        skipAuthRefresh: true,
+        silent: true,
+      }),
+    )
   },
 
   refresh(refreshToken: string): Promise<TokenPair> {
     return unwrap<TokenPair>(
-      http.post<ApiEnvelope<TokenPair>>('/auth/refresh', { refresh_token: refreshToken }),
+      http.post<ApiEnvelope<TokenPair>>(
+        '/auth/refresh',
+        { refresh_token: refreshToken },
+        { skipAuth: true, skipAuthRefresh: true, silent: true },
+      ),
     )
   },
 
-  logout(refreshToken: string): Promise<null> {
+  /**
+   * 退出时本地会先清除 Token，因此显式携带捕获到的 access token；
+   * 后端只撤销 refresh session，access token 在到期前仍然有效。
+   */
+  logout(refreshToken: string, accessToken: string): Promise<null> {
     return unwrap<null>(
-      http.post<ApiEnvelope<null>>('/auth/logout', { refresh_token: refreshToken }),
+      http.post<ApiEnvelope<null>>(
+        '/auth/logout',
+        { refresh_token: refreshToken },
+        {
+          skipAuth: true,
+          skipAuthRefresh: true,
+          silent: true,
+          headers: { Authorization: `Bearer ${accessToken}` },
+        },
+      ),
     )
   },
 }

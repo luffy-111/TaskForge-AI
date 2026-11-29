@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.2.0 |
+| 文档版本 | v1.3.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
+| 修订记录 | v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
 | 适用范围 | TaskForge AI 开发流程、代码规范、测试规范、Git 规范、Claude Code 协作规范 |
 
 ---
@@ -139,50 +139,46 @@ task-forge-ai/
 │   ├── alembic.ini
 │   └── .env.example
 │
-├── frontend/                   # 前端 Vue 项目
+├── frontend/                   # 前端 Vue 3 + TypeScript 项目
 │   ├── src/
-│   │   ├── main.ts
-│   │   ├── App.vue
+│   │   ├── main.ts             # Pinia / Router / HTTP / Theme 初始化
+│   │   ├── App.vue             # RouterView + Toaster
 │   │   │
-│   │   ├── api/                # API 调用
-│   │   │   ├── client.ts
+│   │   ├── api/                # API 调用（与后端路由一一对应）
+│   │   │   ├── client.ts       # Axios、单飞刷新、受限重试
 │   │   │   ├── auth.ts
 │   │   │   ├── tasks.ts
-│   │   │   └── ...
+│   │   │   ├── runs.ts
+│   │   │   ├── approvals.ts
+│   │   │   ├── conversations.ts
+│   │   │   └── health.ts
 │   │   │
-│   │   ├── stores/             # Pinia Store
-│   │   │   ├── auth.ts
-│   │   │   ├── tasks.ts
-│   │   │   └── ...
+│   │   ├── components/
+│   │   │   ├── ui/             # Button/Card/Badge/Dialog/Tooltip...
+│   │   │   └── app/            # 业务组件与布局组件
 │   │   │
-│   │   ├── views/              # 页面
-│   │   │   ├── Login.vue
-│   │   │   ├── Home.vue
-│   │   │   ├── TaskDetail.vue
-│   │   │   └── ...
-│   │   │
-│   │   ├── components/         # 组件
-│   │   │   ├── TaskList.vue
-│   │   │   ├── ExecutionLog.vue
-│   │   │   └── ...
-│   │   │
-│   │   ├── router/             # 路由
-│   │   │   └── index.ts
-│   │   │
-│   │   ├── types/              # 类型定义
-│   │   │   └── api.ts
-│   │   │
-│   │   └── utils/              # 工具函数
-│   │       └── sse.ts
+│   │   ├── layouts/            # DefaultLayout
+│   │   ├── lib/                # labels/format/errors/theme/stage/poller
+│   │   ├── router/
+│   │   ├── stores/             # auth/theme/health/dashboard/taskList
+│   │   ├── types/api.ts        # 后端公开 DTO
+│   │   ├── views/              # Login/Home/TaskList/Placeholder
+│   │   └── assets/main.css     # Tailwind + 主题 CSS 变量
 │   │
+│   ├── mock/                   # 仅 dev --mode mock，不进入生产 bundle
 │   ├── tests/
 │   │   ├── unit/
-│   │   └── e2e/
+│   │   ├── components/
+│   │   └── e2e/                # Playwright + 隔离后端脚本
 │   │
 │   ├── package.json
+│   ├── tailwind.config.ts
+│   ├── postcss.config.cjs
+│   ├── components.json
 │   ├── tsconfig.json
 │   ├── vite.config.ts
-│   └── vitest.config.ts
+│   ├── vitest.config.ts
+│   └── playwright.config.ts
 │
 ├── deploy/                     # 部署配置
 │   ├── docker-compose.yml
@@ -854,249 +850,118 @@ async def test_user(db_session: AsyncSession) -> User:
 
 ## 四、前端规范
 
-### 4.1 Vue 3 规范
+### 4.1 技术栈与基础约定
 
-**组件规范**：
-- 使用 `<script setup>` 语法
-- 使用 TypeScript
-- 组件名使用 PascalCase
--  Props 使用类型定义
+- Vue 3.5 + TypeScript 5.6 strict + `<script setup lang="ts">` + Vite 5.4。
+- Pinia 2.3 + Vue Router 4.6；Axios 1.x；Tailwind CSS 3.4；shadcn-vue 约定 +
+  reka-ui 2.12；lucide-vue-next；vue-sonner。
+- **禁止使用 Element Plus** 或任何 `el-*` 组件。
+- Props / Emits 必须显式类型化；禁止 `any`（ESLint `no-explicit-any: error`）。
+- 组件名 PascalCase；文件与目录与组件名一致。
+- 界面默认简体中文；后端枚举保持英文，通过 `src/lib/labels.ts` 集中映射。
 
-**示例**：
+### 4.2 目录职责
+
+| 目录 | 职责 |
+|---|---|
+| `api/` | 端点与 DTO 解包；不包含页面状态 |
+| `stores/` | Pinia 状态、轮询、并发/乱序保护 |
+| `lib/` | 纯函数：标签、格式、错误、主题、派生阶段、轮询器 |
+| `components/ui/` | 无业务语义的基础组件 |
+| `components/app/` | 业务组件（状态徽章、任务创建、执行流程等） |
+| `views/` | 路由页面，负责组合，不直接拼接 Axios |
+| `types/` | 后端公开契约，字段使用 snake_case，与 API 一致 |
+
+### 4.3 样式与 UI 组件
+
+- 只使用 Tailwind 语义色（`bg-background`、`text-muted-foreground`、`border-border`），
+  不硬编码设计色值；状态色使用 `success/warning/destructive/info`。
+- CSS 变量定义在 `src/assets/main.css`；`tailwind.config.ts` 的 `darkMode: 'class'`。
+- 基础组件使用 CVA 定义 variant/size；类名合并统一 `cn()`（clsx + tailwind-merge）。
+- Dialog/Tooltip 等行为组件使用 reka-ui；必须提供可访问标题。
+- 图标按钮必须有 `aria-label`；装饰性图标加 `aria-hidden="true"`。
+- 状态展示统一使用 `StatusBadge`，不得直接输出英文枚举。
+
+示例：
 
 ```vue
 <script setup lang="ts">
-import { ref, computed } from 'vue'
-import type { Task } from '@/types/api'
+import { Badge } from '@/components/ui/badge'
+import type { TaskStatus } from '@/types/api'
 
-interface Props {
-  task: Task
-  showDetails?: boolean
-}
-
-const props = withDefaults(defineProps<Props>(), {
-  showDetails: false,
-})
-
-const emit = defineEmits<{
-  (e: 'select', task: Task): void
-  (e: 'cancel', taskId: string): void
-}>()
-
-const statusColor = computed(() => {
-  switch (props.task.status) {
-    case 'completed': return 'success'
-    case 'failed': return 'danger'
-    case 'running': return 'primary'
-    default: return 'info'
-  }
-})
+const props = defineProps<{ status: TaskStatus }>()
 </script>
 
 <template>
-  <div class="task-card">
-    <h3>{{ task.title }}</h3>
-    <el-tag :type="statusColor">{{ task.status }}</el-tag>
-  </div>
+  <Badge variant="outline" :aria-label="`状态：${props.status}`">
+    {{ props.status }}
+  </Badge>
 </template>
 ```
 
-### 4.2 TypeScript 规范
+### 4.4 Pinia 与轮询
 
-**类型定义**：
+- Store 使用 setup 语法，暴露只读状态与显式 action。
+- 列表轮询统一使用 `createVisibilityPoller`：页面隐藏暂停，恢复可见立即刷新；
+  `start()` 幂等，不得叠加定时器。
+- 每次请求持有递增序号；只有最新请求可写入状态，防止乱序覆盖。
+- 退出登录/重新登录使用代际计数，丢弃晚到的刷新结果。
+- 轮询周期：Dashboard 15s、TaskList 10s、Health 30s。不得无界高频轮询。
 
-```typescript
-// types/api.ts
-export interface Task {
-  id: string
-  objective: string
-  status: TaskStatus
-  totalTokens: number
-  createdAt: string
-  completedAt: string | null
-}
+### 4.5 Axios、认证与重试
 
-export type TaskStatus =
-  | 'pending'
-  | 'running'
-  | 'waiting_approval'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
+- 基础路径 `/api/v1`；健康检查为根路径 `/health/*`，不走 Axios 认证实例。
+- access/refresh token **仅保存在 Pinia 内存**，禁止写入 localStorage/sessionStorage。
+- 401 使用单飞刷新；刷新失败调用一次全局登出回调。
+- 自动重试仅限 GET/HEAD/OPTIONS，或携带 `Idempotency-Key` 的 POST；其他写操作
+  提示用户重新提交，避免重复副作用。
+- 登录、注册、刷新端点不得触发刷新递归。
+- 后端原始 `message` 不直接展示；统一经 `src/lib/errors.ts` 映射为中文。
+- 创建任务必须携带 UUID `Idempotency-Key`；重试复用，内容变更后重新生成。
 
-export interface ApiResponse<T> {
-  code: number
-  message: string
-  data: T
-}
+### 4.6 主题
 
-export interface PaginatedResponse<T> {
-  items: T[]
-  total: number
-  page: number
-  pageSize: number
-  totalPages: number
-}
+- 持久化键仅 `taskforge.theme`，值 `light|dark|system`。
+- `index.html` 内联脚本在首屏前应用主题，防止闪烁。
+- 系统主题监听只注册一次；`system` 模式随系统变化。
+- 主题控件为可键盘操作的 radiogroup（Sun/Moon/Monitor）。
+- 不持久化任何认证信息。
+
+### 4.7 Mock 隔离
+
+- `npm run dev:mock` 启动 Vite dev server 中间件 `mock/devApiPlugin.ts`。
+- Mock 只存在于 dev server，不导入客户端模块，不进入生产 bundle。
+- 顶栏显示“开发预览 · Mock 数据”。
+- E2E 不使用 Mock，使用真实隔离后端。
+
+### 4.8 前端门禁命令
+
+```bash
+cd frontend
+npm ci
+npm run type-check
+npm run lint
+npm run format:check
+npm run test
+npm run build
+npm run test:e2e
 ```
 
-### 4.3 Pinia 规范
+`npm run test:e2e` 会启动：
 
-**Store 定义**：
+1. 隔离的 pgserver PostgreSQL + Alembic；
+2. 仅用于就绪检查的进程内最小 Redis PING 服务；
+3. Runtime / Qwen / Checkpoint / 限流关闭的 Uvicorn；
+4. Vite dev server。
 
-```typescript
-// stores/tasks.ts
-import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
-import type { Task } from '@/types/api'
-import { taskApi } from '@/api/tasks'
+### 4.9 SSE 客户端（后续批次）
 
-export const useTaskStore = defineStore('tasks', () => {
-  // State
-  const tasks = ref<Task[]>([])
-  const currentTask = ref<Task | null>(null)
-  const loading = ref(false)
-
-  // Getters
-  const runningTasks = computed(() =>
-    tasks.value.filter(t => t.status === 'running')
-  )
-
-  // Actions
-  async function fetchTasks() {
-    loading.value = true
-    try {
-      const response = await taskApi.list()
-      tasks.value = response.data.items
-    } finally {
-      loading.value = false
-    }
-  }
-
-  async function createTask(objective: string) {
-    const response = await taskApi.create({ objective })
-    tasks.value.unshift(response.data)
-    return response.data
-  }
-
-  return {
-    tasks,
-    currentTask,
-    loading,
-    runningTasks,
-    fetchTasks,
-    createTask,
-  }
-})
-```
-
-### 4.4 Axios 规范
-
-**客户端配置**：
-
-```typescript
-// api/client.ts
-import axios from 'axios'
-import type { ApiResponse } from '@/types/api'
-import { useAuthStore } from '@/stores/auth'
-import { ElMessage } from 'element-plus'
-
-const client = axios.create({
-  baseURL: '/api/v1',
-  timeout: 30000,
-  headers: {
-    'Content-Type': 'application/json',
-  },
-})
-
-// 请求拦截器
-client.interceptors.request.use((config) => {
-  const authStore = useAuthStore()
-  if (authStore.accessToken) {
-    config.headers.Authorization = `Bearer ${authStore.accessToken}`
-  }
-  return config
-})
-
-// 响应拦截器
-client.interceptors.response.use(
-  (response) => response.data,
-  (error) => {
-    const message = error.response?.data?.message || '请求失败'
-    ElMessage.error(message)
-
-    if (error.response?.status === 401) {
-      const authStore = useAuthStore()
-      authStore.logout()
-    }
-
-    return Promise.reject(error)
-  }
-)
-
-export default client
-```
-
-### 4.5 SSE 客户端
-
-```typescript
-// utils/sse.ts
-export class SSEClient {
-  private eventSource: EventSource | null = null
-  private reconnectAttempts = 0
-  private maxReconnectAttempts = 5
-
-  constructor(
-    private url: string,
-    private handlers: Record<string, (data: any) => void>,
-  ) {}
-
-  connect(lastEventId?: string) {
-    const url = new URL(this.url, window.location.origin)
-    if (lastEventId) {
-      url.searchParams.set('last_event_id', lastEventId)
-    }
-
-    this.eventSource = new EventSource(url.toString(), {
-      withCredentials: true,
-    })
-
-    // 注册事件处理器
-    Object.entries(this.handlers).forEach(([event, handler]) => {
-      this.eventSource?.addEventListener(event, (e) => {
-        const data = JSON.parse(e.data)
-        handler(data)
-      })
-    })
-
-    // 错误处理
-    this.eventSource.onerror = () => {
-      this.handleReconnect()
-    }
-  }
-
-  private handleReconnect() {
-    if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-      console.error('Max reconnect attempts reached')
-      return
-    }
-
-    this.reconnectAttempts++
-    const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000)
-
-    setTimeout(() => {
-      console.log(`Reconnecting... attempt ${this.reconnectAttempts}`)
-      this.connect()
-    }, delay)
-  }
-
-  disconnect() {
-    this.eventSource?.close()
-    this.eventSource = null
-  }
-}
-```
-
----
+- 仅 Run 级 `GET /api/v1/runs/{run_id}/stream`。
+- 使用 Fetch + ReadableStream（不是 EventSource），以支持 Bearer Header 与
+  `Last-Event-ID`。
+- 必须处理 `retry: 3000`、`: heartbeat`、`: token_expired`、`: server_shutdown`、
+  事件 id 缺口与 `event_projection_failed`。
+- 04-C-1 仅保留类型，不建立连接。
 
 ## 五、测试规范
 
@@ -1104,11 +969,12 @@ export class SSEClient {
 
 | 测试类型 | 说明 | 工具 | 覆盖率目标 |
 |---|---|---|---|
-| Unit Test | 单元测试，测试独立函数/类 | pytest | ≥ 80% |
-| Integration Test | 集成测试，测试模块间交互 | pytest | ≥ 60% |
+| Unit Test（后端） | 单元测试，测试独立函数/类 | pytest | ≥ 80% |
+| Integration Test | 集成测试，测试模块间交互 | pytest + 真实 PostgreSQL | ≥ 60% |
 | API Test | API 接口测试 | pytest + httpx | 主要接口 100% |
-| Agent Test | Agent 逻辑测试 | pytest + mock | 核心流程 100% |
-| E2E Test | 端到端测试 | Playwright | 关键流程 |
+| Agent Test | Agent 逻辑测试 | pytest + FakeProvider | 核心流程 100% |
+| Unit/Component（前端） | 纯函数、Store、组件 | Vitest + @vue/test-utils | 关键路径 |
+| E2E Test | 端到端测试 | Playwright + 隔离后端 | 关键流程 |
 
 ### 5.2 Unit Test 规范
 
@@ -1270,32 +1136,37 @@ class TestAgentGraph:
 
 ### 5.6 E2E Test 规范
 
-**工具**：Playwright
+**工具**：Playwright 1.65（Chromium）
+
+**隔离环境**：
+
+- `tests/e2e/run_backend.py` 启动临时 pgserver PostgreSQL、执行 Alembic。
+- 进程内最小 Redis RESP 服务仅响应 PING，用于 readiness 检查。
+- 环境设置：`TASKFORGE_RUNTIME_ENABLED=false`、`TASKFORGE_QWEN_ENABLED=false`、
+  `TASKFORGE_CHECKPOINT_ENABLED=false`、`RATE_LIMIT_ENABLED=false`。
+- 不读取/调用真实千问，不消耗模型余额。
+- 每个测试注册独立用户，不共享业务数据库。
+- 全局 setup/teardown 清理 `tf_e2e_pg_*` 临时集群。
+
+**规范**：
+
+- 使用 role/label 定位，不依赖易碎 CSS class。
+- 认证 Token 不落盘：断言 localStorage 只有 `taskforge.theme`。
+- 关键流程必须覆盖登录校验、主题持久化、任务创建/取消、移动端布局。
+- 截图保存到 `docs/screenshots/04-c-1/`，必须来自真实运行后端。
 
 **示例**：
 
 ```typescript
-// tests/e2e/task.spec.ts
-import { test, expect } from '@playwright/test'
-
-test.describe('任务流程', () => {
-  test('创建并执行任务', async ({ page }) => {
-    // 登录
-    await page.goto('/login')
-    await page.fill('[name="email"]', 'test@example.com')
-    await page.fill('[name="password"]', 'password')
-    await page.click('button[type="submit"]')
-
-    // 创建任务
-    await page.goto('/tasks/new')
-    await page.fill('[name="objective"]', '测试任务')
-    await page.click('button[type="submit"]')
-
-    // 等待执行完成
-    await expect(page.locator('.task-status')).toHaveText('completed', {
-      timeout: 60000,
-    })
-  })
+test('creates and cancels a real task', async ({ page, request }) => {
+  const email = uniqueEmail('create')
+  await registerUser(request, email)
+  await loginUi(page, email)
+  await page.getByRole('link', { name: /任务管理/ }).click()
+  await page.getByRole('button', { name: '新建任务' }).first().click()
+  await page.getByLabel('任务目标').fill('E2E 任务')
+  await page.getByRole('button', { name: '创建任务' }).click()
+  await expect(page.getByText('E2E 任务')).toBeVisible()
 })
 ```
 
@@ -1447,13 +1318,19 @@ git log origin/$(git branch --show-current)..HEAD
 cd backend
 pytest
 
-# 前端测试
+# 前端门禁
 cd frontend
-npm run test
-
-# 类型检查
-mypy app/
+npm ci
 npm run type-check
+npm run lint
+npm run format:check
+npm run test
+npm run build
+npm run test:e2e
+
+# 后端类型检查
+cd backend
+uv run mypy app
 ```
 
 ### 7.6 不以关闭测试解决问题
@@ -1519,3 +1396,4 @@ Success: no issues found in 50 source files
 - API.md - API 接口规范
 - SECURITY.md - 安全设计
 - DECISIONS.md - 架构决策记录
+- FRONTEND_DESIGN.md - 前端设计文档

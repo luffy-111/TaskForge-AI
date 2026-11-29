@@ -785,6 +785,84 @@ Phase 4: 分布式执行
 
 ---
 
+---
+
+## ADR-014：前端 Vue 3 + Tailwind CSS + shadcn-vue 技术栈
+
+| 项目 | 内容 |
+|---|---|
+| 状态 | 已冻结（2026-11-29 用户批准） |
+| 日期 | 2026-11-29 |
+| 决策者 | 项目所有者 |
+| 关联 | ADR-001、ADR-008；`docs/FRONTEND_DESIGN.md` |
+
+### 背景
+
+早期前端骨架使用 Element Plus。Phase 02 Batch 04-C 启动后，用户明确要求迁移到
+更可控、更现代的组件与样式体系，并交付可定制深浅主题的工作台界面。原骨架中的
+Element Plus 依赖、全局注册与 `el-*` 组件已与目标设计冲突。
+
+### 决策
+
+前端采用以下技术栈：
+
+1. **Vue 3 + TypeScript strict + `<script setup>` + Vite**。
+2. **Pinia** 管理状态，**Vue Router** 管理路由。
+3. **Tailwind CSS 3.x** 作为唯一样式方案；语义色通过 CSS 变量定义，`darkMode: 'class'`。
+4. **shadcn-vue 约定 + reka-ui + CVA + clsx + tailwind-merge** 构建无样式可访问组件。
+5. **lucide-vue-next** 图标，**vue-sonner** 通知。
+6. **Axios** 承担 REST；SSE 客户端后续使用 Fetch + ReadableStream。
+7. **移除 Element Plus**，不保留全局注册或 `el-*` 组件。
+8. 界面文案统一简体中文；后端枚举保持英文，由集中映射转为中文展示。
+9. 主题仅持久化 `taskforge.theme`；认证 Token 只存内存，不写入 Web Storage。
+10. Mock 仅用于 Vite 开发预览，不得进入生产 bundle；E2E 使用真实隔离后端。
+
+### 原因
+
+1. 设计可控：语义令牌与原子化样式便于实现完整深浅主题。
+2. 可访问性：reka-ui 提供焦点陷阱、键盘导航等行为，UI 层只负责视觉。
+3. 体积与依赖：移除 Element Plus 全量样式与组件注册。
+4. 类型安全：TypeScript strict + vue-tsc，组件 Props/Emits 显式建模。
+5. 测试友好：Vitest 组件测试与 Playwright 真实浏览器验收均可直接覆盖。
+
+### 优点
+
+- 主题切换彻底，无组件库样式覆盖负担。
+- 组件代码归属项目，可按需演进。
+- 与真实后端契约解耦，错误与状态映射集中管理。
+- Mock 与生产构建隔离清晰。
+
+### 缺点
+
+- 需要自行维护基础组件（Button/Card/Dialog 等）。
+- reka-ui 升级可能带来可访问性行为变化，需要回归。
+- Tailwind 类名可读性依赖约定与格式化。
+
+### 风险
+
+| 风险 | 缓解措施 |
+|---|---|
+| 组件行为不一致 | 统一 `components/ui` 基础层；集中测试 |
+| 主题闪烁 | `index.html` 首屏前内联脚本 |
+| Token 泄露 | 仅内存保存；测试断言 Web Storage 无 Token |
+| Mock 误入生产 | dev middleware 隔离；E2E 走真实后端 |
+| 后端契约漂移 | 以真实 API 为准；偏差记录在 FRONTEND_DESIGN |
+
+### 约束
+
+- 不修改 `docs/DECISIONS.md` 中其他已冻结 ADR。
+- 不引入 SSR、独立前端服务端、Java 或其他后端语言。
+- 不实现 HttpOnly Cookie，不修改 JWT + Refresh 认证架构。
+- SSE 仍为 Run 级；本 ADR 不改变 `04-B` 事件契约。
+
+### 后续演进方向
+
+- Batch 04-C-2 增加 TaskDetail 与 Fetch + ReadableStream SSE 客户端。
+- 审批、知识库页面在后端 API 就绪后扩展。
+- 若需持久会话，单独提出安全决策，不在本 ADR 内默认启用。
+
+---
+
 ## 待确认决策
 
 以下决策尚未最终确认，需要进一步讨论和验证：
@@ -848,7 +926,7 @@ Phase 4: 分布式执行
 
 | 日期 | ADR 编号 | 变更内容 | 变更原因 | 批准人 |
 |---|---|---|---|---|
-| （暂无） | | | | |
+| 2026-11-29 | ADR-014 | 前端迁移至 Vue 3 + Tailwind CSS + shadcn-vue，移除 Element Plus；确定 Token 内存存储与主题持久化边界 | 用户界面设计与可维护性要求 | 项目所有者 |
 
 ---
 
@@ -861,3 +939,4 @@ Phase 4: 分布式执行
 - API.md - API 接口规范
 - SECURITY.md - 安全设计
 - DEVELOPMENT.md - 开发规范
+- FRONTEND_DESIGN.md - 前端设计文档
