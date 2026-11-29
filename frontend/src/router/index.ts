@@ -25,6 +25,18 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '任务管理' },
       },
       {
+        path: 'tasks/:taskId',
+        name: 'task-detail',
+        component: () => import('@/views/TaskDetailView.vue'),
+        meta: { title: '任务详情' },
+      },
+      {
+        path: 'tasks/:taskId/runs/:runId',
+        name: 'task-run',
+        component: () => import('@/views/TaskDetailView.vue'),
+        meta: { title: '任务详情' },
+      },
+      {
         path: 'approvals',
         name: 'approvals',
         component: () => import('@/views/PlaceholderView.vue'),
@@ -54,11 +66,8 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'logs',
         name: 'logs',
-        component: () => import('@/views/PlaceholderView.vue'),
-        meta: {
-          title: '执行日志',
-          description: '完整的执行事件流与筛选能力将在 SSE 客户端批次交付。',
-        },
+        component: () => import('@/views/ExecutionLogView.vue'),
+        meta: { title: '执行日志' },
       },
     ],
   },

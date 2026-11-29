@@ -56,35 +56,58 @@ git log --oneline -5
 
 ## 当前项目状态（2026-11-29）
 
-- 当前基线：`main` / `2f9615cf2fd30b397e78f385eb04932b0b5a30bf`；工作区保留
-  Batch 04-C-1 与 04-C-1.1 前端、测试、文档与截图变更，尚未提交。
+- 当前基线：`main` / `262f76034346063ff2937fdd3efa2a3b29cbac43`（用户已提交
+  04-C-1.1）；工作区保留 Batch 04-C-2 前端、测试、文档与截图变更，尚未提交。
 - 已完成：Phase 02 Batch 01–04-A；Batch 04-B 已 Final Closure 验收为 **CLOSED**；
-  Batch 04-C-1 已交付；Batch 04-C-1.1 已交付，等待用户界面与交互验收。
-- 04-B 门禁：`uv run pytest -q` → 652 passed；Ruff 200 files；mypy 123 files；
-  Alembic/checkpoint/uv lock 均通过；03-A/B/C/D、04-A、04-B 真实验收全部通过。
-- 04-B 关键语义：仅 Run 级 SSE；PostgreSQL 为唯一可靠事件源；Run 级持久化序号 +
-  `Last-Event-ID`；公开事件白名单；每用户 5 条连接；`server_shutdown`/`token_expired`
-  注释；损坏公开事件安全通知且损坏终态不伪造成功。
-- 04-C-1 门禁：`npm ci` 431 packages；Vitest **54 passed**；Playwright **5 passed**；
-  type-check/lint/format/build 通过；生产 bundle 无 Element Plus/Mock；后端
-  `uv run pytest -q` **652 passed**；`uv lock --check` 102 packages；无新增 Migration。
-- 04-C-1 范围：Element Plus → Tailwind/shadcn-vue；App/DefaultLayout、Home、TaskList；
-  浅色/深色/跟随系统主题；Token 仅内存；真实 API；中文界面；真实后端截图。
-- 04-C-1.1 门禁：type-check/lint/format:check 通过；Vitest **85 passed**（14 files）；
-  Playwright **15 passed**；build 通过；生产 bundle 无 Mock/Element Plus；
-  `git status --short -- backend` 为空；后端生产代码、依赖与 Migration 未修改。
-- 04-C-1.1 状态语义（后续批次必须沿用）：
-  - KPI 使用“未完成任务”= pending + running + waiting_approval 三个互斥 total 之和；
-    任一状态请求失败显示 “—”，不填 0；“待审批”为审批请求计数，独立展示，不相加。
-  - 执行流程由 Task/Run/Step/ToolCall 派生；pending 只表示“等待调度”，不得显示
-    执行中或高亮节点；无可靠阶段证据时只提示“Agent 正在执行”，不虚构当前节点。
-  - `Task.completed_at` 在后端所有终态（completed/failed/cancelled）都会写入；
-    前端统一列名“结束时间”，pending/running 显示 `—`，不得用 `created_at` 冒充。
-  - 基础服务健康（`/health/ready`）与 Agent Runtime 分区展示；后端未公开 Runtime
-    状态，前端显示“未提供”，不得由配置推断；Checkpoint disabled 不等于系统故障。
-  - 工具调用空态必须区分未创建任务、待调度、执行中无调用、终态无记录、加载与失败；
-    请求失败不得显示为“没有调用记录”。
-- 下一阶段：Batch 04-C-2 **尚未开始**；TaskDetail、SSE 客户端、审批页面等必须等待
-  用户验收 04-C-1.1 后的明确指令。
+  Batch 04-C-1、04-C-1.1 已验收并提交；Batch 04-C-2 已交付，真实 Qwen 验收结果已通过
+  报告审查，等待用户人工视觉验收与手动归档。
+- 04-C-2 门禁：`npm ci` 440 packages；type-check/lint/format:check 通过；
+  Vitest **24 files / 148 passed**；Playwright **27 passed**（主套件 26 + 真实 Runtime 1）；
+  build 通过；生产 bundle 无 Element Plus/Mock；后端 `uv run pytest -q` **652 passed**、
+  Ruff 200 files、mypy 123 files、`uv lock --check` 102 packages、
+  Alembic head `0003_runtime_domain`；`git status --short -- backend` 为空。
+- 04-C-2 范围：TaskDetail（`/tasks/:taskId`、`/tasks/:taskId/runs/:runId`）、Run 历史切换、
+  多计划版本执行步骤、工具输入/输出与重试、Run 级 Token Usage、最终回答安全渲染、
+  执行日志任务选择页、登录页视觉完善。仅 REST 历史视图；无 SSE、无审批决策、
+  无后端生产代码/Migration/Python 依赖变更。
+- 04-C-2 关键语义（后续批次必须沿用）：
+  - 最新 Run = 最大 `run_number`，不是列表第一项；用户选中的历史 Run 不被轮询切回；
+    URL 中的 Run 必须校验 `RunDetail.task_id === Task.id`。
+  - 任务/Run 切换与卸载必须用 `AbortController` 取消旧请求，并以代际计数拒绝迟到响应。
+  - 工具结果只按 `tool_call_id` + `attempt_number` 关联；不按工具名猜测；分页显式
+    显示“已加载 X / Y”，不宣称第一页是完整历史。
+  - Token 仅展示选中 Run 的 `token_usage`；`null` 显示未知、真实 0 保留 0；
+    不使用 `Task.total_tokens`，不估算费用。
+  - 最终回答仅来自 completed 任务的 `final_answer`；`markdown-it` 使用 `html:false`、
+    链接白名单、图片不加载，`v-html` 只接收 `lib/markdown.ts` 的输出。
+  - 执行日志是 REST 历史视图，不是 SSE 实时事件流；审批记录无任务过滤，不伪造关联。
+- 04-C-2 FakeProvider 执行验收：独立 8001 后端启用真实 FastAPI + PostgreSQL + Runtime +
+  Checkpoint + calculator，仅用确定性 FakeProvider 替代外部模型；真实任务执行至
+  completed，工具输出 5187，Run/Step/ToolCall/ToolResult/Token/最终回答持久化，
+  由 5174 前端通过 REST 展示；未调用千问。该验收 Token 为 **240 / 60 / 300**，
+  不得与真实 Qwen 验收的 Token 混用。
+- 04-C-2 真实 Qwen 全链路验收（2026-11-29，已通过报告审查）：
+  - 本地 `.env` 启用：`TASKFORGE_RUNTIME_ENABLED=true`、
+    `TASKFORGE_RECOVERY_ENABLED=true`；仅本地未跟踪文件，生产/仓库默认仍为 false。
+  - 启动门禁：Runtime 开关、`TASKFORGE_CHECKPOINT_ENABLED` + 四张 checkpoint 表、
+    Provider ready（`openai_compatible` Adapter 已注册，Base URL / Chat Path / Model /
+    Tool Calling 已配置，API Key 非空）；任一不满足则 fail-closed，不得绕过。
+  - Windows 正式启动：`cd backend && uv run python -m app.run`（Selector 事件循环）；
+    必须在 `backend/` 目录启动才能加载 `backend/.env`。
+  - 真实模型：`qwen3.7-plus`；模型调用 **2** 次、工具调用 **1** 次、输入 Token **2130**、
+    输出 Token **679**、总 Token **2809**、calculator 结果 **5187**。
+  - 持久化：Task `b785d025-e936-4985-9040-c41a5db10e2d` completed；Run
+    `c9292a00-1d02-4f0f-b123-d60a7fa0c711` completed、`lease_generation=1`；2 条
+    ExecutionStep；1 条 ToolCall（calculator）；1 条 ToolResult（succeeded）。
+  - 真实浏览器验收：任务详情展示已完成、calculator、5187、步骤名称、Run Token 2809、
+    最终回答；`pageerror`/`console.error` 均为 0；截图
+    `docs/screenshots/04-c-2/real-qwen-execution-light.png`。
+  - 旧 pending Task `e760001c…` / Run `4f540803…` 在启用前通过应用层
+    `TaskService.cancel()` 取消（非公开 Cancel API），避免二次真实执行。
+  - 已知限制：真实 `final_answer` 仍为结构化 JSON 文本，前端按安全文本渲染；
+    本轮不修改，需后续批次单独决策。
+  - `backend/.env` 受 Git 忽略且未暂存；未读取/输出 API Key 值。
+- 下一阶段：Batch 04-C-3（Run 级 SSE 客户端与审批批准/拒绝交互）**尚未开始**，
+  必须等待用户验收 04-C-2 后的明确指令。
 - 独立未关闭安全事件：历史 Qwen API Key 会话暴露事件继续未关闭，不得宣称已轮换或已关闭。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

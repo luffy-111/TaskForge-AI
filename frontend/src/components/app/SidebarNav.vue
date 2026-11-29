@@ -96,7 +96,7 @@ async function onLogout(): Promise<void> {
       </div>
       <p class="mt-3 flex items-center gap-1.5 px-1 text-[10px] text-muted-foreground">
         <Sparkles class="h-3 w-3" aria-hidden="true" />
-        04-C-1 批次 · 界面预览
+        04-C-2 批次 · 界面预览
       </p>
     </div>
   </div>

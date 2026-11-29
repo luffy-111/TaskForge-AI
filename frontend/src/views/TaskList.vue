@@ -8,7 +8,7 @@ import TaskCreateDialog from '@/components/app/TaskCreateDialog.vue'
 import EmptyState from '@/components/app/EmptyState.vue'
 import ErrorState from '@/components/app/ErrorState.vue'
 import AppPagination from '@/components/app/AppPagination.vue'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { NativeSelect, type SelectOption } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -94,7 +94,7 @@ function onCreated(): void {
     <PageHeader
       eyebrow="任务队列"
       title="任务管理"
-      description="按状态筛选任务、创建新任务并取消仍在进行中的执行。详情页将在后续批次开放。"
+      description="按状态筛选任务、创建新任务并取消仍在进行中的执行。点击任务或“查看详情”可查看运行记录与执行步骤。"
     >
       <template #actions>
         <Button variant="outline" :disabled="manualRefreshing || store.loading" @click="refresh">
@@ -233,12 +233,13 @@ function onCreated(): void {
                     class="transition-colors hover:bg-muted/30"
                   >
                     <td class="px-5 py-4">
-                      <p
-                        class="line-clamp-2 max-w-xl font-medium leading-snug"
+                      <RouterLink
+                        :to="{ name: 'task-detail', params: { taskId: task.id } }"
+                        class="line-clamp-2 max-w-xl font-medium leading-snug hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         :title="task.objective"
                       >
                         {{ task.objective }}
-                      </p>
+                      </RouterLink>
                       <p class="mt-1 font-mono text-[10px] text-muted-foreground">
                         #{{ task.id.slice(0, 8) }}
                       </p>
@@ -257,18 +258,25 @@ function onCreated(): void {
                       {{ formatDateTime(task.completed_at) }}
                     </td>
                     <td class="px-5 py-4 text-right">
-                      <Button
-                        v-if="canCancel(task)"
-                        variant="ghost"
-                        size="sm"
-                        class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                        :disabled="store.cancellingId === task.id"
-                        @click="askCancel(task)"
-                      >
-                        <XCircle class="h-3.5 w-3.5" aria-hidden="true" />
-                        取消
-                      </Button>
-                      <span v-else class="text-[11px] text-muted-foreground">详情待开放</span>
+                      <div class="flex flex-wrap items-center justify-end gap-1">
+                        <RouterLink
+                          :to="{ name: 'task-detail', params: { taskId: task.id } }"
+                          :class="buttonVariants({ variant: 'ghost', size: 'sm' })"
+                        >
+                          查看详情
+                        </RouterLink>
+                        <Button
+                          v-if="canCancel(task)"
+                          variant="ghost"
+                          size="sm"
+                          class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          :disabled="store.cancellingId === task.id"
+                          @click="askCancel(task)"
+                        >
+                          <XCircle class="h-3.5 w-3.5" aria-hidden="true" />
+                          取消
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
@@ -279,26 +287,37 @@ function onCreated(): void {
             <ul class="divide-y md:hidden">
               <li v-for="task in store.items" :key="task.id" class="space-y-3 p-4">
                 <div class="flex items-start justify-between gap-2">
-                  <p class="line-clamp-3 min-w-0 flex-1 text-sm font-medium leading-snug">
+                  <RouterLink
+                    :to="{ name: 'task-detail', params: { taskId: task.id } }"
+                    class="line-clamp-3 min-w-0 flex-1 text-sm font-medium leading-snug hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     {{ task.objective }}
-                  </p>
+                  </RouterLink>
                   <StatusBadge :status="task.status" kind="task" class="shrink-0" />
                 </div>
                 <div class="flex items-center justify-between text-[11px] text-muted-foreground">
                   <span class="font-mono">#{{ task.id.slice(0, 8) }}</span>
                   <span>{{ formatDateTime(task.created_at) }}</span>
                 </div>
-                <Button
-                  v-if="canCancel(task)"
-                  variant="outline"
-                  size="sm"
-                  class="w-full text-destructive"
-                  :disabled="store.cancellingId === task.id"
-                  @click="askCancel(task)"
-                >
-                  <XCircle class="h-3.5 w-3.5" aria-hidden="true" />
-                  取消任务
-                </Button>
+                <div class="flex flex-wrap gap-2">
+                  <RouterLink
+                    :to="{ name: 'task-detail', params: { taskId: task.id } }"
+                    :class="[buttonVariants({ variant: 'outline', size: 'sm' }), 'flex-1']"
+                  >
+                    查看详情
+                  </RouterLink>
+                  <Button
+                    v-if="canCancel(task)"
+                    variant="outline"
+                    size="sm"
+                    class="flex-1 text-destructive"
+                    :disabled="store.cancellingId === task.id"
+                    @click="askCancel(task)"
+                  >
+                    <XCircle class="h-3.5 w-3.5" aria-hidden="true" />
+                    取消任务
+                  </Button>
+                </div>
               </li>
             </ul>
 

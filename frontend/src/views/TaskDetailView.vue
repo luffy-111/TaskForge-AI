@@ -1,0 +1,393 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
+import {
+  ArrowLeft,
+  CalendarClock,
+  CircleAlert,
+  FileQuestion,
+  FolderOpen,
+  RefreshCw,
+  ShieldAlert,
+  XCircle,
+} from 'lucide-vue-next'
+import { toast } from 'vue-sonner'
+import PageHeader from '@/components/app/PageHeader.vue'
+import StatusBadge from '@/components/app/StatusBadge.vue'
+import EmptyState from '@/components/app/EmptyState.vue'
+import ErrorState from '@/components/app/ErrorState.vue'
+import RunHistory from '@/components/app/RunHistory.vue'
+import RunSummary from '@/components/app/RunSummary.vue'
+import TokenUsageCard from '@/components/app/TokenUsageCard.vue'
+import ExecutionTimeline from '@/components/app/ExecutionTimeline.vue'
+import ToolCallsPanel from '@/components/app/ToolCallsPanel.vue'
+import FinalAnswerCard from '@/components/app/FinalAnswerCard.vue'
+import { Button, buttonVariants } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Dialog } from '@/components/ui/dialog'
+import { Skeleton } from '@/components/ui/skeleton'
+import { useTaskDetailStore } from '@/stores/taskDetail'
+import { formatDateTime } from '@/lib/format'
+
+const route = useRoute()
+const router = useRouter()
+const store = useTaskDetailStore()
+
+const cancelOpen = ref(false)
+const cancelError = ref<string | null>(null)
+let disposed = false
+
+const taskId = computed(() => String(route.params.taskId ?? ''))
+const routeRunId = computed(() =>
+  typeof route.params.runId === 'string' && route.params.runId ? route.params.runId : null,
+)
+
+async function load(): Promise<void> {
+  if (!taskId.value) {
+    return
+  }
+  await store.openTask(taskId.value, routeRunId.value)
+  if (!disposed) {
+    store.startPolling(taskId.value)
+  }
+}
+
+function selectRun(runId: string): void {
+  if (runId === routeRunId.value) {
+    return
+  }
+  void router.replace({
+    name: 'task-run',
+    params: { taskId: taskId.value, runId },
+  })
+}
+
+function askCancel(): void {
+  cancelError.value = null
+  cancelOpen.value = true
+}
+
+async function confirmCancel(): Promise<void> {
+  cancelError.value = null
+  const result = await store.cancelTask()
+  if (result.ok) {
+    toast.success(result.message)
+    cancelOpen.value = false
+  } else {
+    cancelError.value = result.message
+  }
+}
+
+async function onRefresh(): Promise<void> {
+  await store.refresh()
+}
+
+onMounted(() => {
+  void load()
+})
+
+onUnmounted(() => {
+  disposed = true
+  store.stopPolling()
+  // 使卸载后仍在途的请求失效，避免旧任务/旧 Run 的响应写回 Store。
+  store.reset()
+})
+
+watch(taskId, () => {
+  void load()
+})
+
+watch(routeRunId, (value) => {
+  if (value && value !== store.selectedRunId) {
+    void store.selectRun(value)
+  }
+})
+</script>
+
+<template>
+  <div class="space-y-6" data-task-detail>
+    <PageHeader
+      eyebrow="任务详情"
+      title="任务详情"
+      description="查看任务目标、运行历史与 Agent 的真实执行记录。"
+    >
+      <template #actions>
+        <RouterLink
+          to="/tasks"
+          :class="buttonVariants({ variant: 'outline' })"
+          aria-label="返回任务列表"
+        >
+          <ArrowLeft class="h-4 w-4" aria-hidden="true" />
+          返回任务列表
+        </RouterLink>
+        <Button
+          variant="outline"
+          :disabled="store.refreshing || store.taskLoading"
+          @click="onRefresh"
+        >
+          <RefreshCw
+            :class="['h-4 w-4', store.refreshing ? 'animate-spin' : '']"
+            aria-hidden="true"
+          />
+          刷新
+        </Button>
+        <Button
+          v-if="store.canCancel"
+          variant="destructive"
+          :disabled="store.cancelling"
+          @click="askCancel"
+        >
+          <XCircle class="h-4 w-4" aria-hidden="true" />
+          取消任务
+        </Button>
+      </template>
+    </PageHeader>
+
+    <div
+      v-if="store.taskLoading && !store.task"
+      class="grid gap-4 xl:grid-cols-[35fr_65fr]"
+      aria-busy="true"
+    >
+      <div class="space-y-4">
+        <Skeleton class="h-48" />
+        <Skeleton class="h-64" />
+      </div>
+      <div class="space-y-4">
+        <Skeleton class="h-40" />
+        <Skeleton class="h-72" />
+      </div>
+    </div>
+
+    <EmptyState
+      v-else-if="store.taskNotFound || (store.taskError && !store.task)"
+      :icon="FileQuestion"
+      :title="store.taskNotFound ? '任务不存在或无权访问' : '任务详情加载失败'"
+      :description="
+        store.taskNotFound
+          ? '任务 ID 非法、任务不存在，或当前账户无权访问该任务。'
+          : (store.taskError ?? '请稍后重试。')
+      "
+    >
+      <template #action>
+        <div class="flex flex-wrap justify-center gap-2">
+          <Button variant="outline" @click="load">重试</Button>
+          <RouterLink to="/tasks" :class="buttonVariants({ variant: 'default' })">
+            返回任务列表
+          </RouterLink>
+        </div>
+      </template>
+    </EmptyState>
+
+    <template v-else-if="store.task">
+      <div class="grid gap-4 xl:grid-cols-[minmax(0,35fr)_minmax(0,65fr)]">
+        <div class="space-y-4">
+          <Card>
+            <CardHeader
+              class="flex flex-row items-start justify-between gap-3 space-y-0 border-b bg-muted/30"
+            >
+              <CardTitle class="text-sm">任务信息</CardTitle>
+              <StatusBadge :status="store.task.status" kind="task" />
+            </CardHeader>
+            <CardContent class="space-y-4 pt-4">
+              <div>
+                <p
+                  class="text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground"
+                >
+                  任务目标
+                </p>
+                <p
+                  class="mt-1 whitespace-pre-wrap break-words text-sm font-medium leading-relaxed"
+                  data-task-objective
+                >
+                  {{ store.task.objective }}
+                </p>
+              </div>
+
+              <dl class="grid gap-2 text-[11px] sm:grid-cols-2 xl:grid-cols-1">
+                <div
+                  class="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2"
+                >
+                  <dt class="shrink-0 text-muted-foreground">任务 ID</dt>
+                  <dd
+                    class="max-w-[65%] break-all text-right font-mono text-[10px]"
+                    :title="store.task.id"
+                  >
+                    {{ store.task.id }}
+                  </dd>
+                </div>
+                <div
+                  class="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2"
+                >
+                  <dt class="text-muted-foreground">创建时间</dt>
+                  <dd class="tabular-nums">{{ formatDateTime(store.task.created_at) }}</dd>
+                </div>
+                <div
+                  class="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2"
+                >
+                  <dt class="text-muted-foreground">开始时间</dt>
+                  <dd class="tabular-nums">{{ formatDateTime(store.task.started_at) }}</dd>
+                </div>
+                <div
+                  class="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2"
+                >
+                  <dt class="text-muted-foreground">结束时间</dt>
+                  <dd class="tabular-nums">{{ formatDateTime(store.task.completed_at) }}</dd>
+                </div>
+              </dl>
+
+              <p class="flex items-start gap-1.5 text-[10px] leading-relaxed text-muted-foreground">
+                <CalendarClock class="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                结束时间为后端终态时间；仅凭创建时间不推算执行耗时。
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card v-if="store.waitingApproval">
+            <CardContent class="flex items-start gap-3 pt-5">
+              <div
+                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-warning/10 text-amber-700 dark:text-amber-300"
+              >
+                <ShieldAlert class="h-4 w-4" aria-hidden="true" />
+              </div>
+              <div class="min-w-0 space-y-1">
+                <p class="text-sm font-medium">等待人工审批</p>
+                <p class="text-[11px] leading-relaxed text-muted-foreground">
+                  Agent
+                  已暂停，审批通过后才会继续。审批请求列表没有任务过滤参数，本页不声称关联具体审批记录；批准与拒绝操作将在后续批次提供。
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader class="border-b bg-muted/30">
+              <CardTitle class="flex items-center gap-2 text-sm">
+                <FolderOpen class="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                上下文文件
+              </CardTitle>
+            </CardHeader>
+            <CardContent class="pt-4">
+              <p
+                class="rounded-lg border border-dashed px-3 py-3 text-[11px] leading-relaxed text-muted-foreground"
+              >
+                暂未开放：当前后端没有附件查询或上传 API，本批次不展示任何虚构文件。
+              </p>
+            </CardContent>
+          </Card>
+
+          <RunHistory
+            :runs="store.runs"
+            :selected-run-id="store.selectedRunId"
+            :total="store.runsTotal"
+            :loading="store.runsLoading"
+            :error="store.runsError"
+            :truncated="store.runsTruncated"
+            @select="selectRun"
+            @retry="onRefresh"
+          />
+        </div>
+
+        <div class="space-y-4">
+          <div
+            v-if="store.taskError"
+            class="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+            role="status"
+          >
+            <CircleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {{ store.taskError }}
+          </div>
+
+          <p
+            v-if="store.lastUpdated"
+            class="text-right text-[10px] text-muted-foreground"
+            data-last-updated
+          >
+            {{
+              store.isTerminal
+                ? '任务已进入终态，已停止自动刷新'
+                : '每 5 秒刷新一次，页面隐藏时暂停'
+            }}
+          </p>
+
+          <RunSummary
+            :run="store.run"
+            :loading="store.runLoading"
+            :error="store.runError"
+            @retry="onRefresh"
+          />
+
+          <TokenUsageCard
+            :usage="store.run?.token_usage ?? null"
+            :run-number="store.run?.run_number ?? null"
+          />
+
+          <FinalAnswerCard :task="store.task" />
+
+          <ExecutionTimeline
+            :steps="store.steps"
+            :total="store.stepsTotal"
+            :run="store.run"
+            :loading="store.stepsLoading"
+            :error="store.stepsError"
+            :has-more="store.stepsHasMore"
+            @retry="onRefresh"
+            @load-more="store.loadMoreSteps"
+          />
+
+          <ToolCallsPanel
+            :calls="store.toolCalls"
+            :results="store.toolResults"
+            :calls-total="store.callsTotal"
+            :results-total="store.resultsTotal"
+            :loading="store.callsLoading || store.resultsLoading"
+            :error="store.callsError"
+            :results-error="store.resultsError"
+            :has-more-calls="store.callsHasMore"
+            :has-more-results="store.resultsHasMore"
+            @retry="onRefresh"
+            @load-more-calls="store.loadMoreCalls"
+            @load-more-results="store.loadMoreResults"
+          />
+        </div>
+      </div>
+
+      <p class="text-[11px] leading-relaxed text-muted-foreground">
+        本页是 REST 历史视图，不是 SSE
+        实时事件流；执行步骤与工具记录只覆盖已加载分页，页面会明确标注加载数量。
+      </p>
+    </template>
+
+    <ErrorState v-else-if="store.taskError" :description="store.taskError" @retry="load" />
+
+    <Dialog
+      :open="cancelOpen"
+      title="取消任务"
+      description="取消后任务进入已取消终态；历史执行记录仍可查看，外部工具副作用不会被回滚。"
+      size="sm"
+      @update:open="cancelOpen = $event"
+    >
+      <div class="space-y-4">
+        <div class="rounded-lg bg-muted/60 px-3 py-2">
+          <p class="line-clamp-3 text-xs leading-relaxed" :title="store.task?.objective">
+            {{ store.task?.objective }}
+          </p>
+        </div>
+        <div
+          v-if="cancelError"
+          class="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          role="alert"
+        >
+          {{ cancelError }}
+        </div>
+        <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="ghost" :disabled="store.cancelling" @click="cancelOpen = false"
+            >返回</Button
+          >
+          <Button variant="destructive" :loading="store.cancelling" @click="confirmCancel">
+            确认取消
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  </div>
+</template>

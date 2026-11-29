@@ -89,9 +89,14 @@ const tasks: MockTask[] = [
   },
 ]
 
+const RUN_RUNNING = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const RUN_WAITING = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+const RUN_COMPLETED = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+const RUN_FAILED = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+
 const runs = [
   {
-    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    id: RUN_RUNNING,
     task_id: tasks[0]!.id,
     run_number: 1,
     status: 'running',
@@ -102,7 +107,7 @@ const runs = [
     token_usage: { prompt_tokens: 820, completion_tokens: 410, total_tokens: 1230 },
   },
   {
-    id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    id: RUN_WAITING,
     task_id: tasks[1]!.id,
     run_number: 1,
     status: 'waiting_approval',
@@ -112,15 +117,38 @@ const runs = [
     completed_at: null,
     token_usage: { prompt_tokens: 640, completion_tokens: 220, total_tokens: 860 },
   },
+  {
+    id: RUN_COMPLETED,
+    task_id: tasks[2]!.id,
+    run_number: 1,
+    status: 'completed',
+    retry_count: 0,
+    replan_count: 1,
+    started_at: iso(180),
+    completed_at: iso(164),
+    token_usage: { prompt_tokens: 120, completion_tokens: 30, total_tokens: 150 },
+  },
+  {
+    id: RUN_FAILED,
+    task_id: tasks[3]!.id,
+    run_number: 1,
+    status: 'failed',
+    retry_count: 1,
+    replan_count: 0,
+    started_at: iso(320),
+    completed_at: iso(301),
+    token_usage: null,
+  },
 ]
 
 const steps = [
   {
     id: 'step-1',
+    run_id: RUN_RUNNING,
     logical_id: 'logical-1',
     plan_version: 1,
-    step_index: 1,
-    step_type: 'plan',
+    step_index: 0,
+    step_type: 'reasoning',
     name: '拆解任务目标',
     description: '生成执行计划',
     status: 'completed',
@@ -131,46 +159,210 @@ const steps = [
   },
   {
     id: 'step-2',
+    run_id: RUN_RUNNING,
     logical_id: 'logical-2',
     plan_version: 1,
-    step_index: 2,
+    step_index: 1,
     step_type: 'tool',
     name: '检索行业动态',
-    description: '调用搜索工具',
+    description: '调用 calculator 工具',
     status: 'running',
     attempt_count: 1,
     error_message: null,
     started_at: iso(2),
     completed_at: null,
   },
+  {
+    id: 'step-3',
+    run_id: RUN_WAITING,
+    logical_id: 'logical-3',
+    plan_version: 1,
+    step_index: 0,
+    step_type: 'reasoning',
+    name: '评估高风险操作',
+    description: '等待人工审批后继续',
+    status: 'completed',
+    attempt_count: 1,
+    error_message: null,
+    started_at: iso(30),
+    completed_at: iso(29),
+  },
+  {
+    id: 'step-4',
+    run_id: RUN_COMPLETED,
+    logical_id: 'calc_v1',
+    plan_version: 1,
+    step_index: 0,
+    step_type: 'tool',
+    name: '计算表达式（计划 v1）',
+    description: '首次计划中的计算步骤',
+    status: 'completed',
+    attempt_count: 1,
+    error_message: null,
+    started_at: iso(178),
+    completed_at: iso(176),
+  },
+  {
+    id: 'step-5',
+    run_id: RUN_COMPLETED,
+    logical_id: 'calc_v2',
+    plan_version: 2,
+    step_index: 0,
+    step_type: 'tool',
+    name: '重新规划后的计算步骤',
+    description: '重规划版本保留历史步骤',
+    status: 'completed',
+    attempt_count: 1,
+    error_message: null,
+    started_at: iso(170),
+    completed_at: iso(168),
+  },
+  {
+    id: 'step-6',
+    run_id: RUN_FAILED,
+    logical_id: 'logical-6',
+    plan_version: 1,
+    step_index: 0,
+    step_type: 'tool',
+    name: '执行失败的工具步骤',
+    description: '用于预览失败状态',
+    status: 'failed',
+    attempt_count: 2,
+    error_message: '工具执行超时',
+    started_at: iso(319),
+    completed_at: iso(311),
+  },
 ]
 
 const toolCalls = [
   {
     id: 'call-1',
-    tool_name: 'web_search',
+    run_id: RUN_RUNNING,
+    tool_name: 'calculator',
     tool_version: '1.0.0',
     logical_call_id: 'logical-call-1',
     status: 'completed',
     risk_level: 'low',
     requires_approval: false,
     retry_count: 0,
-    input: { query: 'AI Agent 行业动态 本周' },
+    input: { expression: '(128 * 36) + 579' },
     started_at: iso(2),
     completed_at: iso(1),
   },
   {
     id: 'call-2',
-    tool_name: 'write_file',
+    run_id: RUN_RUNNING,
+    tool_name: 'calculator',
     tool_version: '1.0.0',
     logical_call_id: 'logical-call-2',
     status: 'running',
+    risk_level: 'low',
+    requires_approval: false,
+    retry_count: 0,
+    input: { expression: '2592 + 579' },
+    started_at: iso(1),
+    completed_at: null,
+  },
+  {
+    id: 'call-3',
+    run_id: RUN_WAITING,
+    tool_name: 'calculator',
+    tool_version: '1.0.0',
+    logical_call_id: 'logical-call-3',
+    status: 'pending',
     risk_level: 'high',
     requires_approval: true,
     retry_count: 0,
-    input: { path: '/workspace/summary.md' },
-    started_at: iso(1),
+    input: { expression: '1+1' },
+    started_at: null,
     completed_at: null,
+  },
+  {
+    id: 'call-4',
+    run_id: RUN_COMPLETED,
+    tool_name: 'calculator',
+    tool_version: '1.0.0',
+    logical_call_id: 'logical-call-4',
+    status: 'completed',
+    risk_level: 'low',
+    requires_approval: false,
+    retry_count: 1,
+    input: { expression: '(128 * 36) + 579' },
+    started_at: iso(178),
+    completed_at: iso(176),
+  },
+  {
+    id: 'call-5',
+    run_id: RUN_FAILED,
+    tool_name: 'calculator',
+    tool_version: '1.0.0',
+    logical_call_id: 'logical-call-5',
+    status: 'failed',
+    risk_level: 'low',
+    requires_approval: false,
+    retry_count: 1,
+    input: { expression: '1/0' },
+    started_at: iso(319),
+    completed_at: iso(311),
+  },
+]
+
+const toolResults = [
+  {
+    id: 'result-1',
+    tool_call_id: 'call-1',
+    attempt_number: 1,
+    outcome: 'succeeded',
+    output: {
+      expression: '(128 * 36) + 579',
+      value: 5187,
+      value_type: 'int',
+      display: '5187',
+      precision: 'exact_integer',
+    },
+    error_type: null,
+    error_message: null,
+    execution_time_ms: 4,
+    created_at: iso(1),
+  },
+  {
+    id: 'result-2',
+    tool_call_id: 'call-4',
+    attempt_number: 1,
+    outcome: 'failed',
+    output: null,
+    error_type: 'tool_timeout',
+    error_message: '第 1 次尝试超时',
+    execution_time_ms: 60000,
+    created_at: iso(177),
+  },
+  {
+    id: 'result-4',
+    tool_call_id: 'call-4',
+    attempt_number: 2,
+    outcome: 'succeeded',
+    output: {
+      expression: '(128 * 36) + 579',
+      value: 5187,
+      value_type: 'int',
+      display: '5187',
+      precision: 'exact_integer',
+    },
+    error_type: null,
+    error_message: null,
+    execution_time_ms: 5,
+    created_at: iso(176),
+  },
+  {
+    id: 'result-3',
+    tool_call_id: 'call-5',
+    attempt_number: 1,
+    outcome: 'failed',
+    output: null,
+    error_type: 'tool_timeout',
+    error_message: '工具执行超时',
+    execution_time_ms: 60000,
+    created_at: iso(311),
   },
 ]
 
@@ -335,10 +527,13 @@ export function devMockPlugin(): Plugin {
             200,
             envelope({
               ...task,
-              final_answer: null,
+              final_answer:
+                task.status === 'completed'
+                  ? '# 最终回答\\n\\n预览任务的确定性最终回答：**5187**。\\n\\n```json\\n{"value": 5187}\\n```'
+                  : null,
               total_cost: null,
               cost_status: 'unknown',
-              started_at: task.created_at,
+              started_at: task.status === 'pending' ? null : task.created_at,
             }),
           )
           return
@@ -381,12 +576,28 @@ export function devMockPlugin(): Plugin {
         }
         const stepsMatch = path.match(/^\/api\/v1\/runs\/([^/]+)\/steps$/)
         if (stepsMatch && method === 'GET') {
-          send(res, 200, envelope(paginate(steps, page, pageSize)))
+          const items = steps.filter((step) => step.run_id === stepsMatch[1])
+          send(res, 200, envelope(paginate(items, page, pageSize)))
           return
         }
         const toolCallsMatch = path.match(/^\/api\/v1\/runs\/([^/]+)\/tool-calls$/)
         if (toolCallsMatch && method === 'GET') {
-          send(res, 200, envelope(paginate(toolCalls, page, pageSize)))
+          const items = toolCalls.filter((call) => call.run_id === toolCallsMatch[1])
+          send(res, 200, envelope(paginate(items, page, pageSize)))
+          return
+        }
+        const toolResultsMatch = path.match(/^\/api\/v1\/runs\/([^/]+)\/tool-results$/)
+        if (toolResultsMatch && method === 'GET') {
+          const callIds = new Set(
+            toolCalls.filter((call) => call.run_id === toolResultsMatch[1]).map((call) => call.id),
+          )
+          const toolCallId = url.searchParams.get('tool_call_id')
+          const items = toolResults.filter(
+            (result) =>
+              callIds.has(result.tool_call_id) &&
+              (toolCallId === null || result.tool_call_id === toolCallId),
+          )
+          send(res, 200, envelope(paginate(items, page, pageSize)))
           return
         }
 

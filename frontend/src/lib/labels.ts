@@ -50,8 +50,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     label: '执行日志',
     to: '/logs',
     icon: ScrollText,
-    available: false,
-    hint: '即将开放',
+    available: true,
   },
 ] as const
 

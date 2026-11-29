@@ -67,30 +67,32 @@ function shortId(id: string): string {
       </EmptyState>
 
       <ul v-else class="divide-y">
-        <li
-          v-for="task in tasks"
-          :key="task.id"
-          class="flex flex-wrap items-center gap-x-3 gap-y-2 py-3 first:pt-0 last:pb-0"
-        >
-          <div
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
+        <li v-for="task in tasks" :key="task.id">
+          <RouterLink
+            :to="{ name: 'task-detail', params: { taskId: task.id } }"
+            class="flex flex-wrap items-center gap-x-3 gap-y-2 py-3 transition-colors first:pt-0 last:pb-0 hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            :aria-label="`查看任务详情：${task.objective}`"
           >
-            <ListTodo class="h-4 w-4" aria-hidden="true" />
-          </div>
-          <div class="min-w-0 flex-1">
-            <p
-              class="line-clamp-2 text-sm font-medium leading-snug sm:line-clamp-1"
-              :title="task.objective"
+            <div
+              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground"
             >
-              {{ task.objective }}
-            </p>
-            <p class="mt-0.5 text-[11px] text-muted-foreground">
-              <span class="font-mono">#{{ shortId(task.id) }}</span>
-              <span class="mx-1.5">·</span>
-              {{ formatDateTime(task.created_at) }}
-            </p>
-          </div>
-          <StatusBadge :status="task.status" kind="task" class="shrink-0" />
+              <ListTodo class="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div class="min-w-0 flex-1">
+              <p
+                class="line-clamp-2 text-sm font-medium leading-snug sm:line-clamp-1"
+                :title="task.objective"
+              >
+                {{ task.objective }}
+              </p>
+              <p class="mt-0.5 text-[11px] text-muted-foreground">
+                <span class="font-mono">#{{ shortId(task.id) }}</span>
+                <span class="mx-1.5">·</span>
+                {{ formatDateTime(task.created_at) }}
+              </p>
+            </div>
+            <StatusBadge :status="task.status" kind="task" class="shrink-0" />
+          </RouterLink>
         </li>
       </ul>
     </CardContent>

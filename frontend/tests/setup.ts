@@ -1,6 +1,9 @@
 import { afterEach, vi } from 'vitest'
 import { config } from '@vue/test-utils'
 
+// 让 RouterLink 等组件桩渲染默认插槽，避免导航包裹后业务文本从断言中消失。
+config.global.renderStubDefaultSlot = true
+
 function createMediaQueryList(query: string): MediaQueryList {
   const listeners = new Set<(event: MediaQueryListEvent) => void>()
   return {

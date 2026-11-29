@@ -29,8 +29,10 @@ export const taskApi = {
     )
   },
 
-  get(id: string): Promise<TaskDetail> {
-    return unwrap<TaskDetail>(http.get<ApiEnvelope<TaskDetail>>(`/tasks/${id}`, { silent: true }))
+  get(id: string, signal?: AbortSignal): Promise<TaskDetail> {
+    return unwrap<TaskDetail>(
+      http.get<ApiEnvelope<TaskDetail>>(`/tasks/${id}`, { silent: true, signal }),
+    )
   },
 
   cancel(id: string): Promise<TaskCancelled> {

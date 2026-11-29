@@ -36,6 +36,11 @@ export function isAxiosError(error: unknown): error is AxiosError<ApiErrorBody> 
   return axios.isAxiosError(error)
 }
 
+/** 主动取消（切换 Task/Run、卸载页面）不得展示为业务错误。 */
+export function isCanceled(error: unknown): boolean {
+  return axios.isCancel(error)
+}
+
 export function isNetworkError(error: unknown): boolean {
   return isAxiosError(error) && !error.response
 }

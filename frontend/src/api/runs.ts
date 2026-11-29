@@ -10,17 +10,25 @@ import type {
 } from '@/types/api'
 
 export const runApi = {
-  listForTask(taskId: string, page = 1, pageSize = 20): Promise<PageData<RunListItem>> {
+  listForTask(
+    taskId: string,
+    page = 1,
+    pageSize = 20,
+    signal?: AbortSignal,
+  ): Promise<PageData<RunListItem>> {
     return unwrap<PageData<RunListItem>>(
       http.get<ApiEnvelope<PageData<RunListItem>>>(`/tasks/${taskId}/runs`, {
         params: { page, page_size: pageSize },
         silent: true,
+        signal,
       }),
     )
   },
 
-  get(runId: string): Promise<RunDetail> {
-    return unwrap<RunDetail>(http.get<ApiEnvelope<RunDetail>>(`/runs/${runId}`, { silent: true }))
+  get(runId: string, signal?: AbortSignal): Promise<RunDetail> {
+    return unwrap<RunDetail>(
+      http.get<ApiEnvelope<RunDetail>>(`/runs/${runId}`, { silent: true, signal }),
+    )
   },
 
   listSteps(
@@ -28,6 +36,7 @@ export const runApi = {
     planVersion?: number,
     page = 1,
     pageSize = 100,
+    signal?: AbortSignal,
   ): Promise<PageData<ExecutionStep>> {
     return unwrap<PageData<ExecutionStep>>(
       http.get<ApiEnvelope<PageData<ExecutionStep>>>(`/runs/${runId}/steps`, {
@@ -37,15 +46,22 @@ export const runApi = {
           ...(planVersion ? { plan_version: planVersion } : {}),
         },
         silent: true,
+        signal,
       }),
     )
   },
 
-  listToolCalls(runId: string, page = 1, pageSize = 20): Promise<PageData<ToolCall>> {
+  listToolCalls(
+    runId: string,
+    page = 1,
+    pageSize = 20,
+    signal?: AbortSignal,
+  ): Promise<PageData<ToolCall>> {
     return unwrap<PageData<ToolCall>>(
       http.get<ApiEnvelope<PageData<ToolCall>>>(`/runs/${runId}/tool-calls`, {
         params: { page, page_size: pageSize },
         silent: true,
+        signal,
       }),
     )
   },
@@ -55,6 +71,7 @@ export const runApi = {
     toolCallId?: string,
     page = 1,
     pageSize = 100,
+    signal?: AbortSignal,
   ): Promise<PageData<ToolResult>> {
     return unwrap<PageData<ToolResult>>(
       http.get<ApiEnvelope<PageData<ToolResult>>>(`/runs/${runId}/tool-results`, {
@@ -64,6 +81,7 @@ export const runApi = {
           ...(toolCallId ? { tool_call_id: toolCallId } : {}),
         },
         silent: true,
+        signal,
       }),
     )
   },

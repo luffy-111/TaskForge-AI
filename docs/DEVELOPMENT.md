@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.3.0 |
+| 文档版本 | v1.5.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
+| 修订记录 | v1.5.0（2026-11-29）：补充本地 Runtime 启用方式、Windows 正式启动命令、Runtime/Provider/Checkpoint 启动门禁与真实 Qwen 全链路验收证据（qwen3.7-plus；2 次模型调用 / 1 次工具调用 / Token 2130-679-2809 / calculator 5187）。v1.4.0：Phase 02 Batch 04-C-2 前端规范更新——TaskDetail/执行记录、安全 Markdown、Run 级 Token、真实 Runtime + FakeProvider E2E。v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
 | 适用范围 | TaskForge AI 开发流程、代码规范、测试规范、Git 规范、Claude Code 协作规范 |
 
 ---
@@ -538,11 +538,71 @@ uv run python -m app.agent.checkpoint_cli check   # 只读校验
   - `TASKFORGE_QWEN_TOOL_CALLING=true`
   - `TASKFORGE_QWEN_PARALLEL_TOOL_CALLS=false`
 - 默认 `TASKFORGE_QWEN_ENABLED=false`。本地填写真实
-  `TASKFORGE_QWEN_API_KEY` 后，再将 `TASKFORGE_QWEN_ENABLED=true` 与
-  `TASKFORGE_QWEN_INTEGRATION_TEST_ENABLED=true`，即可执行真实验证。
+  `TASKFORGE_QWEN_API_KEY` 后，再将 `TASKFORGE_QWEN_ENABLED=true` 即可让 Runtime 使用
+  真实模型；`TASKFORGE_QWEN_INTEGRATION_TEST_ENABLED=true` 仅用于显式集成测试，
+  不是 Runtime 启动的必要条件。
 - 真实请求只允许发往上述已确认官方端点；HTTP 客户端默认不跟随重定向，避免凭据
   转发。API Key 只从 `TASKFORGE_QWEN_API_KEY` 读取，不写入日志、异常或数据库。
 - 真实模型验证默认关闭；普通 pytest 不访问外网、不消耗模型余额。
+
+**本地 Runtime 启用（真实 Qwen，2026-11-29 验收通过）**：
+
+Runtime 默认关闭（`TASKFORGE_RUNTIME_ENABLED=false`）。仅在本地 `backend/.env`
+（Git 忽略，不提交）追加：
+
+```dotenv
+TASKFORGE_RUNTIME_ENABLED=true
+TASKFORGE_RECOVERY_ENABLED=true
+```
+
+不得修改 `.env.example`、`config.py` 或部署默认值。`Settings` 的
+`env_file=(".env", "../.env")` 相对工作目录解析，因此必须在 `backend/` 目录启动。
+
+启动门禁（`app/agent/runtime_factory.py` 的 `build_runtime_components`）：
+
+1. `TASKFORGE_RUNTIME_ENABLED=true`；
+2. `TASKFORGE_CHECKPOINT_ENABLED=true`（默认），且 `checkpoints`、`checkpoint_blobs`、
+   `checkpoint_writes`、`checkpoint_migrations` 四张表存在（`checkpoint_cli check`）；
+3. Provider 就绪：`TASKFORGE_QWEN_ENABLED=true`、`openai_compatible` Adapter 已注册、
+   Base URL / Chat Path / Model / Tool Calling 已配置、API Key 非空。
+
+任一条件不满足即 fail-closed：不创建 Coordinator、不启动 Dispatcher、不领取任务。
+`runtime_enabled=false` 时任务仍可创建为 pending，但绝不假装执行。
+
+Windows 正式启动命令（必须使用 `app.run` 设置 Selector 事件循环）：
+
+```powershell
+cd backend
+uv run python -m app.agent.checkpoint_cli check   # 只读校验
+uv run python -m app.run
+```
+
+Linux 生产/开发仍使用：
+
+```bash
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+启动成功判据：日志 `application_started` 中 `runtime_enabled=true`；
+`GET /health/ready` 返回 `postgres: ok`、`redis: ok`、`checkpoint: ok`。
+
+真实全链路验收（2026-11-29，`qwen3.7-plus`）：
+
+- 模型调用 **2** 次、工具调用 **1** 次（calculator）、输入 Token **2130**、
+  输出 Token **679**、总 Token **2809**、计算结果 **5187**。
+- Task / Run / ExecutionStep（2 条）/ ToolCall（1 条）/ ToolResult（1 条）均真实持久化；
+  Run `lease_generation=1` 证明由 Dispatcher 领取，Task 进入 completed。
+- 真实浏览器（Chromium）展示已完成、calculator、5187、步骤、Run Token 2809 与最终回答，
+  `pageerror` / `console.error` 均为 0。
+- 截图：`docs/screenshots/04-c-2/real-qwen-execution-light.png`；完整证据见
+  `docs/PHASE_02_BATCH_04C2_REPORT.md` P-1 节。
+
+> **不得混淆**：真实 Runtime + FakeProvider E2E 的 Token 为 **240 / 60 / 300**；
+> 真实 Qwen 验收为 **2130 / 679 / 2809**。两者是不同 Provider、不同 Run，禁止互相替代。
+
+**最终回答格式（已知限制，暂不修改）**：真实 Runtime 的 `final_answer` 目前是
+`finalize` 节点产出的结构化 JSON 文本（如 `stage: "03-c-verified"`），前端按安全文本
+渲染，不是自然语言散文。该限制已记录，需后续批次单独决策，不在本轮修复。
 
 **工具层约定（Batch 02）**：
 
@@ -866,7 +926,7 @@ async def test_user(db_session: AsyncSession) -> User:
 |---|---|
 | `api/` | 端点与 DTO 解包；不包含页面状态 |
 | `stores/` | Pinia 状态、轮询、并发/乱序保护 |
-| `lib/` | 纯函数：标签、格式、错误、主题、派生阶段、轮询器 |
+| `lib/` | 纯函数：标签、格式、错误、主题、派生阶段、轮询器、Markdown、Run 选择、工具结果关联 |
 | `components/ui/` | 无业务语义的基础组件 |
 | `components/app/` | 业务组件（状态徽章、任务创建、执行流程等） |
 | `views/` | 路由页面，负责组合，不直接拼接 Axios |
@@ -906,7 +966,10 @@ const props = defineProps<{ status: TaskStatus }>()
   `start()` 幂等，不得叠加定时器。
 - 每次请求持有递增序号；只有最新请求可写入状态，防止乱序覆盖。
 - 退出登录/重新登录使用代际计数，丢弃晚到的刷新结果。
-- 轮询周期：Dashboard 15s、TaskList 10s、Health 30s。不得无界高频轮询。
+- 轮询周期：Dashboard 15s、TaskList 10s、TaskDetail 5s、Health 30s。不得无界高频轮询。
+- TaskDetail 在 Task 进入终态后停止自动刷新；手动刷新仍可用。
+- 任务/Run 切换、组件卸载时必须通过 `AbortController` 取消旧请求；代际计数拒绝
+  迟到响应，不得写入新页面状态。
 
 ### 4.5 Axios、认证与重试
 
@@ -949,10 +1012,20 @@ npm run test:e2e
 
 `npm run test:e2e` 会启动：
 
-1. 隔离的 pgserver PostgreSQL + Alembic；
+1. 隔离的 pgserver PostgreSQL + Alembic（主套件，端口 8000）；
 2. 仅用于就绪检查的进程内最小 Redis PING 服务；
-3. Runtime / Qwen / Checkpoint / 限流关闭的 Uvicorn；
-4. Vite dev server。
+3. Runtime / Qwen / Checkpoint / 限流关闭的 Uvicorn（主套件）；
+4. Vite dev server（5173，代理 8000）；
+5. 真实 Runtime + 真实 Checkpoint + 确定性 Provider 的隔离 Uvicorn（8001）；
+6. 第二个 Vite dev server（5174，代理 8001，仅用于真实 Runtime 验收）。
+
+真实 Runtime 套件不调用千问，也不修改生产代码；FakeProvider 只替代外部模型传输，
+Agent 图、工具执行、审计持久化与终局提交均走真实实现。
+
+> 该 8001/5174 套件是 **FakeProvider 验收**（Token 240 / 60 / 300），与 2026-11-29
+> 在本地 8000/5173 执行的 **真实 Qwen 验收**（`qwen3.7-plus`，Token 2130 / 679 / 2809）
+> 是两条独立证据链，禁止混用 Token 或互相替代。真实 Qwen 验收不上传为自动化测试，
+> 由人工按 `docs/PHASE_02_BATCH_04C2_REPORT.md` P-1 节复核。
 
 ### 4.9 SSE 客户端（后续批次）
 
@@ -962,6 +1035,19 @@ npm run test:e2e
 - 必须处理 `retry: 3000`、`: heartbeat`、`: token_expired`、`: server_shutdown`、
   事件 id 缺口与 `event_projection_failed`。
 - 04-C-1 仅保留类型，不建立连接。
+
+### 4.10 任务详情与执行记录（04-C-2）
+
+- 路由：`/tasks/:taskId`、`/tasks/:taskId/runs/:runId`；同一 `TaskDetailView`。
+- Run 列表按 `run_number` 选最新；用户选中的历史 Run 在刷新后保持。
+- URL 中的 Run 必须校验归属；跨任务组合拒绝展示并给出错误。
+- 执行步骤按 `plan_version` 分组，默认展开最新版本，历史版本保留。
+- 工具结果只按 `tool_call_id` 关联；不按工具名或顺序猜测。
+- Token 只展示选中 Run 的公开 `token_usage`；`null` ≠ 0。
+- 最终回答仅来自 `final_answer`；使用 `markdown-it`（`html:false` + 链接白名单 +
+  图片不加载）渲染，`v-html` 只接收该受控输出。
+- 分页区域必须显示“已加载 X / Y”；不得把第一页宣称为完整历史。
+- 本批次是 REST 历史视图，不是 SSE 实时日志；不得宣称实时性。
 
 ## 五、测试规范
 
@@ -1147,13 +1233,18 @@ class TestAgentGraph:
 - 不读取/调用真实千问，不消耗模型余额。
 - 每个测试注册独立用户，不共享业务数据库。
 - 全局 setup/teardown 清理 `tf_e2e_pg_*` 临时集群。
+- 04-C-2 增加真实 Runtime 套件：`runtime_app.py` 在 8001 启用真实 Runtime、
+  Checkpoint 与 calculator，仅替换外部模型传输；`runtime.spec.ts` 轮询真实任务至
+  completed，校验持久化证据并由浏览器展示。禁止用直接改状态或 seed 冒充该验收。
 
 **规范**：
 
 - 使用 role/label 定位，不依赖易碎 CSS class。
 - 认证 Token 不落盘：断言 localStorage 只有 `taskforge.theme`。
 - 关键流程必须覆盖登录校验、主题持久化、任务创建/取消、移动端布局。
-- 截图保存到 `docs/screenshots/04-c-1/`，必须来自真实运行后端。
+- 详情/执行记录必须覆盖历史 Run、多计划版本、工具尝试、Token 与最终回答。
+- 截图保存到 `docs/screenshots/04-c-1/` 与 `docs/screenshots/04-c-2/`，
+  必须来自真实运行后端；fullPage 截图前先回到顶部，避免 fixed 元素错位。
 
 **示例**：
 

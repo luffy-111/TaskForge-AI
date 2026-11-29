@@ -8,6 +8,7 @@ import {
   EyeOff,
   Lock,
   Mail,
+  RefreshCw,
   ShieldCheck,
   User,
   Workflow,
@@ -189,6 +190,7 @@ async function onSubmit(): Promise<void> {
       <div class="w-full max-w-md">
         <div class="mb-8 lg:hidden">
           <AppLogo />
+          <p class="mt-2 text-xs text-muted-foreground">登录后查看任务与 Agent 执行记录。</p>
         </div>
 
         <div class="rounded-2xl border bg-card p-6 shadow-card sm:p-8">
@@ -326,10 +328,28 @@ async function onSubmit(): Promise<void> {
           <p class="mt-5 text-center text-[11px] leading-relaxed text-muted-foreground">
             会话令牌仅保存在当前页面内存中，刷新页面后需重新登录。
           </p>
+
+          <div class="mt-5 grid gap-2 border-t pt-4 sm:grid-cols-3">
+            <div class="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <ShieldCheck
+                class="h-3 w-3 shrink-0 text-success dark:text-emerald-300"
+                aria-hidden="true"
+              />
+              Token 仅存内存
+            </div>
+            <div class="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <RefreshCw class="h-3 w-3 shrink-0 text-info" aria-hidden="true" />
+              单飞刷新
+            </div>
+            <div class="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+              <Lock class="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+              安全站内跳转
+            </div>
+          </div>
         </div>
 
         <p class="mt-6 text-center text-[11px] text-muted-foreground">
-          TaskForge AI · Phase 02 界面预览
+          TaskForge AI · Phase 02 · 自主任务执行 Agent
         </p>
       </div>
     </section>
