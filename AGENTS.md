@@ -142,10 +142,14 @@ git log --oneline -5
   `docs/PHASE_02_BATCH_04C3_ARCH_REVIEW.md`。审查后前端 220 个 Vitest、30 个
   Playwright 全部通过，后端 652 个测试未受影响。
 - 当前阶段：04-D-0-R / 04-D-0-W / 04-D-1-R / 04-D-2-R 已完成；04-D-1-W 已交付并
-  通过归档前专项复核（APPROVED，未 CLOSED）。**04-D-2-W 已交付并通过证据收口
-  （APPROVED，未 CLOSED），等待用户人工验收与手动归档**，尚未进入 04-D-3，
-  不得自行进入。后续顺序：
-  04-D-3 真实 Qwen 最小场景（单独授权）→ 04-D-4 视觉/体验 → 04-D-5 上线准备。
+  通过归档前专项复核（APPROVED，未 CLOSED）；04-D-2-W 已交付并通过证据收口
+  （APPROVED，未 CLOSED），等待用户人工验收与手动归档。04-D-3-R 只读预检已完成
+  （READY，仅限 04-D-3-P；`TOKEN_HARD_CAP_NOT_PROVEN`）。**04-D-3-P 已完成准备并
+  通过 P-FR-01/P-FR-02 最终准入收口（PREPARED），等待用户审查与单独的真实调用授权**；
+  未进入 04-D-3-W，不得自行进入。Token 方案 C 与不回显凭据方式已批准，W 启动前仍须
+  复核前端装配与真实网络路径。后续顺序：
+  04-D-3-W 真实 Qwen 最小场景（须用户单独授权；不得自动进入）→
+  04-D-4 视觉/体验 → 04-D-5 上线准备。
   04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
   - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
@@ -176,6 +180,24 @@ git log --oneline -5
   终态测试与取消后 Handler 退出/单槽位释放测试。收口专项 3 passed + E-5 复跑 1 passed，
   Ruff 通过；未重跑全量，历史 661/246/34 不得表述为收口后新结果。归档前证据核对与
   收口后结论为 APPROVED（未 CLOSED）。
+- 04-D-3-P 真实 Qwen 验收准备（2026-11-30，工作区未提交）：新增
+  `backend/scripts/acceptance_04d3/**`（SQLite 账本、原子预留、AttemptGuard 组合、
+  Provider 包装、Transport 审计、隔离 Launcher、真实编排、本地受控 HTTP、资源保护）
+  与 `backend/tests/acceptance_04d3/**` **40 项**无外部调用测试。P-FR-01 已实际启动
+  真实临时 PostgreSQL、Alembic、官方 Checkpoint、真实 Graph/RunBudgetGuard、
+  QwenProvider/Adapter、Uvicorn 与本地受控 HTTP，并验证启动失败清理、端口占用拒绝与
+  凭据 fail-closed（本地端点固定合成 Key；非本地端点须显式授权且安全注入
+  `TF_D3_QWEN_API_KEY`）；P-FR-02 以真实 DB 联合验证正常、内部重试、独立预算拒绝、
+  Usage 缺失与账本重开计数，未使用兼容 AttemptGuard 替身。后端全量 **703 passed**
+  （251.72s）、Ruff **221 files**、mypy 123、lock 102、Alembic
+  `0003_runtime_domain`；未修改生产代码、公开 API、Schema、
+  Migration、依赖、ADR、`.env` 或历史截图。用户已批准 Token 方案 C
+  （`ESTIMATED_AUTHORIZED`：整批 30/60,000、单任务 6/20,000、计划 35,000、余量 25,000、
+  Provider `max_retries=0`，调用前预留、Usage 确认、异常停止），但硬上限仍为
+  `TOKEN_HARD_CAP_NOT_PROVEN`；凭据须以 `getpass`/SecureString 不回显注入，禁止写入
+  命令行、日志、SQLite、报告或截图。`REAL_EXECUTION_AUTHORIZED=false`；真实 Qwen
+  调用 0 次。报告见 `docs/PHASE_02_BATCH_04D3_PREPARATION_REPORT.md`；未进入
+  04-D-3-W、未 CLOSED。
 - 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
   逐项复核通过，额外修复：
   - CD-01：旧 `runLoop` 迟到 `finally` 不得清空新连接的 controller / `openedAt`。
