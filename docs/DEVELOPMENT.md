@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.6.0 |
+| 文档版本 | v1.7.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.6.0（2026-11-29）：Phase 02 Batch 04-C-3 前端规范更新——Run 级 SSE（Fetch + ReadableStream + Last-Event-ID）、SSE/REST 权威同步、人工审批批准/拒绝、结构化最终回答、隔离 E2E 专用端口 8100/8101/5273/5274。v1.5.0（2026-11-29）：补充本地 Runtime 启用方式、Windows 正式启动命令、Runtime/Provider/Checkpoint 启动门禁与真实 Qwen 全链路验收证据（qwen3.7-plus；2 次模型调用 / 1 次工具调用 / Token 2130-679-2809 / calculator 5187）。v1.4.0：Phase 02 Batch 04-C-2 前端规范更新——TaskDetail/执行记录、安全 Markdown、Run 级 Token、真实 Runtime + FakeProvider E2E。v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
+| 修订记录 | v1.7.0（2026-11-30）：Batch 04-D-0 文档治理——目录树与 Settings 说明按实际代码校准；补充 04-D 阶段规划、FakeProvider/真实 Qwen 隔离与截图目录约束。v1.6.0（2026-11-29）：Phase 02 Batch 04-C-3 前端规范更新——Run 级 SSE（Fetch + ReadableStream + Last-Event-ID）、SSE/REST 权威同步、人工审批批准/拒绝、结构化最终回答、隔离 E2E 专用端口 8100/8101/5273/5274。v1.5.0（2026-11-29）：补充本地 Runtime 启用方式、Windows 正式启动命令、Runtime/Provider/Checkpoint 启动门禁与真实 Qwen 全链路验收证据（qwen3.7-plus；2 次模型调用 / 1 次工具调用 / Token 2130-679-2809 / calculator 5187）。v1.4.0：Phase 02 Batch 04-C-2 前端规范更新——TaskDetail/执行记录、安全 Markdown、Run 级 Token、真实 Runtime + FakeProvider E2E。v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
 | 适用范围 | TaskForge AI 开发流程、代码规范、测试规范、Git 规范、Claude Code 协作规范 |
 
 ---
@@ -16,197 +16,79 @@
 
 ```
 task-forge-ai/
-├── backend/                    # 后端 Python 项目
+├── backend/
 │   ├── app/
-│   │   ├── __init__.py
-│   │   ├── main.py             # FastAPI 应用入口
-│   │   ├── run.py              # Windows 本地开发入口（selector event loop）
-│   │   ├── config.py           # 配置管理
-│   │   ├── dependencies.py     # 依赖注入
-│   │   │
-│   │   ├── api/                # API 层
-│   │   │   ├── __init__.py
-│   │   │   ├── router.py       # 路由汇总
-│   │   │   ├── deps.py         # API 依赖
-│   │   │   ├── auth.py         # 认证路由
-│   │   │   ├── conversations.py
-│   │   │   ├── tasks.py
-│   │   │   ├── runs.py
-│   │   │   ├── approvals.py
-│   │   │   └── files.py
-│   │   │
-│   │   ├── core/               # 核心模块
-│   │   │   ├── __init__.py
-│   │   │   ├── security.py     # 安全工具
-│   │   │   ├── exceptions.py   # 异常定义
-│   │   │   └── constants.py    # 常量定义
-│   │   │
-│   │   ├── models/             # SQLAlchemy 模型
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py
-│   │   │   ├── user.py
-│   │   │   ├── conversation.py
-│   │   │   ├── task.py
-│   │   │   ├── execution.py
-│   │   │   ├── tool.py
-│   │   │   ├── approval.py
-│   │   │   ├── event.py
-│   │   │   ├── memory.py
-│   │   │   └── artifact.py
-│   │   │
-│   │   ├── schemas/            # Pydantic Schema
-│   │   │   ├── __init__.py
-│   │   │   ├── auth.py
-│   │   │   ├── conversation.py
-│   │   │   ├── task.py
-│   │   │   ├── run.py
-│   │   │   ├── approval.py
-│   │   │   └── file.py
-│   │   │
-│   │   ├── services/           # Application Services
-│   │   │   ├── __init__.py
-│   │   │   ├── auth.py
-│   │   │   ├── conversation.py
-│   │   │   ├── task.py
-│   │   │   ├── approval.py
-│   │   │   └── file.py
-│   │   │
-│   │   ├── repositories/       # 数据访问层
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py
-│   │   │   ├── user.py
-│   │   │   ├── task.py
-│   │   │   ├── execution_step.py
-│   │   │   ├── tool_call.py
-│   │   │   ├── tool_result.py
-│   │   │   ├── approval.py
-│   │   │   └── ...
-│   │   │
-│   │   ├── agent/              # Agent Runtime
-│   │   │   ├── __init__.py
-│   │   │   ├── graph.py        # LangGraph 定义（Batch 03）
-│   │   │   ├── state.py        # Agent State 基础类型
-│   │   │   ├── checkpoint.py   # CheckpointManager + FencedAsyncPostgresSaver
-│   │   │   ├── checkpoint_cli.py  # setup/check 独立命令
-│   │   │   ├── nodes/
-│   │   │   │   └── __init__.py
-│   │   │   └── memory/
-│   │   │       └── __init__.py
-│   │   │
-│   │   ├── tools/              # 工具层（Batch 02）
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py
-│   │   │   ├── registry.py
-│   │   │   ├── schemas.py
-│   │   │   ├── exceptions.py
-│   │   │   ├── calculator.py
-│   │   │   └── current_time.py
-│   │   │
-│   │   ├── providers/          # 模型 Provider（Batch 02）
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py
-│   │   │   ├── schemas.py
-│   │   │   ├── exceptions.py
-│   │   │   ├── factory.py
-│   │   │   ├── qwen.py
-│   │   │   └── fake.py
-│   │   │
-│   │   ├── storage/            # 存储
-│   │   │   ├── __init__.py
-│   │   │   ├── base.py
-│   │   │   └── local.py
-│   │   │
-│   │   └── utils/              # 工具函数
-│   │       ├── __init__.py
-│   │       └── ...
-│   │
-│   ├── alembic/                # 数据库 Migration
-│   │   ├── versions/
-│   │   └── env.py
-│   │
-│   ├── tests/                  # 测试
-│   │   ├── __init__.py
-│   │   ├── conftest.py
-│   │   ├── unit/
-│   │   ├── integration/
-│   │   ├── api/
-│   │   └── agent/
-│   │
-│   ├── scripts/                # 显式 opt-in 验证脚本
-│   │   └── verify_qwen_tool_calling.py
-│   │
+│   │   ├── main.py / run.py
+│   │   ├── api/                # auth, conversations, tasks, runs, approvals, health,
+│   │   │                       # deps, router
+│   │   ├── core/               # config, database, redis, security, exceptions,
+│   │   │                       # execution_errors, idempotency, logging,
+│   │   │                       # pagination, ratelimit, responses
+│   │   ├── models/             # user, refresh_session, conversation, message, task,
+│   │   │                       # execution_run, execution_step, tool_call,
+│   │   │                       # tool_result, approval, task_event, base
+│   │   ├── schemas/            # auth, conversation, task, run, approval, event, common
+│   │   ├── repositories/       # user, conversation, task, execution_run,
+│   │   │                       # execution_step, tool_call, tool_result, approval,
+│   │   │                       # task_event, message 等
+│   │   ├── services/           # auth, conversation, task, run, run_query, approval,
+│   │   │                       # approval_query, tool_execution, finalization,
+│   │   │                       # message, message_bridge, event_query,
+│   │   │                       # public_event, public_view, sse
+│   │   ├── providers/          # base, schemas, exceptions, factory, qwen,
+│   │   │                       # openai_compatible, fake
+│   │   ├── tools/              # base, registry, schemas, exceptions, calculator,
+│   │   │                       # current_time
+│   │   └── agent/              # graph, state, plan, plan_store, planner, replanner,
+│   │                           # verification, semantic_verifier, coordinator,
+│   │                           # manager, recovery, runtime, runtime_factory, budget,
+│   │                           # checkpoint, checkpoint_cli, fencing, instance, errors,
+│   │                           # stage, nodes/
+│   ├── migrations/             # Alembic env.py + 0002_messages, 0003_runtime_domain 等
+│   ├── scripts/                # verify_batch03a...verify_batch04b,
+│   │                           # verify_qwen_tool_calling.py
+│   ├── tests/                  # unit/, api/, integration/, support/, conftest.py
 │   ├── pyproject.toml
 │   ├── alembic.ini
 │   └── .env.example
 │
-├── frontend/                   # 前端 Vue 3 + TypeScript 项目
+├── frontend/
 │   ├── src/
-│   │   ├── main.ts             # Pinia / Router / HTTP / Theme 初始化
-│   │   ├── App.vue             # RouterView + Toaster
-│   │   │
-│   │   ├── api/                # API 调用（与后端路由一一对应）
-│   │   │   ├── client.ts       # Axios、单飞刷新、受限重试
-│   │   │   ├── auth.ts
-│   │   │   ├── tasks.ts
-│   │   │   ├── runs.ts
-│   │   │   ├── approvals.ts
-│   │   │   ├── conversations.ts
-│   │   │   └── health.ts
-│   │   │
+│   │   ├── main.ts / App.vue
+│   │   ├── api/                # client, auth, tasks, runs, approvals,
+│   │   │                       # conversations, health
 │   │   ├── components/
-│   │   │   ├── ui/             # Button/Card/Badge/Dialog/Tooltip...
-│   │   │   └── app/            # 业务组件与布局组件
-│   │   │
-│   │   ├── layouts/            # DefaultLayout
-│   │   ├── lib/                # labels/format/errors/theme/stage/poller
-│   │   ├── router/
-│   │   ├── stores/             # auth/theme/health/dashboard/taskList
-│   │   ├── types/api.ts        # 后端公开 DTO
-│   │   ├── views/              # Login/Home/TaskList/Placeholder
-│   │   └── assets/main.css     # Tailwind + 主题 CSS 变量
-│   │
-│   ├── mock/                   # 仅 dev --mode mock，不进入生产 bundle
-│   ├── tests/
-│   │   ├── unit/
-│   │   ├── components/
-│   │   └── e2e/                # Playwright + 隔离后端脚本
-│   │
-│   ├── package.json
-│   ├── tailwind.config.ts
-│   ├── postcss.config.cjs
-│   ├── components.json
-│   ├── tsconfig.json
-│   ├── vite.config.ts
-│   ├── vitest.config.ts
-│   └── playwright.config.ts
+│   │   │   ├── ui/             # Button/Card/Badge/Dialog/Tooltip 等基础组件
+│   │   │   └── app/            # AgentPipeline、ExecutionTimeline、RealtimeStatus/Events、
+│   │   │                       # StructuredFinalAnswer、TaskApprovalCard 等
+│   │   ├── layouts/DefaultLayout.vue
+│   │   ├── lib/                # errors, finalAnswer, format, health, labels, markdown,
+│   │   │                       # poller, runSelection, stage, theme, toolResults, utils,
+│   │   │                       # sse/parser.ts, sse/transport.ts
+│   │   ├── router/index.ts
+│   │   ├── stores/             # auth, theme, health, dashboard, taskList, taskDetail,
+│   │   │                       # runStream, approvals
+│   │   ├── types/api.ts
+│   │   └── views/              # LoginView, HomeView, TaskList, TaskDetailView,
+│   │                           # ApprovalsView, ExecutionLogView, PlaceholderView
+│   ├── mock/devApiPlugin.ts    # 仅 Vite dev --mode mock
+│   ├── tests/                  # unit/, components/, e2e/
+│   ├── package.json / package-lock.json
+│   ├── tailwind.config.ts / postcss.config.cjs / components.json
+│   ├── vite.config.ts / vitest.config.ts / playwright.config.ts
+│   └── tsconfig.json / tsconfig.node.json / index.html
 │
-├── deploy/                     # 部署配置
+├── deploy/
 │   ├── docker-compose.yml
-│   ├── docker-compose.dev.yml
-│   ├── Dockerfile.backend
-│   ├── Dockerfile.frontend
-│   └── nginx/
-│       └── nginx.conf
+│   ├── .env.example
+│   └── vm/                     # docker-compose.yml, .env.example, README.md
 │
-├── docs/                       # 文档
-│   ├── REQUIREMENTS.md
-│   ├── ARCHITECTURE.md
-│   ├── DATABASE.md
-│   ├── AGENT_DESIGN.md
-│   ├── API.md
-│   ├── SECURITY.md
-│   ├── DEVELOPMENT.md
-│   └── DECISIONS.md
-│
-├── scripts/                    # 脚本
-│   ├── setup.sh
-│   ├── test.sh
-│   └── ...
-│
+├── docs/                       # 设计基线、Batch 报告、架构审查、截图
+├── scripts/                    # dev.sh, migrate.sh, test.sh
+├── .env.example
 ├── .gitignore
-├── .editorconfig
-├── README.md
-└── CLAUDE.md                   # Claude Code 项目说明
+├── AGENTS.md
+└── README.md
 ```
 
 ---
@@ -433,52 +315,28 @@ def process_data(data: Any) -> Any:  # 避免
 
 ### 2.7 配置管理
 
-**使用 Pydantic Settings**：
+配置实现位于 `backend/app/core/config.py` 的 `Settings`（Pydantic Settings）：
 
-```python
-from pydantic_settings import BaseSettings, SettingsConfigDict
-
-class Settings(BaseSettings):
-    """应用配置"""
-
-    model_config = SettingsConfigDict(
-        env_file=".env",
-        env_file_encoding="utf-8",
-        case_sensitive=False,
-    )
-
-    # 应用
-    app_name: str = "TaskForge AI"
-    debug: bool = False
-
-    # 数据库
-    database_url: str
-    database_pool_size: int = 20
-
-    # Redis
-    redis_url: str
-
-    # JWT
-    jwt_secret_key: str
-    jwt_algorithm: str = "HS256"
-    access_token_expire_minutes: int = 15
-    refresh_token_expire_days: int = 7
-
-    # 模型
-    qwen_api_key: str
-    qwen_base_url: str
-
-    # 存储
-    storage_base_path: str = "./storage"
-    max_file_size: int = 50 * 1024 * 1024
-
-    # 执行
-    max_concurrent_tasks: int = 5
-    max_user_concurrent: int = 3
-    task_timeout_seconds: int = 1800
-
-settings = Settings()
-```
+- `env_file=(".env", "../.env")`，相对 `backend/` 工作目录解析；环境变量优先级更高。
+- 密钥字段使用 `SecretStr`（如 Qwen API Key、JWT Secret），不得打印或写入日志。
+- 关键配置组：
+  - 数据库/Redis：`DATABASE_URL`、`REDIS_URL`、`TASKFORGE_REDIS_PASSWORD`。
+  - 认证：`JWT_SECRET_KEY`、`JWT_ALGORITHM`、`ACCESS_TOKEN_EXPIRE_MINUTES`、
+    `REFRESH_TOKEN_EXPIRE_DAYS`。
+  - Runtime：`TASKFORGE_RUNTIME_ENABLED`、`TASKFORGE_RECOVERY_ENABLED`、
+    `TASKFORGE_DISPATCHER_INTERVAL_SECONDS`、`TASKFORGE_RECOVERY_SCAN_INTERVAL_SECONDS`。
+  - 执行预算：`TASKFORGE_MAX_STEPS`、`TASKFORGE_MAX_LLM_CALLS`、
+    `TASKFORGE_MAX_TOOL_CALLS`、`TASKFORGE_MAX_TOOL_CALLS_PER_STEP`、
+    `TASKFORGE_MAX_REPLANS`、`TASKFORGE_MAX_TOKENS`、`TASK_TIMEOUT_SECONDS`。
+  - 审批：`TASKFORGE_APPROVAL_TTL_SECONDS`。
+  - SSE：`TASKFORGE_SSE_*`（轮询、心跳、每用户连接上限、最长连接、发送超时等）。
+  - Checkpoint：`TASKFORGE_CHECKPOINT_ENABLED`、`TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP`
+    与连接池/超时配置。
+  - Qwen：`TASKFORGE_QWEN_*`（ENABLED、API_PROTOCOL、BASE_URL、CHAT_PATH、API_KEY、
+    MODEL、TOOL_CALLING、TIMEOUT、MAX_RETRIES、MAX_OUTPUT_TOKENS）。
+- 仓库/生产默认：Runtime `false`、Recovery `false`、Qwen `false`、Checkpoint `true`。
+- Windows 启动使用 `uv run python -m app.run`（Selector 事件循环）；Linux 使用 `uvicorn`。
+- 不得在文档或代码中写入真实 Key；本机配置使用未跟踪的 `.env`。
 
 ### 2.8 Linux VM 开发环境连接
 
@@ -1214,7 +1072,8 @@ class TestTasksAPI:
 **示例**：
 
 ```python
-# tests/agent/test_graph.py
+# 参考 tests/unit/test_graph_structure.py、tests/integration/test_graph_handler_runtime.py
+# 以下为测试风格示意；实际构造使用 GraphExecutionHandler + FakeProvider。
 import pytest
 from unittest.mock import AsyncMock
 from app.agent.graph import AgentGraph
@@ -1267,6 +1126,11 @@ class TestAgentGraph:
   `runtime-approval.spec.ts`；验证 SSE live、服务端连接到期后的 `Last-Event-ID` 重连、
   去重、UI 批准后 Recovery 恢复、结构化最终回答，以及真实拒绝链（failed +
   `approval_rejected`）。审批工具无外部副作用，只存在于隔离装配。
+- 04-D 阶段规划：04-D-0 文档治理（只改文档）；04-D-1 确定性基础设施验收（只改
+  tests/fixtures）；04-D-2 FakeProvider 功能验收；04-D-3 真实 Qwen 最小场景（单独授权）；
+  04-D-4 视觉/体验；04-D-5 上线准备。04-D-1/04-D-2 全部使用 FakeProvider，不调用真实 Qwen。
+- 04-D-3 真实 Qwen 预算（仅单独授权后）：单任务 ≤6 次模型调用、≤20,000 Token；整批
+  ≤30 次调用、≤60,000 Token；调用前检查、调用后核算。usage 不确定或预算不足时停止。
 
 **规范**：
 
@@ -1275,8 +1139,9 @@ class TestAgentGraph:
 - 关键流程必须覆盖登录校验、主题持久化、任务创建/取消、移动端布局。
 - 详情/执行记录必须覆盖历史 Run、多计划版本、工具尝试、Token 与最终回答。
 - SSE 必须覆盖连接状态、`Last-Event-ID` 续传、去重、审批批准/拒绝与终态同步。
-- 截图保存到 `docs/screenshots/04-c-1/`、`04-c-2/` 与 `04-c-3/`，
-  必须来自真实运行后端；fullPage 截图前先回到顶部并等待瞬时 toast 消失，避免 fixed
+- 截图保存到 `docs/screenshots/04-c-1/`、`04-c-2/`、`04-c-3/`；04-D 必须使用独立目录
+  `docs/screenshots/04-d/`（按子批次再分子目录），**不得覆盖历史批次截图**。
+  截图必须来自真实运行后端；fullPage 截图前先回到顶部并等待瞬时 toast 消失，避免 fixed
   元素被绘制在滚动位置；对话框使用视口截图。
 
 **示例**：
@@ -1440,7 +1305,7 @@ git log origin/$(git branch --show-current)..HEAD
 ```bash
 # 后端测试
 cd backend
-pytest
+uv run pytest -q
 
 # 前端门禁
 cd frontend

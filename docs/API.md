@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.4.0 |
+| 文档版本 | v1.5.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.4.0：Batch 04-A 增加 Run 步骤/工具查询、Approval 详情、最终 assistant Message 语义；token_usage 未知或部分缺失均为 null；审批跨用户 404。v1.3.0：Phase 02 Batch 01 校准——40904 幂等冲突、40901 会话上限、before/page 规则、成本未知语义（total_cost 可空 + cost_status）。v1.2.0：Run 级事件序号。v1.1.0：架构审查修复。 |
+| 修订记录 | v1.5.0（2026-11-30）：Batch 04-D-0 契约校准——明确 `/runs/{id}/events` 与文件接口为规划中/未实现；SSE 改为 PostgreSQL 事件轮询、公开白名单与允许序号缺口；修正事件载荷示例、Task Token 汇总与审批示例。v1.4.0：Batch 04-A 增加 Run 步骤/工具查询、Approval 详情、最终 assistant Message 语义；token_usage 未知或部分缺失均为 null；审批跨用户 404。v1.3.0：Phase 02 Batch 01 校准——40904 幂等冲突、40901 会话上限、before/page 规则、成本未知语义（total_cost 可空 + cost_status）。v1.2.0：Run 级事件序号。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI REST API 和 SSE 接口规范 |
 
 ---
@@ -83,7 +83,7 @@
 | 42901 | 请求过于频繁 |
 | 50001 | 服务器内部错误 |
 | 50301 | 服务暂时不可用 |
-| 50302 | 模型 Provider 未配置/不可用（Phase 02 起） |
+| 50302 | （规划中，未实现）模型 Provider 未配置/不可用 |
 
 ### 1.4 分页规范
 
@@ -537,10 +537,13 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 |---|---|---|---|
 | objective | string | 是 | 任务目标描述，最大 16000 字符 |
 | conversation_id | string | 否 | 关联会话 ID |
-| attachment_ids | list | 否 | 附件 ID 列表 |
-| config | object | 否 | 执行配置 |
-| config.max_tokens | int | 否 | 最大 Token 预算 |
-| config.max_time_seconds | int | 否 | 最大执行时间 |
+| attachment_ids | list | 否 | 附件 ID 列表；当前仅保存引用，附件实体与文件 API 尚未实现 |
+| config | object | 否 | 执行配置；当前原样持久化，不覆盖服务端执行预算 |
+| config.max_tokens | int | 否 | 当前仅保存，**不驱动**执行预算；真实预算由服务端 Settings 决定 |
+| config.max_time_seconds | int | 否 | 当前仅保存，**不驱动**执行超时；真实超时由服务端 Settings 决定 |
+
+> 当前执行预算与超时由服务端 `Settings` 冻结，客户端 `config` 不能提高或降低。
+> 附件实体、文件上传/下载与 Artifact 存储尚未实现；`attachment_ids` 只写入 Task.config。
 
 **Response Schema**（201 Created）：
 
@@ -600,7 +603,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
         "id": "880e8400-e29b-41d4-a716-446655440003",
         "objective": "分析销售数据并生成报告",
         "status": "completed",
-        "total_tokens": 5000,
+        "total_tokens": 0,
         "created_at": "2026-11-25T10:00:00Z",
         "completed_at": "2026-11-25T10:05:00Z"
       }
@@ -612,6 +615,9 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
   }
 }
 ```
+
+> `Task.total_tokens` 当前创建后不更新，通常保持 0；它**不是**真实任务级 Token 汇总。
+> 真实模型用量读取选中 Run 的 `token_usage`。
 
 ### 4.3 获取任务详情
 
@@ -634,7 +640,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
     "objective": "分析销售数据并生成报告",
     "status": "completed",
     "final_answer": "报告已生成...",
-    "total_tokens": 5000,
+    "total_tokens": 0,
     "total_cost": null,
     "cost_status": "unknown",
     "created_at": "2026-11-25T10:00:00Z",
@@ -645,6 +651,9 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 ```
 
 > 金额字段：`total_cost` 为 decimal 字符串（例如 `"0.123456"`）或 `null`，避免 JSON float 精度损失。`null` 必须结合 `cost_status` 解读；实际成本为 0 时返回 `"0.000000"` 且 `cost_status="actual"`，不得用 `null` 表示 0。
+>
+> `Task.total_tokens` 字段存在但当前不更新（通常为 0）；不要将其展示为任务全生命周期 Token。
+> Run 级真实用量见 `GET /api/v1/runs/{id}` 的 `token_usage`。
 
 ### 4.4 取消任务
 
@@ -675,8 +684,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 |---|---|
 | 200 | 取消成功 |
 | 401 | 未认证 |
-| 403 | 无权操作 |
-| 404 | 任务不存在 |
+| 404 | 任务不存在或不属于当前用户（跨用户统一 404） |
 | 409 | 任务已结束，无法取消 |
 
 **错误码**：
@@ -771,7 +779,10 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 > 三个值同样返回 `null`，不得把已知下界伪装成完整累计值。合法零 Token 返回 `0`。
 > 没有任何模型调用时 `token_usage` 可为 `null`。不公开调用次数、预算事件或 attempt 计数。
 
-### 5.3 获取执行事件
+### 5.3 获取执行事件（规划中，未实现）
+
+> **当前不可调用。** 本接口仅为规划说明，服务端未注册 `/runs/{id}/events` 路由。
+> 当前正式实时接口是 5.4 的 `GET /api/v1/runs/{run_id}/stream`。
 
 | 项目 | 内容 |
 |---|---|
@@ -815,7 +826,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 | 项目 | 内容 |
 |---|---|
 | HTTP Method | GET |
-| Path | `/api/v1/runs/{id}/stream` |
+| Path | `/api/v1/runs/{run_id}/stream` |
 | 认证要求 | 需要认证 |
 | 幂等要求 | 幂等 |
 | 权限要求 | 仅可访问自有执行 |
@@ -836,41 +847,61 @@ Connection: keep-alive
 
 id: 1
 event: task_started
-data: {"task_id": "...", "timestamp": "2026-11-25T10:00:00Z"}
+data: {"task_id":"...","run_id":"...","started_at":"2026-11-25T10:00:00Z"}
 
 id: 2
-event: step_started
-data: {"step_id": "step_1", "name": "读取数据"}
+event: plan_created
+data: {"plan_version":1,"step_count":2}
 
 id: 3
-event: step_completed
-data: {"step_id": "step_1", "result": {...}}
+event: step_started
+data: {"step_id":"...","logical_id":"calculate","plan_version":1,"attempt_count":1,"name":"计算"}
 
 id: 4
+event: tool_call_started
+data: {"tool_name":"calculator","logical_call_id":"calculate","attempt_number":1}
+
+id: 5
+event: tool_call_completed
+data: {"tool_name":"calculator","logical_call_id":"calculate","attempt_number":1,"duration_ms":12,"result":{"expression":"(128 * 36) + 579","value":5187}}
+
+id: 6
+event: step_completed
+data: {"step_id":"...","logical_id":"calculate","attempt_count":1,"name":"计算"}
+
+id: 7
 event: task_completed
-data: {"final_answer": "..."}
+data: {"final_answer":"...","usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150}}
 ```
 
-**SSE 事件类型**：
+> 示例中的 id 为便于阅读连续编号；实际公开流经过内部事件过滤，**id 允许出现缺口**。
+> 客户端只按 `id` 单调递增去重，不得要求连续。
 
-| 事件类型 | 说明 | 数据格式 |
+**SSE 事件类型**（以 `backend/app/schemas/event.py` 的公开字段模型为准）：
+
+| 事件类型 | 说明 | 数据字段 |
 |---|---|---|
-| task_started | 任务开始 | {task_id, timestamp} |
-| task_completed | 任务完成 | {final_answer, artifacts} |
-| task_failed | 任务失败 | {error_message} |
-| task_cancelled | 任务取消 | {reason} |
-| step_started | 步骤开始 | {step_id, name} |
-| step_completed | 步骤完成 | {step_id, result} |
-| step_failed | 步骤失败 | {step_id, error} |
-| tool_call_started | 工具调用开始 | {tool_name, params} |
-| tool_call_completed | 工具调用完成 | {tool_name, result} |
-| approval_requested | 审批请求 | {approval_id, tool_name, risk_level} |
-| approval_approved | 审批通过 | {approval_id} |
-| approval_rejected | 审批拒绝 | {approval_id, reason} |
-| plan_created | 计划创建 | {plan} |
-| plan_updated | 计划更新 | {plan} |
-| error | 错误发生 | {error_type, message} |
-| heartbeat | 心跳 | {timestamp} |
+| task_started | 任务开始 | task_id, run_id, started_at |
+| plan_created | 计划创建 | plan_version, step_count |
+| plan_updated | 计划更新 | plan_version, previous_version?, step_count |
+| step_started | 步骤开始 | step_id, logical_id, plan_version?, attempt_count, name? |
+| step_completed | 步骤完成 | step_id, logical_id, attempt_count, name? |
+| step_failed | 步骤失败 | step_id, logical_id, attempt_count, name?, error_message? |
+| tool_call_started | 工具调用开始 | tool_name, logical_call_id, attempt_number |
+| tool_call_completed | 工具调用完成 | tool_name, logical_call_id, attempt_number, duration_ms?, result? |
+| tool_call_failed | 工具调用失败 | tool_name, logical_call_id, attempt_number, error_type? |
+| approval_requested | 审批请求 | approval_id, tool_name?, risk_level? |
+| approval_approved | 审批通过 | approval_id |
+| approval_rejected | 审批拒绝 | approval_id, reason? |
+| task_completed | 任务完成 | final_answer, usage?（usage 含 prompt/completion/total） |
+| task_failed | 任务失败 | error_type, error_message |
+| task_cancelled | 任务取消 | reason |
+| error | 流级错误 | error_type, message |
+
+> 心跳不是事件：服务端发送 SSE 注释帧 `: heartbeat`，不携带 `id/event/data`，不消耗序号。
+> `task_completed.final_answer` 是持久化的截断预览（最多 4000 字符）；完整回答必须读取
+> 授权 Task 详情。当前生产 Tool Registry 没有 `requires_approval=True` 的工具，审批事件
+> 只会在隔离 E2E 装配的 `test_approval_tool` 场景出现。
 
 **断线重连**：
 
@@ -880,71 +911,45 @@ data: {"final_answer": "..."}
 Last-Event-ID: 10
 ```
 
-**重连流程（P1-013 修复：先订阅、再补历史、后切实时，消除丢失窗口）**：
+**重连流程（当前实现：PostgreSQL 事件轮询）**：
 
-```
-1. 先建立实时订阅（Queue），此后产生的新事件全部入队
-2. 按 Last-Event-ID 查询历史事件并推送（sequence_number > last_event_id）
-3. 切换到实时队列继续推送；与历史事件重复的按 sequence_number 去重
-4. 客户端以事件 ID 去重作为最后防线
-```
+1. 客户端携带 `Last-Event-ID: <sequence_number>` 重连。
+2. 服务端在发送响应头之前校验 Run 归属，并校验游标不超过 `execution_runs.last_event_sequence`。
+3. `SSEStreamService` 从 PostgreSQL `task_events` 查询 `sequence_number > cursor`，按批次推送。
+4. 公开投影白名单过滤内部事件；被过滤的数据库事件不会出现在流中，因此公开 id 允许跳号。
+5. 客户端只按 id 单调递增去重；断线后从最后成功处理的 id 继续。
+6. 终态事件发送并排空后关闭连接；REST 仍是终态与业务状态的权威来源。
 
-若采用"先查历史、再建订阅"的顺序，两步之间产生的新事件会既不在历史结果中、也未被订阅捕获，导致丢失，故禁止该顺序。
+> 当前实现不依赖进程内订阅、内存 Queue、Redis Pub/Sub 或跨实例广播。
+> PostgreSQL 是唯一可靠事件来源；进程内 `SSEConnectionManager` 只管理每用户连接配额与停机协调。
 
-```python
-async def stream_events(
-    run_id: str,
-    last_event_id: int | None,
-) -> AsyncIterator[ServerSentEvent]:
-    # 1. 先建立订阅，新事件即刻入队
-    queue = await sse_manager.subscribe(run_id)
-    delivered = set()
-
-    try:
-        # 2. 补推历史事件（Run 级序号 > last_event_id）
-        if last_event_id is not None:
-            missed = await get_events_after(run_id, last_event_id)
-            for event in missed:
-                delivered.add(event.sequence_number)
-                yield to_sse(event)
-
-        # 3. 切换到实时队列，按序号去重
-        while True:
-            event = await queue.get()
-            if event.sequence_number in delivered:
-                continue
-            delivered.add(event.sequence_number)
-            yield to_sse(event)
-    finally:
-        await sse_manager.unsubscribe(run_id, queue)
-```
-
-**事件序号语义（v1.2.0）**：
-- `task_events.sequence_number` 为 **Run 级**单调递增序号（由 `execution_runs.last_event_sequence` 原子分配），同一 Run 内连续且唯一。
-- Run 级 SSE（`/runs/{id}/stream`）推送该 Run 的事件，事件 ID 使用 Run 级序号，序号连续。
-- 断线重连查询使用 `run_id = ? AND sequence_number > ?`。
-- 客户端仍应以"序号递增 + 事件 ID 去重"保证顺序与幂等。
+**事件序号语义（2026-11-30 校准）**：
+- `task_events.sequence_number` 为 **Run 级**单调递增序号（由 `execution_runs.last_event_sequence` 原子分配），数据库内连续且唯一。
+- 公开 SSE 只包含 `PUBLIC_EVENT_TYPES` 白名单事件；内部事件被过滤，因此客户端看到的 **id 允许缺口**。
+- 断线重连查询使用 `run_id = ? AND sequence_number > ?`；`Last-Event-ID` 是恢复游标，不是业务状态。
+- 客户端按 id 单调递增去重，**不得要求连续**，也不得用 SSE 预览拼装完整业务实体。
 
 **心跳机制**：
-- 每 30 秒发送一次心跳事件
-- 保持连接活跃
-- 客户端可据此检测连接状态
+- 服务端发送 SSE 注释帧 `: heartbeat`，默认每 30 秒一次。
+- 注释帧不携带 `id/event/data`，不消耗序号，不改变 `Last-Event-ID`。
+- 客户端据此判断连接存活；心跳本身不推进业务游标。
 
-**实现状态（Phase 02 Batch 04-B，2026-11-29）**：
+**实现状态（2026-11-30 校准）**：
 
-> 本节仅记录实现状态，不修改上方冻结契约。
+> 本节与当前代码一致；若上方历史契约文字与本节冲突，以本节为准。
 
-- 已实现 `GET /api/v1/runs/{id}/stream`（仅 Run 级；不提供 Task 级 SSE）。
-- 事件 `id` 为 `task_events.sequence_number`（Run 级、持久化、跨重启稳定）；历史重放使用 `run_id = ? AND sequence_number > ?`，不依赖任何进程内通知或内存队列。
+- 已实现 `GET /api/v1/runs/{run_id}/stream`（仅 Run 级；不提供 Task 级 SSE）。
+- 事件 `id` 为 `task_events.sequence_number`（Run 级、持久化、跨重启稳定）；历史重放使用 `run_id = ? AND sequence_number > ?`。
+- 服务端从 PostgreSQL 轮询事件，**不依赖进程内通知、内存队列、Redis Pub/Sub 或跨实例广播**；数据库是唯一可靠事件来源。
 - 公开事件采用显式白名单；`budget_initialized`、`llm_attempt_reserved`、`llm_attempt_confirmed`、`replan_started`、`verification_completed`、`run_resumed`、`step_skipped`、`tool_call_uncertain`、`assistant_message_created` 等内部事件不公开；未知事件默认不公开。公开载荷由专用字段模型重建，绝不直接序列化 `task_events.event_data`。
-- 心跳采用 SSE 注释 `: heartbeat`（PHASE_02_DESIGN 18.4 明确允许 `: heartbeat` 或 `event: heartbeat`）；不携带 `id`/`event`/`data`，不消耗序号，不改变 `Last-Event-ID`。默认间隔 30 秒，可由 `TASKFORGE_SSE_HEARTBEAT_INTERVAL_SECONDS` 配置。
-- 终态事件发送并排空后关闭连接；Access Token 到期在流内发送 `: token_expired` 后关闭，客户端刷新 Token 后携带 `Last-Event-ID` 重连；应用停机时生成器立即被唤醒，在不超过一个 `TASKFORGE_SSE_POLL_INTERVAL_SECONDS` 的有界宽限内发送 `: server_shutdown` 并正常结束；若发送被阻塞，则由响应 watchdog 有界终止。
+- 心跳采用 SSE 注释 `: heartbeat`；不携带 `id`/`event`/`data`，不消耗序号，不改变 `Last-Event-ID`。默认间隔 30 秒，可由 `TASKFORGE_SSE_HEARTBEAT_INTERVAL_SECONDS` 配置。
+- 终态事件发送并排空后关闭连接；Access Token 到期在流内发送 `: token_expired` 后关闭，客户端刷新 Token 后携带 `Last-Event-ID` 重连；连接达到最长时限发送 `: connection_expired`；应用停机发送 `: server_shutdown` 并正常结束。
 - `task_completed` 要求持久化的 `final_answer_preview` 非空且为字符串；缺失、空白或类型损坏按损坏公开终态处理：发送无 `id` 的 `event: error`（`error_type=event_projection_failed`）后受控关闭，绝不投影为空答案的成功终态。
 - `task_failed.error_message` 只暴露按 `stage_outcome` 映射的稳定用户提示；原始 `failure_reason`（可能含异常/数据库/Provider 诊断）仅保存在数据库，不进入 SSE。
-- CORS 允许 `Authorization` 与 `Last-Event-ID` 同时用于跨域预检，其他未声明请求头仍被拒绝；不存在的 `Last-Event-ID` 语义不变。
-- 每用户最多 5 条并发 SSE 连接（HTTP 429 超出）；SSE 连接与 Agent 执行 Semaphore 相互独立，不占用执行槽位。
-- 不提供跨实例实时广播；数据库为唯一可靠事件来源，单实例进程内通知仅用于缩短等待时间。
-- 终态 `task_completed` 的 `final_answer` 来自同一终态事务持久化的截断预览（最多 4000 字符）；完整回答由授权 Task/Message 接口读取。
+- CORS 允许 `Authorization` 与 `Last-Event-ID` 同时用于跨域预检；不存在的 `Last-Event-ID` 语义不变。
+- 每用户最多 5 条并发 SSE 连接（HTTP 429 超出）；最长连接 900 秒；SSE 连接与 Agent 执行 Semaphore 相互独立，不占用执行槽位。
+- 终态 `task_completed` 的 `final_answer` 来自同一终态事务持久化的截断预览（最多 4000 字符）；完整回答由授权 Task 接口读取。
+- 当前生产 Tool Registry 只有 `calculator` 与 `get_current_time`，均不需要审批；`approval_requested/approved/rejected` 只会出现在隔离 E2E 装配的 `test_approval_tool` 场景。
 
 ### 5.5 获取执行步骤
 
@@ -1099,10 +1104,10 @@ async def stream_events(
         "description": "需要审批的计算",
         "risk_level": "medium",
         "request_data": {
-          "tool_name": "calculator",
+          "tool_name": "example_approval_tool",
           "logical_call_id": "approval-step",
           "risk_level": "medium",
-          "parameters": {"expression": "2+2"}
+          "parameters": {"value": "example"}
         },
         "status": "pending",
         "expires_at": "2026-11-25T10:30:00Z",
@@ -1120,6 +1125,10 @@ async def stream_events(
 > 仅返回当前用户自有审批；跨用户记录不出现在列表。`request_data` 采用最小披露：
 > 仅包含工具名、逻辑调用 ID、风险等级与已知工具的白名单参数，不返回
 > `request_hash`、幂等键、租约/fencing 或完整内部参数。
+>
+> 示例仅说明审批字段，不代表生产工具。当前生产 Tool Registry 只有 `calculator` 与
+> `get_current_time`，二者均为 low risk、`requires_approval=False`；审批链路只在隔离
+> E2E 装配的 `test_approval_tool` 中验证。
 
 ### 6.2 批准审批
 
@@ -1217,7 +1226,11 @@ async def stream_events(
 
 ---
 
-## 七、文件接口
+## 七、文件接口（规划中，未实现）
+
+> **当前不可调用。** 服务端未注册 `/api/v1/files`、`/api/v1/artifacts/{id}` 或
+> `/api/v1/artifacts/{id}/download`。本节仅保留未来文件/Artifact 能力的设计说明；
+> 当前 `TaskCreate.attachment_ids` 只写入 `Task.config`，不产生附件实体。
 
 ### 7.1 上传文件
 
@@ -1328,6 +1341,8 @@ Content-Length: 10240
 
 ## 八、接口汇总
 
+### 8.1 当前正式接口
+
 | 模块 | Method | Path | 认证 | 说明 |
 |---|---|---|---|---|
 | 认证 | POST | /api/v1/auth/register | 否 | 用户注册 |
@@ -1344,18 +1359,23 @@ Content-Length: 10240
 | 任务 | POST | /api/v1/tasks/{id}/cancel | 是 | 取消任务 |
 | 执行 | GET | /api/v1/tasks/{id}/runs | 是 | 执行历史 |
 | 执行 | GET | /api/v1/runs/{id} | 是 | 执行详情 |
-| 执行 | GET | /api/v1/runs/{id}/events | 是 | 执行事件 |
 | 执行 | GET | /api/v1/runs/{id}/steps | 是 | 执行步骤 |
 | 执行 | GET | /api/v1/runs/{id}/tool-calls | 是 | 工具调用 |
 | 执行 | GET | /api/v1/runs/{id}/tool-results | 是 | 工具结果 |
-| 执行 | GET | /api/v1/runs/{id}/stream | 是 | SSE 事件流 |
+| 执行 | GET | /api/v1/runs/{run_id}/stream | 是 | SSE 实时事件流 |
 | 审批 | GET | /api/v1/approvals | 是 | 待审批列表 |
 | 审批 | GET | /api/v1/approvals/{id} | 是 | 审批详情 |
 | 审批 | POST | /api/v1/approvals/{id}/approve | 是 | 批准审批 |
 | 审批 | POST | /api/v1/approvals/{id}/reject | 是 | 拒绝审批 |
-| 文件 | POST | /api/v1/files | 是 | 上传文件 |
-| 文件 | GET | /api/v1/artifacts/{id} | 是 | 文件信息 |
-| 文件 | GET | /api/v1/artifacts/{id}/download | 是 | 下载文件 |
+
+### 8.2 规划中接口（未实现，当前不可调用）
+
+| 模块 | Method | Path | 状态 | 说明 |
+|---|---|---|---|---|
+| 执行 | GET | /api/v1/runs/{id}/events | 规划中 | 非 SSE 事件查询；当前不存在 |
+| 文件 | POST | /api/v1/files | 规划中 | 文件上传；当前不存在 |
+| 文件 | GET | /api/v1/artifacts/{id} | 规划中 | 文件信息；当前不存在 |
+| 文件 | GET | /api/v1/artifacts/{id}/download | 规划中 | 文件下载；当前不存在 |
 
 ---
 
@@ -1367,15 +1387,17 @@ Content-Length: 10240
 |---|---|
 | 认证接口 | 5 次/分钟/IP |
 | 常规 API | 60 次/分钟/用户 |
-| 文件上传 | 10 次/分钟/用户 |
+| 文件上传（规划中，未实现） | 10 次/分钟/用户 |
 | SSE 连接 | 5 个并发连接/用户 |
+
+> 文件上传限流与文件接口一样属于规划能力，当前没有可调用端点。
 
 ### 9.2 请求大小限制
 
 | 类型 | 限制 |
 |---|---|
 | 请求体 | 1MB |
-| 文件上传 | 50MB |
+| 文件上传（规划中，未实现） | 50MB |
 | 消息内容 | 32000 字符 |
 | 任务描述 | 16000 字符 |
 

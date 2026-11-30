@@ -2,10 +2,10 @@
 
 | 项目 | 内容 |
 |---|---|
-| 文档版本 | v1.4.0 |
+| 文档版本 | v1.5.0 |
 | 文档状态 | 正式基线（经架构审查修订） |
 | 编制日期 | 2026-11-25 |
-| 修订记录 | v1.4.0：Phase 02 Batch 04-C-1 前端技术栈校准——移除 Element Plus，确定 Vue 3 + Tailwind CSS + shadcn-vue/reka-ui，补充前端实现边界。v1.3.0：Phase 02 Batch 01 设计校准——Checkpoint 写入与 fence 校验同连接/同事务的原子方案、Checkpointer CLI 初始化、未知成本语义、Runtime 组合外键。v1.2.0：lease_generation fencing。v1.1.0：架构审查修复。 |
+| 修订记录 | v1.5.0（2026-11-30）：Batch 04-D-0 架构校准——SSE 改为 PostgreSQL `task_events` 轮询，明确非进程内广播；Recovery 补充启动+周期扫描；Semaphore 明确仅本进程槽位；补充 Batch 04-B/04-C-3 实现与生产审批工具边界。v1.4.0：Phase 02 Batch 04-C-1 前端技术栈校准——移除 Element Plus，确定 Vue 3 + Tailwind CSS + shadcn-vue/reka-ui，补充前端实现边界。v1.3.0：Phase 02 Batch 01 设计校准——Checkpoint 写入与 fence 校验同连接/同事务的原子方案、Checkpointer CLI 初始化、未知成本语义、Runtime 组合外键。v1.2.0：lease_generation fencing。v1.1.0：架构审查修复。 |
 | 适用范围 | TaskForge AI 系统总体架构、模块职责、执行架构、模型接入架构 |
 
 ---
@@ -55,7 +55,7 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
   - 客户端状态管理（Pinia Store）
   - API 请求封装与错误处理
   - SSE 实时事件接收与展示
-  - 文件上传与下载
+  - 文件上传与下载（规划中，当前未实现）
   - 路由管理与权限控制
 
 #### API Layer（接口层）
@@ -89,7 +89,7 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
   - 执行结果观察与验证
   - 计划调整与重规划
   - Checkpoint 保存与恢复
-  - 长期记忆检索与写入
+  - 长期记忆检索与写入（规划中，当前未实现）
 
 #### Tool Layer（工具层）
 
@@ -110,6 +110,9 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
   - 向量存储与检索（Milvus）
   - 文件存储（本地文件系统 + 抽象接口）
   - 模型调用（Provider Adapter）
+
+> 当前实现仅包含 PostgreSQL、Redis（仅 readiness）与 Qwen Provider。Milvus、本地文件
+> 存储/Artifact 与长期记忆是冻结的目标能力，尚未接入；不得在项目状态中描述为已交付。
 
 ---
 
@@ -434,25 +437,20 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Start([服务启动]) --> Scan[扫描 RUNNING 状态任务]
-    Scan --> HasTask{存在中断任务?}
-    HasTask -->|No| Ready([服务就绪])
-    HasTask -->|Yes| LoadCP[加载 Checkpoint]
+    Start([服务启动 / Recovery 周期扫描]) --> Scan[扫描 PENDING / RUNNING / WAITING_APPROVAL]
+    Scan --> Pending{PENDING?}
+    Pending -->|是| Reschedule[重新提交调度]
+    Pending -->|否| Running{RUNNING?}
+    Running -->|租约未过期| Skip[跳过，仍有活跃执行者]
+    Running -->|租约已过期 / 无 owner| Takeover[原子获取新租约]
+    Takeover --> LoadCP[加载 Checkpoint]
     LoadCP --> CPValid{Checkpoint 有效?}
-    CPValid -->|No| MarkFailed[标记任务 FAILED]
-    CPValid -->|Yes| RestoreState[恢复执行状态]
-    RestoreState --> CheckBudget{预算充足?}
-    CheckBudget -->|No| MarkFailed
-    CheckBudget -->|Yes| ResumeExec[恢复执行]
-    ResumeExec --> ExecSuccess{执行成功?}
-    ExecSuccess -->|Yes| MarkComplete[标记 COMPLETED]
-    ExecSuccess -->|No| CheckRetry{可重试?}
-    CheckRetry -->|Yes| ResumeExec
-    CheckRetry -->|No| MarkFailed
-    MarkFailed --> NextTask{还有任务?}
-    MarkComplete --> NextTask
-    NextTask -->|Yes| LoadCP
-    NextTask -->|No| Ready
+    CPValid -->|否| MarkFailed[标记 FAILED]
+    CPValid -->|是| Resume[从 Checkpoint 恢复执行]
+    Scan --> Waiting{WAITING_APPROVAL?}
+    Waiting -->|审批 pending 且未过期| Keep[保持等待]
+    Waiting -->|已决策 / 已过期| ResumeDecision[按决策恢复或终结]
+    Waiting -->|审批缺失 / 不一致| FailInconsistent[标记 FAILED 并记录原因]
 ```
 
 ---
@@ -745,7 +743,7 @@ class TokenTracker:
 **首版执行模式**：
 - 单实例部署
 - 有界并发控制
-- 持久化状态 + 启动恢复检查
+- 持久化状态 + 启动/周期恢复扫描
 - 多实例和独立 Worker 作为后续演进方案
 
 ### 5.2 asyncio 执行管理
@@ -753,7 +751,8 @@ class TokenTracker:
 #### 5.2.1 执行管理器
 
 **设计约束（审查修订）**：
-- 并发控制**只由 Semaphore 负责**，`running_tasks` 字典仅用于取消跟踪，不再做数量预检（避免检查-创建竞争）。
+- 本进程执行槽位只由 Semaphore 负责；`running_tasks` 字典仅用于取消跟踪。用户级并发
+  准入由 PostgreSQL 用户行锁 + 活动 Run/Task 计数完成，不由 Semaphore 决定。
 - 每个执行必须先在数据库**获取执行所有权（租约）**后才能运行，内存状态不作为所有权依据。
 - 提交策略（Batch 03 校准）：Dispatcher 在 Semaphore 槽位可用后领取 pending Run；不因本地槽位暂满而拒绝已持久化的 Run。Semaphore 只约束本进程，不是数据库所有权。
 
@@ -778,11 +777,8 @@ class ExecutionManager:
         if self._shutdown:
             raise RuntimeError("ExecutionManager is shutting down")
 
-        # 超限拒绝：由 dispatcher 在创建任务前持有槽位；不得读取 Semaphore 私有属性。
-        # 下方为接口示意，真实实现见 Phase 02 Batch 03。
-        if self.semaphore.locked():
-            raise ConcurrencyLimitExceeded("Max concurrent tasks reached")
-
+        # 伪代码：真实 Dispatcher 在本地槽位可用后领取 pending Run。
+        # 不得用 semaphore.locked() 判断跨进程所有权或数据库并发准入。
         exec_task = asyncio.create_task(
             self._execute_with_semaphore(task_id, run_id, coro)
         )
@@ -878,7 +874,7 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
             await asyncio.wait(self.running_tasks.values(), timeout=timeout)
 
             # 3. 取消剩余任务；数据库中 RUNNING 状态保持不变，
-            #    由启动恢复检查按租约过期后接管，不在这里强行标记终态
+            #    由周期恢复扫描按租约过期后接管，不在这里强行标记终态
             for task in self.running_tasks.values():
                 task.cancel()
 
@@ -897,14 +893,14 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| max_concurrent_tasks | 5 | 全局最大并发任务数 |
+| max_concurrent_tasks | 5 | 本进程最大执行槽位数 |
 | max_user_concurrent | 3 | 单用户最大并发任务数 |
 | task_timeout | 1800 | 单任务最大执行时间（秒） |
 | step_timeout | 300 | 单步骤最大执行时间（秒） |
 | tool_timeout | 60 | 单工具调用超时时间（秒） |
 
 **并发控制实现**：
-- 全局并发：asyncio.Semaphore（仅本进程）
+- 本进程执行槽位：asyncio.Semaphore（仅本进程，不是跨进程/全局并发控制）
 - 用户并发：PostgreSQL 用户行锁 + 活动 Run/Task 计数原子准入（Batch 03）；Redis 只做缓存/健康检查，不参与执行权判定
 - 任务超时：asyncio.wait_for
 - 工具超时：httpx timeout + asyncio.wait_for
@@ -1004,68 +1000,31 @@ async def execute_with_timeout(
 - 状态变更先写数据库，再推送事件
 - 使用数据库事务保证一致性
 
-### 5.7 应用启动恢复检查
+### 5.7 Recovery：启动检查与周期扫描
 
-**恢复覆盖范围（P0-001/P0-004 修复）**：启动检查必须覆盖三种非终态，而非仅 RUNNING：
+**实现位置**：`app/agent/recovery.py`。`ExecutionCoordinator.start()` 启动 Recovery 循环；
+启动后立即执行首轮 `scan_once()`，随后按 `TASKFORGE_RECOVERY_SCAN_INTERVAL_SECONDS`
+（默认 15 秒）周期扫描。恢复不是只在应用启动时执行一次。
+
+**恢复覆盖范围**：
 
 | Run 状态 | 恢复动作 |
 |---|---|
-| PENDING | 已创建但未被调度（含创建后崩溃窗口）。创建时间超过调度阈值（如 10 秒）的，重新提交调度。 |
-| RUNNING | 仅在**租约已过期**时接管（获取新租约后）从 Checkpoint 恢复；租约未过期说明仍有活跃执行者，跳过。 |
-| WAITING_APPROVAL | 不自动恢复执行。校验关联审批：已过期审批按超时拒绝处理并推进状态机；未过期审批保持等待。 |
+| PENDING | 先做孤儿协调：Task 已删除/终态时收敛 Run；其余通过 Dispatcher 的原子 `claim_next_pending` 重新调度。 |
+| RUNNING | 仅在租约已过期或没有 owner 时原子接管；租约未过期说明仍有活跃执行者，跳过。接管后从 Checkpoint 恢复；无法恢复时标记 FAILED。 |
+| WAITING_APPROVAL | 审批 pending 且未过期：跳过等待；已批准/已拒绝/已过期：携带决策快照恢复；审批缺失或不一致：FAILED 并记录原因。 |
 
-**恢复检查流程**：
-
-```
-服务启动
-    ↓
-查询 PENDING / RUNNING / WAITING_APPROVAL 状态的 Run
-    ↓
-按状态分流：
-    ├─ PENDING → 超过调度阈值 → 重新提交调度
-    ├─ RUNNING → 租约已过期？
-    │       ├─ 否 → 跳过（仍有活跃执行者）
-    │       └─ 是 → acquire_lease 原子接管
-    │                 ├─ 失败 → 跳过（被其他上下文抢先）
-    │                 └─ 成功 → 加载 Checkpoint → 恢复/标记失败
-    └─ WAITING_APPROVAL → 审批已过期？
-            ├─ 是 → 按超时拒绝推进状态机
-            └─ 否 → 保持等待
-```
+**审批超时**：每轮先调用 `ApprovalService.expire_due()`，把到期 pending 审批持久化为
+`expired` 并追加事件；审批超时采用“惰性判定 + 恢复扫描”双通道，不依赖进程内定时器。
 
 **实现要点**：
 
-```python
-async def recovery_check(app: FastAPI) -> None:
-    """应用启动时的恢复检查（全状态覆盖 + 租约防重入）"""
-    async with get_db_session() as session:
-        # 1. PENDING：补调度（覆盖创建后崩溃窗口）
-        pending_runs = await find_stale_pending_runs(session, threshold_seconds=10)
-        for run in pending_runs:
-            await reschedule_run(run)
-
-        # 2. RUNNING：仅接管租约已过期的执行
-        running_runs = await find_runs_by_status(session, RunStatus.RUNNING)
-        for run in running_runs:
-            acquired = await acquire_lease(run.id, INSTANCE_ID)
-            if not acquired:
-                continue  # 仍有活跃执行者或被抢先，禁止重复执行
-            try:
-                await recover_execution(run)
-            except RecoveryError as e:
-                await mark_run_failed_with_version(run, f"Recovery failed: {e}")
-
-        # 3. WAITING_APPROVAL：惰性处理审批超时
-        waiting_runs = await find_runs_by_status(session, RunStatus.WAITING_APPROVAL)
-        for run in waiting_runs:
-            await expire_overdue_approvals(run)
-```
-
-**恢复策略**：
-- 恢复操作必须**幂等可重入**：重复执行恢复检查不会产生额外副作用。
-- 优先从 Checkpoint 恢复；无法恢复的任务标记为 FAILED（原因明确）。
-- 恢复失败不影响服务启动；恢复过程记录审计日志。
-- 审批超时采用"惰性判定 + 定时扫描"双通道，不依赖进程内定时器。
+- 恢复必须幂等可重入；重复扫描不得产生额外副作用。
+- 本地执行槽位由 Semaphore 限制；没有本地槽位时，Recovery 不获取数据库租约，也不阻塞扫描。
+- 接管必须使用 `execution_owner + lease_generation` 原子 fence；旧执行者的写入会被拒绝。
+- 恢复失败不伪造终态；明确的孤儿/不一致才写 FAILED，其余留待下一轮。
+- 每批候选有界（默认 20），避免长审批队列或大量 Run 阻塞后续扫描。
+- 业务数据库是事实来源；Checkpoint 与业务冲突时以业务表为准。
 
 ### 5.8 Checkpoint 协调与原子 Fencing
 
@@ -1101,50 +1060,37 @@ async def recovery_check(app: FastAPI) -> None:
 - 使用 `python -m app.agent.checkpoint_cli setup` 独立初始化；advisory lock 防止并发初始化。
 - 普通应用启动只校验表存在，不执行 DDL；`TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP=true` 仅本地开发使用。
 
-### 5.9 SSE 事件推送
+### 5.9 SSE 事件推送（PostgreSQL 轮询）
 
-**事件推送架构**：
+**实际链路**：
 
 ```
-Agent 执行节点
+Agent 节点 / Application Service
+    ↓ 追加事件
+PostgreSQL task_events（append-only；Run 级 sequence_number）
+    ↓ SSEStreamService 按 sequence_number > Last-Event-ID 轮询
+公开事件白名单投影（schemas/event.py）
     ↓
-生成执行事件
+HTTP text/event-stream
     ↓
-写入 task_events 表（持久化）
-    ↓
-推送到 SSE 连接管理器
-    ↓
-广播给订阅的客户端
+前端 Fetch + ReadableStream（Bearer Header + Last-Event-ID）
 ```
 
-**SSE 连接管理**：
+**关键语义**：
 
-```python
-class SSEConnectionManager:
-    """SSE 连接管理器"""
-
-    def __init__(self):
-        self.connections: dict[str, set[asyncio.Queue]] = {}
-
-    async def subscribe(self, run_id: str) -> asyncio.Queue:
-        """订阅任务事件"""
-        queue = asyncio.Queue()
-        if run_id not in self.connections:
-            self.connections[run_id] = set()
-        self.connections[run_id].add(queue)
-        return queue
-
-    async def unsubscribe(self, run_id: str, queue: asyncio.Queue) -> None:
-        """取消订阅"""
-        if run_id in self.connections:
-            self.connections[run_id].discard(queue)
-
-    async def broadcast(self, run_id: str, event: TaskEvent) -> None:
-        """广播事件"""
-        if run_id in self.connections:
-            for queue in self.connections[run_id]:
-                await queue.put(event)
-```
+- PostgreSQL 是唯一可靠事件来源；SSE **不是**进程内队列广播，也不依赖 Redis Pub/Sub。
+- `Last-Event-ID` 是 Run 级恢复游标；服务端校验 Run 归属与游标上界后，从
+  `task_events.sequence_number > cursor` 继续读取。
+- 公开事件采用显式白名单。内部事件被过滤，因此客户端看到的 SSE `id` 允许出现缺口；
+  客户端只按 id 单调递增去重，不得要求连续。
+- 心跳是 SSE 注释帧 `: heartbeat`，不携带 `id/event/data`，不消耗序号。
+- 连接生命周期发送 `: token_expired`、`: connection_expired`、`: server_shutdown`；
+  终态事件排空后关闭连接。
+- REST 是 Task/Run/Step/Tool/Token/最终回答的权威来源；SSE 只改变实时展示，
+  不用 SSE 预览拼装完整 `final_answer`，也不用 SSE 计算 Token。
+- 每用户最多 5 条并发连接（超出 HTTP 429）；单连接最长 900 秒；发送有超时上界。
+- `SSEConnectionManager` 只管理每用户连接配额与停机协调，不管理事件广播。
+- 单实例、无跨实例实时广播；不得宣称 SSE 具备跨进程全局能力。
 
 ### 5.10 风险与限制
 
@@ -1174,7 +1120,7 @@ class SSEConnectionManager:
 
 **进程崩溃风险**：
 - 进程崩溃导致内存中执行任务丢失
-- 缓解：Checkpoint 持久化 + 全状态启动恢复检查 + 执行租约
+- 缓解：Checkpoint 持久化 + 全状态启动/周期恢复扫描 + 执行租约
 - 限制：正在执行的工具调用结果可能未知，按 uncertain 策略处理
 
 **服务重启风险**：
@@ -1328,6 +1274,7 @@ app/services/tool_execution.py
   拒绝。系统仍只承诺 at-least-once 调度 + 幂等去重，不承诺外部工具副作用
   exactly-once。
 - 本批次未实现 Coordinator、完整 Agent Graph、审批 API、SSE、恢复扫描或心跳。
+  （仅代表 Batch 02 时点；04-B 已实现 SSE，03-D 已实现 Recovery，见 §5.7、§5.9、§10。）
 
 ---
 
@@ -1352,7 +1299,7 @@ app/services/tool_execution.py
 - 前端只消费已有真实 REST API；任务 Token 汇总与 `current_stage` 后端不存在，
   因此不展示或仅展示 Run 级真实 `token_usage`。
 - 执行流程是 UI 派生视图，不是后端阶段字段。
-- SSE 仅预留类型；04-C-1 不建立事件流连接。
+- SSE 仅预留类型；04-C-1 不建立事件流连接。（04-C-3 已实现，见 §10。）
 - 文档与实现的偏差记录在 `docs/FRONTEND_DESIGN.md` 第七章。
 
 ### 9.4 主题与 Mock
@@ -1365,3 +1312,43 @@ app/services/tool_execution.py
 
 本补充不修改 Python Only、FastAPI、LangGraph、千问运行时、PostgreSQL、Redis、
 Milvus、JWT+Refresh、进程内执行、单主 Agent、Checkpointer 等冻结决策。
+
+---
+
+## 十、Batch 04-B / 04-C-3 实现补充（2026-11-30）
+
+### 10.1 事件与 SSE
+
+- `task_events` 为 append-only 事件账本；`sequence_number` 由
+  `execution_runs.last_event_sequence` 原子分配，Run 内唯一且单调递增。
+- SSE 服务端从 PostgreSQL 轮询，不依赖进程内广播/队列；`Last-Event-ID` 是恢复游标。
+- 公开事件白名单只投影安全字段；内部事件（预算、attempt、验证缓存、恢复调度等）不公开。
+- 公开事件 ID 允许缺口；客户端只按 id 单调递增去重。
+- 终态事件排空后关闭；连接到期/Token 到期/停机分别发送注释帧。
+
+### 10.2 审批与 HITL
+
+- `ApprovalService` 负责创建、批准、拒绝、超时与幂等决策；审批本身不执行工具。
+- 决策后由 `RecoveryService` 原子接管 Run，从 Checkpoint 恢复；`approval_gate` 只读取
+  数据库中的真实决策，不信任 resume 值。
+- 批准成功只代表授权写入成功，不代表工具已执行；拒绝后的 Task/Run/ToolResult 以真实
+  Runtime 持久化结果为准。
+- 生产 Tool Registry 当前只有 `calculator` 与 `get_current_time`，二者
+  `requires_approval=False`；`test_approval_tool` 仅存在于隔离 E2E 装配。
+
+### 10.3 前端
+
+- Vue 3 + TypeScript strict + Pinia + Vue Router + Tailwind CSS + reka-ui。
+- Run 级 SSE 使用 Fetch + ReadableStream；AbortController + 代际计数拒绝迟到帧。
+- 重连 1–15 秒、最多 6 次；失败预算只在新业务事件或稳定 ≥10 秒后重置；
+  `token_expired` 最多刷新 2 次。
+- 终态事件必须由 REST 确认后才显示“已结束”；断线不等于任务失败。
+- Token 只来自选中 Run 的 `token_usage`；最终回答只来自 completed Task 的 `final_answer`。
+- access/refresh Token 只存内存；唯一 Web Storage 键为 `taskforge.theme`。
+
+### 10.4 生产边界
+
+- 单实例、单 Uvicorn Worker；进程内 Semaphore 只限制本进程槽位。
+- 数据库租约 + `lease_generation` 是执行所有权；不是跨进程信号量。
+- SSE 无跨实例广播；Redis 当前只用于 readiness，不参与事件分发。
+- Milvus、长期记忆、文件/Artifact 存储尚未接入。

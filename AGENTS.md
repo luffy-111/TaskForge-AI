@@ -8,7 +8,9 @@
 
 - `docs/ARCHITECTURE.md`、`docs/FRONTEND_DESIGN.md`、`docs/DATABASE.md`、`docs/AGENT_DESIGN.md` 为当前基线。
 - `docs/DECISIONS.md` 中的 ADR 为冻结决策，未经批准不得修改。
-- 前端批次交接与验收证据见 `docs/PHASE_02_BATCH_04C1_REPORT.md`。
+- 前端批次交接与验收证据见 `docs/PHASE_02_BATCH_04C3_REPORT.md` 与
+  `docs/PHASE_02_BATCH_04C3_ARCH_REVIEW.md`；文档治理证据见
+  `docs/PHASE_02_BATCH_04D0_READONLY_REPORT.md` 与 `docs/PHASE_02_BATCH_04D0_REPORT.md`。
 
 ## 开工前检查
 
@@ -39,7 +41,7 @@ git log --oneline -5
 5. 真实 API 优先；不得伪造指标、演示数据或“执行中/已完成”状态。
    `Task.total_tokens` 不更新，不得当作真实 Token 汇总展示。
 6. Mock 只在 `npm run dev:mock` 的 Vite dev middleware 生效，不得进入生产 bundle。
-7. 页面后续批次不得自行进入；TaskDetail/SSE/审批页面等待明确指令。
+7. 页面后续批次不得自行进入；04-D 各阶段必须逐阶段批准，04-D-1 前不得修改生产代码、测试或 Migration。
 8. 前端门禁：`npm ci && npm run type-check && npm run lint && npm run format:check &&
    npm run test && npm run build && npm run test:e2e`。
 
@@ -54,14 +56,19 @@ git log --oneline -5
 
 每批任务完成后提供：变更清单、测试命令与结果、安全边界核对、未完成项与风险。
 
-## 当前项目状态（2026-11-29）
+## 当前项目状态（2026-11-30）
 
-- 当前基线：`main` / `4e5c7e8bb5544042f50985db2e1b3e39d0bbabf3`；工作区保留
-  Batch 04-C-3 前端、测试、文档与截图变更，尚未提交。
-- 已完成：Phase 02 Batch 01–04-A；Batch 04-B 已 Final Closure 验收为 **CLOSED**；
-  Batch 04-C-1、04-C-1.1 已验收并提交；Batch 04-C-2 已交付（真实 Qwen 验收通过报告
-  审查），等待用户人工视觉验收与手动归档；Batch 04-C-3 已交付，等待人工验收。
-- 04-C-3 门禁（2026-11-29）：type-check / lint / format:check 通过；
+- 当前 Git 基线：`main` / `61ce6c2dc0bc5a842defebef3a701b492683eb79`（04-C-3 提交，
+  父提交 `4e5c7e8bb5544042f50985db2e1b3e39d0bbabf3`）。04-D-0-W 的文档修改尚未提交；
+  工作区若出现文档变更，属于本轮未提交交付物，不得误报为已产生新提交。
+- 批次状态：
+  - Phase 02 Batch 01–04-B 已完成；04-B 报告口径为 CLOSED（范围内）。
+  - Batch 04-C-1、04-C-1.1、04-C-2 报告口径为 DELIVERED/已交付；其中 04-C-1.1
+    报告明确“DELIVERED，未 CLOSED”，04-C-2 的最终人工归档状态未在本轮确认。
+    历史 04-A 报告为 PARTIAL（凭据暴露待轮换），不得擅自改为 CLOSED。
+  - Batch 04-C-3 已由用户于 2026-11-30 确认人工验收通过并正式归档；架构审查为
+    APPROVED。
+- 04-C-3 门禁（2026-11-29，当前 HEAD 已包含）：type-check / lint / format:check 通过；
   Vitest **32 files / 220 passed**；Playwright **30 passed**（主套件 26 + 真实
   Runtime/FakeProvider 4）；build 通过；生产 bundle 无 Element Plus/Mock；
   后端 `uv run pytest -q` **652 passed**、Ruff 200 files、mypy 123 files、
@@ -71,6 +78,22 @@ git log --oneline -5
   公开实时事件面板、审批中心（列表/详情/批准/拒绝）、任务详情 HITL、结构化最终回答
   三层展示、精度感知时长与文案精简。无后端生产代码/Migration/Python 依赖变更；
   测试专用审批工具只存在于隔离 E2E 装配；未调用真实千问。
+- 当前架构事实（后续批次必须沿用）：
+  - 单实例、单 Uvicorn worker、FastAPI 进程内异步执行。`asyncio.Semaphore` 默认 5，
+    只限制**本进程**执行槽位，不是跨进程全局并发控制；用户级并发由 PostgreSQL 用户行锁 +
+    活动 Run/Task 计数原子准入（默认每用户 3）。
+  - Dispatcher 从 PostgreSQL 领取 pending Run；`execution_owner`、`lease_generation`、
+    `lease_expires_at` 是执行所有权；所有执行侧写入按 owner + generation fence。
+  - LangGraph PostgreSQL Checkpointer 保存图状态；业务数据库是事实来源；执行侧
+    Checkpoint 写入与 fence 校验在同一事务/同一连接内完成。
+  - `RecoveryService` 启动后按 `TASKFORGE_RECOVERY_SCAN_INTERVAL_SECONDS`（默认 15s）
+    周期扫描 PENDING、租约过期的 RUNNING、WAITING_APPROVAL；审批过期由
+    `ApprovalService.expire_due()` 处理。恢复失败不得伪造终态。
+  - SSE 只读 PostgreSQL `task_events`；服务端按 `sequence_number > Last-Event-ID` 轮询，
+    经公开事件白名单投影为 SSE；不依赖进程内广播或内存队列；REST 是业务状态权威。
+  - 生产 Tool Registry 只有 `calculator` 与 `get_current_time`，均 low risk 且
+    `requires_approval=False`；`test_approval_tool` 仅存在于隔离 E2E 装配，不进入生产。
+    因此生产环境当前无法自然触发人工审批链路。
 - 04-C-3 关键语义（后续批次必须沿用）：
   - SSE 只连接当前选中且非终态 Run；切换/卸载/退出/Token 清空/终态必须
     `AbortController.abort()`，并以代际计数拒绝迟到帧；历史终态 Run 只用 REST。
@@ -115,7 +138,17 @@ git log --oneline -5
   `token_expired` 无界刷新）与 8 个 P2；详见
   `docs/PHASE_02_BATCH_04C3_ARCH_REVIEW.md`。审查后前端 220 个 Vitest、30 个
   Playwright 全部通过，后端 652 个测试未受影响。
-- 下一阶段：Batch 04-D **尚未开始**；必须等待用户人工验收 04-C-3、架构审查及明确指令。
+- 当前阶段：Batch 04-D-0-R 只读审查完成；04-D-0-W 文档治理已交付，等待用户验收；
+  **不得自行进入 04-D-1**。后续顺序：
+  04-D-1-R 只读预检 → 04-D-1-W 确定性基础设施验收 → 04-D-2 FakeProvider 功能验收 →
+  04-D-3 真实 Qwen 最小场景（单独授权）→ 04-D-4 视觉/体验 → 04-D-5 上线准备。
   04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
+- 真实 Qwen 预算冻结（仅 04-D-3，且需单独授权）：单任务最多 6 次模型调用、20,000 Token；
+  整批最多 30 次模型调用、60,000 Token；调用前检查、调用后核算；出现预算不足、
+  usage 无法确认、重复执行风险或账本状态不确定时停止。04-D-1/04-D-2 全部使用
+  FakeProvider，不消耗真实 Qwen 额度。
+- 审批验收路径（04-D 待确认）：生产无 `requires_approval` 工具；默认使用隔离 E2E
+  `test_approval_tool` + FakeProvider。若需要真实 Qwen 审批，优先在隔离装配中替换
+  Provider（测试装配变更）；若要新增生产审批工具，属于后端生产代码变更，必须单独批准。
 - 独立未关闭安全事件：历史 Qwen API Key 会话暴露事件继续未关闭，不得宣称已轮换或已关闭。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。
