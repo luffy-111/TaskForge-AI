@@ -603,3 +603,57 @@ async def test_lease_loss_during_verification_cache_save_is_not_swallowed(
     async with session_factory() as session:
         run = await session.get(ExecutionRun, fixture.run_id)
     assert run is not None and run.status == "running"
+
+
+async def test_invalid_replanner_output_stops_without_overwriting_persisted_plan(
+    graph_settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """04-D-2 A4: an invalid replan candidate is bounded and cannot overwrite v1."""
+    fixture = await _create_run(session_factory, objective="非法重规划有界失败")
+    provider = FakeProvider(
+        [
+            _response(_plan_payload([_step_payload("bad", tool_args={"expression": "1/0"})])),
+            # Replanner response: unknown tool -> valid JSON, invalid plan candidate.
+            _response(
+                _plan_payload([_step_payload("ghost", tool_name="ghost_tool", tool_args={})])
+            ),
+        ]
+    )
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,
+    )
+
+    outcome = await handler.run(fixture.context())
+
+    assert outcome.status == "stage_completed"
+    assert outcome.stage_outcome == "invalid_plan"
+    assert outcome.final_answer is None
+    assert outcome.failure_reason is not None and "invalid_replan" in outcome.failure_reason
+    # Initial plan + exactly one replanner attempt: no unbounded retry loop.
+    assert len(provider.requests) == 2
+
+    steps = await _steps(session_factory, fixture.run_id)
+    assert {step.plan_version for step in steps} == {1}
+    assert [step.logical_id for step in steps] == ["bad"]
+    assert steps[0].status == "failed"
+    assert all(step.logical_id != "ghost" for step in steps)
+    assert len(await _calls(session_factory, fixture.run_id)) == 1
+
+    event_types = await _event_types(session_factory, fixture.run_id)
+    assert event_types.count("replan_started") == 1
+    assert event_types.count("plan_updated") == 0
+    assert event_types.count("run_completed") == 0
+    assert event_types.count("run_failed") == 0
+
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, fixture.run_id)
+        task = await session.get(Task, fixture.task_id)
+        assert run is not None and run.status == "running"
+        assert task is not None and task.status == "running"
+        assert task.final_answer is None
+        assert run.replan_count == 1

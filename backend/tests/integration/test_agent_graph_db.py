@@ -30,6 +30,7 @@ from app.providers.schemas import LLMResponse, TokenUsage
 from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository, LeaseFence
 from app.repositories.user import UserRepository
 from app.services.run import RunStateService
+from app.tools.calculator import CalculatorTool
 from app.tools.current_time import CurrentTimeTool
 from app.tools.registry import ToolRegistry, build_default_registry
 from tests.conftest import make_settings
@@ -954,3 +955,154 @@ async def test_old_generation_cannot_resume_graph(
     with pytest.raises(LeaseLostError):
         await handler.run(fixture.context())
     assert provider.requests == []
+
+
+async def test_complex_dag_executes_multiple_ready_steps_and_multi_dependencies_in_order(
+    graph_settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """04-D-2 A1: two ready roots, a multi-dependency step and a reasoning tail."""
+    fixture = await _create_run(session_factory, objective="复杂 DAG 顺序验收")
+    provider = FakeProvider(
+        [
+            _response(
+                _plan_payload(
+                    [
+                        _step_payload("calc_a", tool_args={"expression": "1+1"}),
+                        _step_payload("calc_b", tool_args={"expression": "2+2"}),
+                        _step_payload(
+                            "calc_c",
+                            tool_args={"expression": "3+3"},
+                            depends_on=["calc_a", "calc_b"],
+                        ),
+                        _step_payload(
+                            "summary",
+                            tool_name=None,
+                            tool_args={},
+                            depends_on=["calc_c"],
+                        ),
+                    ],
+                    acceptance=["三个计算结果依次为 2、4、6"],
+                )
+            )
+        ]
+    )
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,
+    )
+
+    outcome = await handler.run(fixture.context())
+    assert outcome.status == "stage_completed"
+    assert outcome.stage_outcome == "verified"
+    assert outcome.failure_reason is None
+    assert outcome.plan_version == 1
+
+    steps = await _steps(session_factory, fixture.run_id)
+    assert [step.logical_id for step in steps] == ["calc_a", "calc_b", "calc_c", "summary"]
+    assert [step.step_index for step in steps] == [0, 1, 2, 3]
+    assert all(step.status == "completed" for step in steps)
+    assert steps[2].depends_on == [steps[0].id, steps[1].id]
+
+    events = await _events(session_factory, fixture.run_id)
+    started = [event for event in events if event.event_type == "step_started"]
+    assert [event.event_data["logical_id"] for event in started] == [
+        "calc_a",
+        "calc_b",
+        "calc_c",
+        "summary",
+    ]
+
+    calls = await _calls(session_factory, fixture.run_id)
+    assert [call.tool_name for call in calls] == ["calculator", "calculator", "calculator"]
+    assert [call.status for call in calls] == ["completed", "completed", "completed"]
+    for step, call in zip(steps[:3], calls, strict=True):
+        assert (step.output_data or {}).get("tool_call_id") == str(call.id)
+        assert (step.output_data or {}).get("outcome") == "succeeded"
+    completed = [event for event in events if event.event_type == "step_completed"]
+    assert len(completed) == 4
+    assert [event.event_data["logical_id"] for event in completed] == [
+        "calc_a",
+        "calc_b",
+        "calc_c",
+        "summary",
+    ]
+    assert steps[3].error_message is None
+    assert steps[3].output_data == {
+        "type": "reasoning",
+        "description": "执行步骤",
+    }
+    assert [step.output_data["tool_call_id"] for step in steps[:3]] == [
+        str(call.id) for call in calls
+    ]
+
+
+async def test_two_production_tools_share_one_run_and_final_answer_uses_real_results(
+    graph_settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """04-D-2 A2: calculator + get_current_time in one real Runtime Run."""
+    fixed = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    registry = ToolRegistry([CalculatorTool(), CurrentTimeTool(clock=lambda: fixed)])
+    fixture = await _create_run(session_factory, objective="多工具闭环验收")
+    provider = FakeProvider(
+        [
+            _response(
+                _plan_payload(
+                    [
+                        _step_payload("calc", tool_args={"expression": "(128*36)+579"}),
+                        _step_payload(
+                            "clock",
+                            tool_name="get_current_time",
+                            tool_args={"timezone": "UTC"},
+                            depends_on=["calc"],
+                        ),
+                        _step_payload(
+                            "summary",
+                            tool_name=None,
+                            tool_args={},
+                            depends_on=["clock"],
+                        ),
+                    ],
+                    acceptance=["calculator 结果 5187 且 UTC 时间来自持久化工具结果"],
+                )
+            )
+        ]
+    )
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,
+        registry=registry,
+    )
+
+    outcome = await handler.run(fixture.context())
+    assert outcome.status == "stage_completed"
+    assert outcome.stage_outcome == "verified"
+    assert outcome.final_answer is not None
+    assert "5187" in outcome.final_answer
+    assert "2026-01-02T03:04:05" in outcome.final_answer
+
+    steps = await _steps(session_factory, fixture.run_id)
+    calls = await _calls(session_factory, fixture.run_id)
+    assert [call.tool_name for call in calls] == ["calculator", "get_current_time"]
+    results = [await _results(session_factory, call.id) for call in calls]
+    assert [[item.outcome for item in group] for group in results] == [
+        ["succeeded"],
+        ["succeeded"],
+    ]
+    assert results[0][0].output_data["value"] == 5187
+    assert results[0][0].output_data["display"] == "5187"
+    assert results[1][0].output_data["timezone"] == "UTC"
+    assert results[1][0].output_data["iso8601"].startswith("2026-01-02T03:04:05")
+
+    for step, call, attempt_results in zip(steps[:2], calls, results, strict=True):
+        output = step.output_data or {}
+        assert output["tool_call_id"] == str(call.id)
+        assert output["attempt_number"] == attempt_results[0].attempt_number
+        assert output["data"] == attempt_results[0].output_data

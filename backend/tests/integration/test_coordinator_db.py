@@ -158,6 +158,23 @@ class BlockingHandler:
         return ExecutionOutcome(status="completed", final_answer="done")
 
 
+class ExitingBlockingHandler:
+    """Blocking handler that records coroutine exit for slot-release assertions."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.exited = asyncio.Event()
+        self.contexts: list[ExecutionContext] = []
+
+    async def run(self, context: ExecutionContext) -> ExecutionOutcome:
+        self.contexts.append(context)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.exited.set()
+
+
 class QuickHandler:
     async def run(self, context: ExecutionContext) -> ExecutionOutcome:
         return ExecutionOutcome(status="completed", final_answer="done")
@@ -784,6 +801,43 @@ async def test_dispatcher_respects_process_slots(
         await coordinator.stop()
         await _delete_user(runtime_sessions, first_user)
         await _delete_user(runtime_sessions, second_user)
+
+
+async def test_cancelled_handler_exit_releases_single_process_slot(
+    runtime_sessions: async_sessionmaker[AsyncSession], coordinator_db_url: str
+) -> None:
+    """E-6: user cancellation makes the handler exit and returns the local slot."""
+    user_id, task_id, run_id = await _seed_run(runtime_sessions)
+    handler = ExitingBlockingHandler()
+    coordinator = ExecutionCoordinator(
+        settings=_settings(coordinator_db_url, max_concurrent_tasks=1),
+        session_factory=runtime_sessions,
+        handler=handler,
+    )
+    try:
+        await coordinator.start()
+        await asyncio.wait_for(handler.started.wait(), timeout=3)
+        await _wait_until(lambda: coordinator.available_slots == 0)
+        assert coordinator.manager.active_run_ids == frozenset({run_id})
+
+        async with runtime_sessions() as session:
+            cancelled = await TaskRepository(session, user_id).cancel_if_cancellable(task_id)
+            assert cancelled is not None
+            run = await ExecutionRunRepository(session).cancel_active_for_task(task_id)
+            assert run is not None
+            await session.commit()
+
+        assert coordinator.manager.cancel_local(run_id) is True
+        await asyncio.wait_for(handler.exited.wait(), timeout=3)
+        await _wait_until(
+            lambda: coordinator.available_slots == 1
+            and coordinator.manager.active_run_ids == frozenset()
+        )
+        assert len(handler.contexts) == 1
+        assert handler.contexts[0].run_id == run_id
+    finally:
+        await coordinator.stop()
+        await _delete_user(runtime_sessions, user_id)
 
 
 async def test_dispatcher_backs_off_on_claim_failure(

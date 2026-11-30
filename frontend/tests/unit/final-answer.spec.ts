@@ -82,3 +82,77 @@ describe('verification labels', () => {
     expect(verificationTone('blocked')).toBe('warning')
   })
 })
+
+describe('multi-tool and multi-step structured answers', () => {
+  it('keeps every completed step and tool result without rewriting evidence', () => {
+    const raw = JSON.stringify({
+      stage: '03-c-verified',
+      objective: '多工具验收',
+      verification: {
+        status: 'passed',
+        summary: '两种工具证据一致',
+        unmet_criteria: [],
+        answer_basis: ['calculator 与时钟结果均为真实持久化证据'],
+        checks: [{ code: 'tool_evidence_complete', passed: true, message: 'ok' }],
+        evidence: [
+          { kind: 'step', id: 'step-calc' },
+          { kind: 'tool_result', id: 'result-calc' },
+          { kind: 'tool_result', id: 'result-clock' },
+        ],
+      },
+      acceptance_criteria: ['结果 5187', '时间来自工具'],
+      completed_steps: [
+        {
+          id: 'calc',
+          name: '计算',
+          status: 'completed',
+          tool_name: 'calculator',
+          output: { value: 5187 },
+        },
+        {
+          id: 'clock',
+          name: '取时间',
+          status: 'completed',
+          tool_name: 'get_current_time',
+          output: { timezone: 'UTC' },
+        },
+        {
+          id: 'summary',
+          name: '总结',
+          status: 'completed',
+          tool_name: null,
+          output: { type: 'reasoning' },
+        },
+      ],
+      tool_results: [
+        { tool_name: 'calculator', outcome: 'succeeded', attempt_number: 1, data: { value: 5187 } },
+        {
+          tool_name: 'get_current_time',
+          outcome: 'succeeded',
+          attempt_number: 2,
+          data: { timezone: 'UTC' },
+        },
+      ],
+    })
+    const parsed = parseFinalAnswer(raw)
+    expect(parsed?.completedSteps.map((step) => step.id)).toEqual(['calc', 'clock', 'summary'])
+    expect(parsed?.toolResults.map((item) => item.toolName)).toEqual([
+      'calculator',
+      'get_current_time',
+    ])
+    expect(parsed?.toolResults[1]?.attemptNumber).toBe(2)
+    expect(parsed?.toolResults[0]?.data).toEqual({ value: 5187 })
+    expect(parsed?.verification.evidence).toHaveLength(3)
+  })
+
+  it('does not invent a structured answer for failed, cancelled or truncated payloads', () => {
+    expect(parseFinalAnswer('')).toBeNull()
+    expect(
+      parseFinalAnswer('{"stage":"03-c-verified","verification":{"status":"passed"}'),
+    ).toBeNull()
+    expect(
+      parseFinalAnswer(JSON.stringify({ verification: { summary: '执行失败' } }))?.verification
+        .status,
+    ).toBe('unknown')
+  })
+})

@@ -44,7 +44,7 @@ git log --oneline -5
 7. 页面后续批次不得自行进入；04-D 各阶段必须逐阶段批准。04-D-1-W 已获授权并完成
    CD-01 至 CD-08 修复；归档前专项复核见
    `docs/PHASE_02_BATCH_04D1_FINAL_REVIEW.md`，结论 APPROVED，未 CLOSED。
-   未获新授权不得进入 04-D-2 或修改生产架构。
+   未获新授权不得进入 04-D-3 或修改生产架构。
 8. 前端门禁：`npm ci && npm run type-check && npm run lint && npm run format:check &&
    npm run test && npm run build && npm run test:e2e`。
 
@@ -61,9 +61,9 @@ git log --oneline -5
 
 ## 当前项目状态（2026-11-30）
 
-- 当前 Git 基线：`main` / `0971bba85b61a5c6b8a05a2aa746a00142491551`（04-D-0 文档提交，
-  父提交 `61ce6c2dc0bc5a842defebef3a701b492683eb79`）。04-D-1-W 的生产代码、测试与
-  文档变更尚未提交；工作区若出现相关变更，属于本轮未提交交付物，不得误报为已产生新提交。
+- 当前 Git 基线：`main` / `2886cb2c3f0ba2791d84dd936bca2dae74d08bc3`（04-D-1-W 修复
+  提交，父提交 `0971bba85b61a5c6b8a05a2aa746a00142491551`）。04-D-2-W 的测试、文档与
+  截图变更尚未提交；工作区若出现相关变更，属于本轮未提交交付物，不得误报为已产生新提交。
 - 批次状态：
   - Phase 02 Batch 01–04-B 已完成；04-B 报告口径为 CLOSED（范围内）。
   - Batch 04-C-1、04-C-1.1、04-C-2 报告口径为 DELIVERED/已交付；其中 04-C-1.1
@@ -141,12 +141,12 @@ git log --oneline -5
   `token_expired` 无界刷新）与 8 个 P2；详见
   `docs/PHASE_02_BATCH_04C3_ARCH_REVIEW.md`。审查后前端 220 个 Vitest、30 个
   Playwright 全部通过，后端 652 个测试未受影响。
-- 当前阶段：04-D-0-R / 04-D-0-W / 04-D-1-R 已完成；04-D-1-W 已交付并通过归档前
-  专项复核（APPROVED，未 CLOSED），**等待用户人工验收**，尚未进入 04-D-2，
+- 当前阶段：04-D-0-R / 04-D-0-W / 04-D-1-R / 04-D-2-R 已完成；04-D-1-W 已交付并
+  通过归档前专项复核（APPROVED，未 CLOSED）。**04-D-2-W 已交付并通过证据收口
+  （APPROVED，未 CLOSED），等待用户人工验收与手动归档**，尚未进入 04-D-3，
   不得自行进入。后续顺序：
-  04-D-2 FakeProvider 功能验收 → 04-D-3 真实 Qwen 最小场景（单独授权）→
-  04-D-4 视觉/体验 → 04-D-5 上线准备。04-D 待办见
-  `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
+  04-D-3 真实 Qwen 最小场景（单独授权）→ 04-D-4 视觉/体验 → 04-D-5 上线准备。
+  04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
   - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
   - CD-02：`refresh()` 增加选择代际，迟到刷新不得回退用户选中的 Run。
@@ -165,6 +165,17 @@ git log --oneline -5
   **27 + 4 = 31 passed**（主套件含新增跨账号隔离用例，Runtime 套件不变）；type-check /
   lint / format:check / build 通过；历史截图 33 个文件逐文件 SHA-256 与
   `docs/screenshots/04-d/04-d-1/historical-sha256.json` 一致。
+- 04-D-2-W Agent 核心能力综合验收（2026-11-30，工作区未提交）：新增 5 个后端
+  PostgreSQL/Graph/Checkpoint 场景与 3 个真实 Runtime Playwright 场景；后端 **661 passed**
+  （收口前），Vitest **33 files / 246 passed**，Playwright **27 + 7 = 34 passed**；
+  04-D-2-R 的 A9 running 取消浏览器 E2E 已补齐；Conversation + 最终 Message 采用
+  API + 浏览器联合验收；审批超时为 Graph/DB 级（未新增 HTTP 浏览器超时场景）；
+  未调用真实 Qwen。证据收口 E-1 至 E-6 已完成：复杂 DAG 精确断言与 step_completed
+  计数；恢复术语改为同进程新 owner/generation 接管（generation takeover）；补充
+  FakeProvider 能力边界与 04-D-3 预算/隔离/凭据准入；新增非法重规划图外 Finalization
+  终态测试与取消后 Handler 退出/单槽位释放测试。收口专项 3 passed + E-5 复跑 1 passed，
+  Ruff 通过；未重跑全量，历史 661/246/34 不得表述为收口后新结果。归档前证据核对与
+  收口后结论为 APPROVED（未 CLOSED）。
 - 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
   逐项复核通过，额外修复：
   - CD-01：旧 `runLoop` 迟到 `finally` 不得清空新连接的 controller / `openedAt`。

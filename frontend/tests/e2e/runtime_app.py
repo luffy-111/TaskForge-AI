@@ -77,10 +77,54 @@ PLAN_PAYLOAD: dict[str, object] = {
     "acceptance_criteria": ["最终结果为 5187"],
 }
 
+MULTI_STEP_PLAN_PAYLOAD: dict[str, object] = {
+    "steps": [
+        {
+            "id": "calc_a",
+            "name": "计算 A",
+            "description": "calculator 计算 1+1",
+            "tool_name": "calculator",
+            "tool_args": {"expression": "1+1"},
+            "depends_on": [],
+            "completion_criteria": ["返回 2"],
+        },
+        {
+            "id": "calc_b",
+            "name": "计算 B",
+            "description": "calculator 计算 2+2",
+            "tool_name": "calculator",
+            "tool_args": {"expression": "2+2"},
+            "depends_on": [],
+            "completion_criteria": ["返回 4"],
+        },
+        {
+            "id": "calc_c",
+            "name": "计算 C",
+            "description": "calculator 计算 3+3，依赖 A 与 B",
+            "tool_name": "calculator",
+            "tool_args": {"expression": "3+3"},
+            "depends_on": ["calc_a", "calc_b"],
+            "completion_criteria": ["返回 6"],
+        },
+        {
+            "id": "summary",
+            "name": "汇总结论",
+            "description": "依据三个持久化计算结果汇总结论",
+            "tool_name": None,
+            "tool_args": {},
+            "depends_on": ["calc_c"],
+            "completion_criteria": ["引用真实工具证据"],
+        },
+    ],
+    "acceptance_criteria": ["三个计算结果依次为 2、4、6，且答案引用真实证据"],
+}
+
 # Test-only marker: the Planner prompt contains the objective; this string
 # selects the approval plan. It never reaches production code or the real Qwen.
 APPROVAL_OBJECTIVE_MARKER = "需要人工审批的受控工具"
 SLOW_OBJECTIVE_MARKER = "慢速实时验收"
+MULTI_STEP_OBJECTIVE_MARKER = "多步骤综合验收"
+RUNNING_CANCEL_OBJECTIVE_MARKER = "运行中取消验收"
 APPROVAL_PLAN_PAYLOAD: dict[str, object] = {
     "steps": [
         {
@@ -188,9 +232,15 @@ class RuntimeFakeProvider(BaseProvider):
         permit = await attempt_guard.before_attempt(60.0) if attempt_guard is not None else None
         verifier = _is_verifier(request)
         if not verifier:
+            objective = _objective_text(request)
+            if RUNNING_CANCEL_OBJECTIVE_MARKER in objective:
+                # Deterministic barrier: the real Run is running while planning
+                # is blocked. The test cancels the Task; handler cancellation
+                # aborts this await and must not write a success terminal.
+                await asyncio.Event().wait()
             # Keep the real "running" phase observable for SSE/UI acceptance.
             # Only the external model transport is delayed; graph/tools are real.
-            await asyncio.sleep(4.0 if SLOW_OBJECTIVE_MARKER in _objective_text(request) else 1.0)
+            await asyncio.sleep(4.0 if SLOW_OBJECTIVE_MARKER in objective else 1.0)
         payload = _verifier_payload(request) if verifier else _plan_payload(request)
         usage = ProviderTokenUsage(
             input_tokens=120,
@@ -226,8 +276,11 @@ def _objective_text(request: LLMRequest) -> str:
 
 def _plan_payload(request: LLMRequest) -> dict[str, object]:
     """Select the deterministic plan from the objective, never from tool input."""
-    if APPROVAL_OBJECTIVE_MARKER in _objective_text(request):
+    objective = _objective_text(request)
+    if APPROVAL_OBJECTIVE_MARKER in objective:
         return APPROVAL_PLAN_PAYLOAD
+    if MULTI_STEP_OBJECTIVE_MARKER in objective:
+        return MULTI_STEP_PLAN_PAYLOAD
     return PLAN_PAYLOAD
 
 

@@ -13,7 +13,7 @@ import pytest
 import pytest_asyncio
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.agent.checkpoint import CheckpointManager
 from app.agent.manager import ExecutionContext
@@ -44,15 +44,19 @@ from app.services.tool_execution import (
     ToolExecutionService,
 )
 from app.tools.base import BaseTool
+from app.tools.calculator import CalculatorTool
 from app.tools.exceptions import ToolApprovalRequired
 from app.tools.registry import ToolRegistry
 from app.tools.schemas import ToolContext, ToolDefinition, ToolResult
 from tests.conftest import make_settings
 from tests.integration.test_agent_graph_db import (
+    _calls,
     _create_run,
+    _delete_checkpoints,
     _handler,
     _plan_payload,
     _response,
+    _results,
     _step_payload,
 )
 
@@ -1474,3 +1478,295 @@ async def test_concurrent_approve_and_expiry_never_approve_after_deadline(
     assert row is not None and row.status == "expired"
     assert await _count_events(session_factory, fixture.run_id, "approval_approved") == 0
     assert await _count_events(session_factory, fixture.run_id, "approval_rejected") == 1
+
+
+async def test_approval_timeout_resumes_to_controlled_failure_without_execution(
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """04-D-2 A5: real Graph interrupt, real expiry scan, no tool execution."""
+    settings = graph_settings.model_copy(update={"approval_ttl_seconds": 1})
+    fixture = await _create_run(session_factory, objective="审批超时 Runtime 验收")
+    tool = _ApprovalTool()
+    provider = FakeProvider(
+        [_response(_plan_payload([_step_payload("ask", tool_name="approval_tool", tool_args={})]))]
+    )
+    handler = _handler(
+        graph_settings=settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,
+        registry=ToolRegistry([tool]),
+    )
+
+    first = await handler.run(fixture.context())
+    assert first.status == "waiting_approval", first
+    assert first.approval_id is not None
+    assert tool.executed == 0
+    approval_id = first.approval_id
+
+    async with session_factory() as session:
+        approval = await session.get(Approval, approval_id)
+        call = (
+            await session.execute(
+                select(ToolCallModel).where(ToolCallModel.run_id == fixture.run_id)
+            )
+        ).scalar_one()
+    assert approval is not None and approval.status == "pending"
+    assert call.status == "pending"
+
+    # Do not mutate the approval row directly: wait for its real expires_at and
+    # let the formal expiry service transition it.
+    await asyncio.sleep(1.2)
+    expired = await ApprovalService(session_factory=session_factory).expire_due()
+    assert [item.id for item in expired] == [approval_id]
+
+    async with session_factory() as session:
+        approval = await session.get(Approval, approval_id)
+        call = await session.get(ToolCallModel, call.id)
+    assert approval is not None and approval.status == "expired"
+    assert call is not None and call.status == "pending"
+
+    claimed = await _resume_after_decision(session_factory, fixture)
+    resumed_context = _resumed_context(fixture, claimed, approval_id)
+    resumed = await handler.run(resumed_context)
+
+    assert resumed.status == "stage_completed"
+    assert resumed.stage_outcome == "execution_blocked"
+    assert resumed.final_answer is None
+    assert tool.executed == 0
+
+    result = await FinalizationService(session_factory).finalize_outcome(resumed_context, resumed)
+    assert result.status == "committed"
+
+    async with session_factory() as session:
+        task = await session.get(Task, fixture.task_id)
+        run = await session.get(ExecutionRun, fixture.run_id)
+        call = await session.get(ToolCallModel, call.id)
+        approval = await session.get(Approval, approval_id)
+    assert task is not None and task.status == "failed"
+    assert task.final_answer is None
+    assert run is not None and run.status == "failed"
+    assert call is not None and call.status == "failed"
+    assert approval is not None and approval.status == "expired"
+
+    async with session_factory() as session:
+        attempts = list(
+            (
+                await session.execute(
+                    select(ToolResultModel)
+                    .where(ToolResultModel.tool_call_id == call.id)
+                    .order_by(ToolResultModel.attempt_number)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(attempts) == 1
+    assert attempts[0].outcome == "failed"
+    assert attempts[0].error_type == "approval_expired"
+
+    assert await _count_events(session_factory, fixture.run_id, "approval_requested") == 1
+    assert await _count_events(session_factory, fixture.run_id, "approval_approved") == 0
+    assert await _count_events(session_factory, fixture.run_id, "approval_rejected") == 1
+    assert await _count_events(session_factory, fixture.run_id, "tool_call_started") == 0
+    assert await _count_events(session_factory, fixture.run_id, "run_failed") == 1
+    assert await _count_events(session_factory, fixture.run_id, "run_completed") == 0
+
+
+async def test_new_generation_recovers_from_lost_checkpoint_without_rerunning_tools(
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+    engine: AsyncEngine,
+) -> None:
+    """04-D-2 A6: complete tool evidence survives checkpoint loss and takeover."""
+    fixed = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    clock_calls = 0
+
+    def clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return fixed
+
+    from app.tools.current_time import CurrentTimeTool
+
+    registry = ToolRegistry([CalculatorTool(), CurrentTimeTool(clock=clock)])
+    fixture = await _create_run(session_factory, objective="跨节点恢复验收")
+    provider = FakeProvider(
+        [
+            _response(
+                _plan_payload(
+                    [
+                        _step_payload("calc", tool_args={"expression": "(128*36)+579"}),
+                        _step_payload(
+                            "clock",
+                            tool_name="get_current_time",
+                            tool_args={"timezone": "UTC"},
+                            depends_on=["calc"],
+                        ),
+                    ]
+                )
+            )
+        ]
+    )
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,
+        registry=registry,
+    )
+    first = await handler.run(fixture.context())
+    assert first.status == "stage_completed" and first.stage_outcome == "verified"
+    assert clock_calls == 1
+
+    calls_before = await _calls(session_factory, fixture.run_id)
+    results_before = [await _results(session_factory, call.id) for call in calls_before]
+    assert [call.tool_name for call in calls_before] == ["calculator", "get_current_time"]
+    assert await _count_events(session_factory, fixture.run_id, "budget_initialized") == 1
+    reserved_before = await _count_events(session_factory, fixture.run_id, "llm_attempt_reserved")
+    confirmed_before = await _count_events(session_factory, fixture.run_id, "llm_attempt_confirmed")
+
+    # Window A: business tool results are committed, but every checkpoint is lost.
+    await _delete_checkpoints(engine, fixture.thread_id)
+    async with session_factory() as session:
+        await session.execute(
+            text(
+                "UPDATE execution_runs SET lease_expires_at = clock_timestamp() "
+                "- interval '5 seconds' WHERE id = :id"
+            ),
+            {"id": fixture.run_id},
+        )
+        await session.commit()
+    async with session_factory() as session:
+        fence = await ExecutionRunRepository(session).acquire_lease(
+            fixture.run_id, owner="recovery-worker", ttl_seconds=60
+        )
+        assert fence is not None
+        await session.commit()
+    assert fence.generation > fixture.fence.generation
+
+    recovered_context = ExecutionContext(
+        run_id=fixture.run_id,
+        task_id=fixture.task_id,
+        user_id=fixture.user_id,
+        instance_id=fence.owner,
+        fence=fence,
+        shutdown_event=fixture.shutdown_event,
+    )
+
+    second_provider = FakeProvider([])
+    recovered_handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=second_provider,
+        registry=registry,
+    )
+    recovered = await recovered_handler.run(recovered_context)
+
+    assert recovered.status == "stage_completed"
+    assert recovered.stage_outcome == "verified"
+    assert second_provider.requests == []
+    assert clock_calls == 1
+
+    calls_after = await _calls(session_factory, fixture.run_id)
+    assert [call.id for call in calls_after] == [call.id for call in calls_before]
+    assert [call.status for call in calls_after] == ["completed", "completed"]
+    for call, before in zip(calls_after, results_before, strict=True):
+        assert len(await _results(session_factory, call.id)) == len(before)
+
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, fixture.run_id)
+        task = await session.get(Task, fixture.task_id)
+        steps = list(
+            (
+                await session.execute(
+                    select(ExecutionStep)
+                    .where(ExecutionStep.run_id == fixture.run_id)
+                    .order_by(ExecutionStep.step_index)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert run is not None
+    assert run.status == "running"
+    assert run.execution_owner == "recovery-worker"
+    assert run.lease_generation == fence.generation
+    assert task is not None and task.status == "running"
+    assert all(step.status == "completed" for step in steps)
+    assert await _count_events(session_factory, fixture.run_id, "budget_initialized") == 1
+    assert (
+        await _count_events(session_factory, fixture.run_id, "llm_attempt_reserved")
+        == reserved_before
+    )
+    assert (
+        await _count_events(session_factory, fixture.run_id, "llm_attempt_confirmed")
+        == confirmed_before
+    )
+    assert await _count_events(session_factory, fixture.run_id, "run_completed") == 0
+    assert await _count_events(session_factory, fixture.run_id, "run_failed") == 0
+
+
+async def test_invalid_replan_outcome_finalizes_to_failed_without_success(
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """E-5: the graph-external Finalization commits the invalid replan outcome."""
+    fixture = await _create_run(session_factory, objective="非法重规划终态提交")
+    provider = FakeProvider(
+        [
+            _response(_plan_payload([_step_payload("bad", tool_args={"expression": "1/0"})])),
+            # Replanner candidate is valid JSON but names an unknown tool.
+            _response(
+                _plan_payload([_step_payload("ghost", tool_name="ghost_tool", tool_args={})])
+            ),
+        ]
+    )
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,
+    )
+
+    outcome = await handler.run(fixture.context())
+    assert outcome.stage_outcome == "invalid_plan"
+    assert outcome.final_answer is None
+    assert len(provider.requests) == 2
+    # The Graph itself must not write a terminal state; Finalization does it.
+    assert await _count_events(session_factory, fixture.run_id, "run_failed") == 0
+    assert await _count_events(session_factory, fixture.run_id, "run_completed") == 0
+
+    result = await FinalizationService(session_factory).finalize_outcome(fixture.context(), outcome)
+    assert result.status == "committed"
+
+    async with session_factory() as session:
+        task = await session.get(Task, fixture.task_id)
+        run = await session.get(ExecutionRun, fixture.run_id)
+        steps = list(
+            (
+                await session.execute(
+                    select(ExecutionStep)
+                    .where(ExecutionStep.run_id == fixture.run_id)
+                    .order_by(ExecutionStep.step_index)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert task is not None and task.status == "failed"
+    assert task.final_answer is None
+    assert task.failure_reason is not None and "invalid_replan" in task.failure_reason
+    assert run is not None and run.status == "failed"
+    assert [step.logical_id for step in steps] == ["bad"]
+    assert [step.plan_version for step in steps] == [1]
+    assert steps[0].status == "failed"
+    assert len(await _calls(session_factory, fixture.run_id)) == 1
+    assert await _count_events(session_factory, fixture.run_id, "plan_updated") == 0
+    assert await _count_events(session_factory, fixture.run_id, "run_failed") == 1
+    assert await _count_events(session_factory, fixture.run_id, "run_completed") == 0

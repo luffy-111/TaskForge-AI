@@ -113,6 +113,28 @@ function readManifest(path: string, runId: string, role: 'main' | 'runtime'): Ru
 }
 
 /**
+ * Windows may still hold a handle for a few milliseconds after pg_ctl reports
+ * success. Retry only this exact owned directory; never scan or widen scope.
+ */
+function removeOwnedDir(dataDir: string): void {
+  let lastError: unknown = null
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      rmSync(dataDir, { recursive: true, force: true })
+      return
+    } catch (cause) {
+      lastError = cause
+      const code = (cause as NodeJS.ErrnoException).code
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'ENOTEMPTY') {
+        throw cause
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
+    }
+  }
+  throw lastError
+}
+
+/**
  * Clean exactly the resources recorded for this run. There is deliberately no
  * directory scan and no prefix-based bulk deletion: a missing or mismatched
  * manifest is a no-op/error, never a reason to widen the cleanup scope.
@@ -147,7 +169,7 @@ export function cleanupRunResources(runId: string, options: CleanupOptions = {})
         throw new Error(`pg_ctl 不存在，无法安全停止：${pgCtl}`)
       }
       stop(manifest.data_dir)
-      rmSync(manifest.data_dir, { recursive: true, force: true })
+      removeOwnedDir(manifest.data_dir)
       if (manifest.db_url_file && isInside(manifestRoot, manifest.db_url_file)) {
         rmSync(manifest.db_url_file, { force: true })
       }
