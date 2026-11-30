@@ -164,3 +164,31 @@ async def test_idempotency_key_returns_same_task(client: AsyncClient) -> None:
     )
     assert first.status_code == 201 and second.status_code == 201
     assert first.json()["data"]["id"] == second.json()["data"]["id"]
+
+
+class _FakeCoordinator:
+    def __init__(self) -> None:
+        self.calls: list[uuid.UUID] = []
+
+    def cancel_local(self, run_id: uuid.UUID) -> bool:
+        self.calls.append(run_id)
+        return True
+
+
+async def test_cancel_invokes_local_coordinator_when_present(client: AsyncClient) -> None:
+    app = client._transport.app  # type: ignore[attr-defined]
+    original = getattr(app.state, "coordinator", None)
+    fake = _FakeCoordinator()
+    app.state.coordinator = fake
+    try:
+        headers, _ = await _auth(client)
+        task = await _create_task(client, headers, "local-cancel")
+        runs = await client.get(f"{TASKS}/{task['id']}/runs", headers=headers)
+        assert runs.status_code == 200
+        run_id = uuid.UUID(runs.json()["data"]["items"][0]["id"])
+
+        response = await client.post(f"{TASKS}/{task['id']}/cancel", headers=headers)
+        assert response.status_code == 200
+        assert fake.calls == [run_id]
+    finally:
+        app.state.coordinator = original

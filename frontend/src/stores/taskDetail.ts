@@ -1,10 +1,11 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { runApi } from '@/api/runs'
 import { taskApi } from '@/api/tasks'
 import { errorMessage, isAxiosError, isCanceled } from '@/lib/errors'
 import { createVisibilityPoller } from '@/lib/poller'
 import { latestRun, sortRuns } from '@/lib/runSelection'
+import { useAuthStore } from '@/stores/auth'
 import type {
   ExecutionStep,
   RunDetail,
@@ -55,6 +56,7 @@ function upsertById<T extends { id: string }>(current: T[], incoming: T[]): T[] 
 }
 
 export const useTaskDetailStore = defineStore('taskDetail', () => {
+  const auth = useAuthStore()
   const task = ref<TaskDetail | null>(null)
   const taskLoading = ref(false)
   const taskError = ref<string | null>(null)
@@ -97,6 +99,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
 
   let currentTaskId: string | null = null
   let generation = 0
+  let selectionRevision = 0
   let runGeneration = 0
   let fastPoller: ReturnType<typeof createVisibilityPoller> | null = null
   let calibrationPoller: ReturnType<typeof createVisibilityPoller> | null = null
@@ -344,6 +347,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     gen: number,
     requestedRunId: string | null,
     taskSignal: AbortSignal,
+    selectionAtStart: number,
   ): Promise<void> {
     if (!task.value) {
       return
@@ -359,6 +363,12 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
       runs.value = page.items
       runsTotal.value = page.total
       runsTruncated.value = page.truncated
+
+      // A REST refresh may finish after the user explicitly selected another
+      // Run. It may update the list, but it must not move the current selection.
+      if (selectionAtStart !== selectionRevision) {
+        return
+      }
 
       if (requestedRunId) {
         // URL 指定的 Run 必须经过归属校验；即使不在已加载分页中也要先取详情，
@@ -392,7 +402,9 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
 
   async function openTask(taskId: string, requestedRunId: string | null = null): Promise<void> {
     generation += 1
+    selectionRevision += 1
     const gen = generation
+    const selectionAtStart = selectionRevision
     currentTaskId = taskId
     task.value = null
     taskError.value = null
@@ -418,7 +430,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
         return
       }
       task.value = detail
-      await loadRuns(gen, requestedRunId, signal)
+      await loadRuns(gen, requestedRunId, signal, selectionAtStart)
     } catch (cause) {
       if (isCanceled(cause)) {
         return
@@ -443,6 +455,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     }
     const gen = ++generation
     const requested = selectedRunId.value
+    const selectionAtStart = selectionRevision
     const signal = restartTaskSignal()
     const token = ++refreshToken
     refreshing.value = true
@@ -454,7 +467,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
       task.value = detail
       taskError.value = null
       taskNotFound.value = false
-      await loadRuns(gen, requested, signal)
+      await loadRuns(gen, requested, signal, selectionAtStart)
       if (gen === generation) {
         lastUpdated.value = Date.now()
       }
@@ -577,6 +590,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     if (!task.value || selectedRunId.value === runId) {
       return
     }
+    selectionRevision += 1
     selectedRunId.value = runId
     await loadRun(generation, runId, restartRunSignal())
   }
@@ -788,6 +802,11 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     pendingSync = false
     clearAll()
   }
+
+  watch(
+    () => auth.sessionEpoch,
+    () => reset(),
+  )
 
   return {
     task,

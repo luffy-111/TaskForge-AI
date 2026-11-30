@@ -1,13 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { e2eDbUrlFile, screenshotDir } from './screenshot'
 
 const API = process.env.E2E_MAIN_API_URL ?? 'http://127.0.0.1:8100/api/v1'
 const PASSWORD = 'e2ePass123'
-const SCREENSHOT_DIR = '../docs/screenshots/04-c-2'
-mkdirSync(resolve(SCREENSHOT_DIR), { recursive: true })
-
+const SCREENSHOT_DIR = screenshotDir()
 const BACKEND_PYTHON =
   process.platform === 'win32'
     ? resolve('../backend/.venv/Scripts/python.exe')
@@ -55,6 +53,7 @@ function seedTaskStates(email: string, selection = 'all'): { detail?: string } {
     cwd: process.cwd(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, E2E_DB_URL_FILE: e2eDbUrlFile() },
   })
   const line = output.trim().split(/\r?\n/).at(-1) ?? '{}'
   return (JSON.parse(line) as { tasks?: { detail?: string } }).tasks ?? {}

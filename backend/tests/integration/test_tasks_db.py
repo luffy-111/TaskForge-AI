@@ -9,7 +9,8 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
-from app.core.exceptions import InvalidStateError, NotFoundError
+from app.core.config import Settings
+from app.core.exceptions import InvalidStateError, NotFoundError, TaskConcurrencyLimitError
 from app.models.execution_run import ExecutionRun
 from app.models.task import Task
 from app.repositories.user import UserRepository
@@ -254,3 +255,69 @@ async def test_idempotent_create_concurrent(session_factory: async_sessionmaker)
             )
         ).scalar_one()
     assert count == 1
+
+
+def _concurrency_settings(limit: int) -> Settings:
+    return Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        max_user_concurrent=limit,
+        jwt_secret_key="test-secret-key-0123456789abcdef0123456789abcdef",
+    )
+
+
+async def _make_task_executing(
+    session_factory: async_sessionmaker, user_id: uuid.UUID, index: int
+) -> None:
+    async with session_factory() as session:
+        task, _ = await TaskService(session, user_id, _concurrency_settings(99)).create(
+            TaskCreate(objective=f"executing-{index}"), None
+        )
+        await session.flush()
+        run = (
+            await session.execute(select(ExecutionRun).where(ExecutionRun.task_id == task.id))
+        ).scalar_one()
+        task.status = "running"
+        run.status = "running"
+        await session.commit()
+
+
+async def test_create_admission_uses_configured_user_limit(
+    session_factory: async_sessionmaker,
+) -> None:
+    user_id = await _create_user(session_factory)
+    await _make_task_executing(session_factory, user_id, 1)
+    await _make_task_executing(session_factory, user_id, 2)
+
+    async with session_factory() as session:
+        service = TaskService(session, user_id, _concurrency_settings(2))
+        with pytest.raises(TaskConcurrencyLimitError):
+            await service.create(TaskCreate(objective="third"), None)
+
+
+async def test_create_admission_can_be_raised_above_three(
+    session_factory: async_sessionmaker,
+) -> None:
+    user_id = await _create_user(session_factory)
+    for index in range(4):
+        await _make_task_executing(session_factory, user_id, index)
+
+    async with session_factory() as session:
+        service = TaskService(session, user_id, _concurrency_settings(5))
+        task, created = await service.create(TaskCreate(objective="fifth"), None)
+        await session.commit()
+        assert created is True
+        assert task.status == "pending"
+
+
+async def test_create_admission_is_per_user(session_factory: async_sessionmaker) -> None:
+    first = await _create_user(session_factory)
+    second = await _create_user(session_factory)
+    await _make_task_executing(session_factory, first, 1)
+    await _make_task_executing(session_factory, first, 2)
+
+    async with session_factory() as session:
+        service = TaskService(session, second, _concurrency_settings(2))
+        task, created = await service.create(TaskCreate(objective="other-user"), None)
+        await session.commit()
+        assert created is True
+        assert task.user_id == second

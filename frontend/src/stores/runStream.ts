@@ -366,8 +366,11 @@ export const useRunStreamStore = defineStore('runStream', () => {
     return active
   }
 
-  async function refreshAccessToken(): Promise<boolean> {
+  async function refreshAccessToken(gen: number): Promise<boolean> {
     const token = await auth.refreshSession()
+    if (gen !== generation) {
+      return false
+    }
     if (!token) {
       active = false
       errorMessage.value = '登录状态已失效，请重新登录。'
@@ -377,9 +380,21 @@ export const useRunStreamStore = defineStore('runStream', () => {
     return true
   }
 
-  async function finalSync(): Promise<boolean> {
+  async function finalSync(
+    gen: number,
+    expectedTaskId: string | null,
+    expectedRunId: string | null,
+  ): Promise<boolean> {
+    const isCurrent = (): boolean =>
+      gen === generation && taskId.value === expectedTaskId && runId.value === expectedRunId
     for (let attempt = 0; attempt < FINAL_SYNC_ATTEMPTS; attempt += 1) {
+      if (!isCurrent()) {
+        return false
+      }
       await taskStore.syncLive()
+      if (!isCurrent()) {
+        return false
+      }
       const taskStatus = taskStore.task?.status
       const runStatus = taskStore.run?.status
       if (
@@ -397,9 +412,19 @@ export const useRunStreamStore = defineStore('runStream', () => {
   /**
    * 终态事件之后必须先拿到权威终态，再宣称“已结束”。若最终同步暂时失败，
    * 保留有界 REST 刷新而不是停在过期状态；后续同步成功会由 Task Store 停止轮询。
+   *
+   * 整个流程绑定发起时的连接代际与 Task/Run 身份。切到新任务后，旧流程的
+   * await 结果必须被丢弃，不能修改新连接的 active/status/error。
    */
-  async function finishTerminal(): Promise<void> {
-    const synced = await finalSync()
+  async function finishTerminal(
+    gen: number,
+    expectedTaskId: string | null,
+    expectedRunId: string | null,
+  ): Promise<void> {
+    const synced = await finalSync(gen, expectedTaskId, expectedRunId)
+    if (gen !== generation || taskId.value !== expectedTaskId || runId.value !== expectedRunId) {
+      return
+    }
     active = false
     if (synced) {
       errorMessage.value = null
@@ -419,7 +444,7 @@ export const useRunStreamStore = defineStore('runStream', () => {
         return
       }
       if (terminalSeen.value) {
-        await finishTerminal()
+        await finishTerminal(gen, taskId.value, runId.value)
         return
       }
       currentController ??= new AbortController()
@@ -454,7 +479,7 @@ export const useRunStreamStore = defineStore('runStream', () => {
           failures = 0
         }
         if (terminalSeen.value) {
-          await finishTerminal()
+          await finishTerminal(gen, taskId.value, runId.value)
           return
         }
         if (reason === 'stop') {
@@ -469,7 +494,7 @@ export const useRunStreamStore = defineStore('runStream', () => {
             setStatus('auth_expired')
             return
           }
-          if (!(await refreshAccessToken())) {
+          if (!(await refreshAccessToken(gen))) {
             return
           }
           continue
@@ -502,7 +527,7 @@ export const useRunStreamStore = defineStore('runStream', () => {
               return
             }
             authRefreshUsed = true
-            if (!(await refreshAccessToken())) {
+            if (!(await refreshAccessToken(gen))) {
               return
             }
             continue
@@ -555,9 +580,17 @@ export const useRunStreamStore = defineStore('runStream', () => {
           return
         }
       } finally {
-        controller = null
+        // A stale runLoop may finish after a newer generation already installed
+        // its connection. It may only release state it still owns; clearing the
+        // shared controller/openedAt would make the new connection unabortable
+        // until the next frame or timeout.
+        if (gen === generation) {
+          if (controller === currentController) {
+            controller = null
+          }
+          openedAt = null
+        }
         currentController = null
-        openedAt = null
       }
     }
   }
@@ -625,6 +658,14 @@ export const useRunStreamStore = defineStore('runStream', () => {
       lastEventId.value = 0
       lastEventName.value = null
       lastEventAt.value = null
+    } else if (reason === 'switch') {
+      // 切换 Run/Task 时可见事件与 Last-Event 展示只能属于当前上下文；
+      // 按 Run 隔离的恢复游标仍保留在 cursors 中，由 start() 恢复。
+      recentEvents.value = []
+      pendingApprovalId.value = null
+      lastEventId.value = 0
+      lastEventName.value = null
+      lastEventAt.value = null
     }
     if (reason === 'logout') {
       taskId.value = null
@@ -643,6 +684,22 @@ export const useRunStreamStore = defineStore('runStream', () => {
       reason === 'logout' ? 'logout' : reason === 'unmount' ? 'switch' : 'manual',
       reason === 'logout',
     )
+  }
+
+  /**
+   * Select a terminal Run without opening SSE. The visible event cache and
+   * Last-Event cursor must be cleared even though no new connection starts.
+   */
+  function showTerminalRun(options: { taskId: string; runId: string }): void {
+    stopInternal('switch', false)
+    taskId.value = options.taskId
+    runId.value = options.runId
+    terminalSeen.value = true
+    active = false
+    paused = false
+    errorMessage.value = null
+    projectionFailed.value = false
+    setStatus('ended')
   }
 
   function retryNow(): Promise<void> | null {
@@ -722,6 +779,16 @@ export const useRunStreamStore = defineStore('runStream', () => {
     },
   )
 
+  watch(
+    () => auth.sessionEpoch,
+    () => {
+      // Unlike the accessToken watch, this also runs when the stream was
+      // stopped manually and already idle: logout must still drop the previous
+      // session's task/run identity and per-Run cursors.
+      stop('logout')
+    },
+  )
+
   // 终态事件的最终同步可能由有界 REST 轮询补齐；权威终态落地后清除临时错误，
   // 避免页面已显示 completed 却仍挂着“暂未同步”的告警。
   watch(
@@ -768,6 +835,7 @@ export const useRunStreamStore = defineStore('runStream', () => {
     isActive,
     start,
     stop,
+    showTerminalRun,
     retryNow,
     reset,
   }

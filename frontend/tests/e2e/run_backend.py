@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -25,7 +27,9 @@ from types import FrameType
 import pgserver
 
 BACKEND_DIR = Path(__file__).resolve().parents[3] / "backend"
-DB_URL_FILE = Path(__file__).resolve().parents[2] / ".e2e-db-url"
+FRONTEND_DIR = Path(__file__).resolve().parents[2]
+TEST_RESULTS_DIR = FRONTEND_DIR / "test-results"
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 HOST = "127.0.0.1"
 # Dedicated E2E ports: the real local dev services may still be running on 8000/5173.
 PORT = int(os.environ.get("E2E_MAIN_BACKEND_PORT", "8100"))
@@ -163,79 +167,130 @@ def _port_in_use(port: int) -> bool:
         return probe.connect_ex((HOST, port)) == 0
 
 
+def _run_id() -> str:
+    value = os.environ.get("E2E_RUN_ID", "").strip()
+    if not RUN_ID_PATTERN.fullmatch(value):
+        raise RuntimeError("E2E_RUN_ID 缺失或格式非法")
+    return value
+
+
+def _manifest_path(run_id: str) -> Path:
+    return TEST_RESULTS_DIR / f"e2e-run-{run_id}-main.json"
+
+
+def _write_manifest(
+    run_id: str,
+    data_dir: str,
+    db_url_file: Path | None,
+    backend_pid: int | None,
+) -> None:
+    TEST_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "run_id": run_id,
+        "role": "main",
+        "data_dir": data_dir,
+        "db_url_file": str(db_url_file) if db_url_file is not None else None,
+        "backend_pid": backend_pid,
+    }
+    target = _manifest_path(run_id)
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(target)
+
+
 def main() -> int:
+    try:
+        run_id = _run_id()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if _port_in_use(PORT):
         print(f"Refusing to start: {HOST}:{PORT} is already in use.", file=sys.stderr)
         return 1
 
-    data_dir = tempfile.mkdtemp(prefix="tf_e2e_pg_")
-    server = pgserver.get_server(data_dir)
-    database_url = server.get_uri().replace("postgresql://", "postgresql+asyncpg://", 1)
-    redis = FakeRedisServer()
-    redis.start()
-    redis_url = f"redis://{HOST}:{redis.port}/0"
-
-    env = os.environ.copy()
-    env.update(
-        {
-            "DATABASE_URL": database_url,
-            "REDIS_URL": redis_url,
-            "JWT_SECRET_KEY": JWT_SECRET,
-            "ENVIRONMENT": "test",
-            "DEBUG": "false",
-            "RATE_LIMIT_ENABLED": "false",
-            "CORS_ORIGINS": f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
-            "TASKFORGE_RUNTIME_ENABLED": "false",
-            "TASKFORGE_RECOVERY_ENABLED": "false",
-            "TASKFORGE_CHECKPOINT_ENABLED": "false",
-            "TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP": "false",
-            "TASKFORGE_QWEN_ENABLED": "false",
-            "TASKFORGE_QWEN_INTEGRATION_TEST_ENABLED": "false",
-        }
-    )
-
-    _run_alembic(database_url, env)
-    DB_URL_FILE.write_text(database_url, encoding="utf-8")
-
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "app.main:app",
-            "--host",
-            HOST,
-            "--port",
-            str(PORT),
-            "--log-level",
-            "warning",
-        ],
-        cwd=BACKEND_DIR,
-        env=env,
-    )
-
-    def _terminate(signum: int, _frame: FrameType | None) -> None:
-        raise SystemExit(128 + signum)
-
-    signal.signal(signal.SIGTERM, _terminate)
-    signal.signal(signal.SIGINT, _terminate)
-
+    data_dir = tempfile.mkdtemp(prefix=f"tf_e2e_pg_{run_id}_")
+    db_url_file = TEST_RESULTS_DIR / f"e2e-db-url-{run_id}.txt"
+    server = None
+    redis = None
+    process: subprocess.Popen[bytes] | None = None
     try:
+        _write_manifest(run_id, data_dir, db_url_file, None)
+        server = pgserver.get_server(data_dir)
+        database_url = server.get_uri().replace("postgresql://", "postgresql+asyncpg://", 1)
+        redis = FakeRedisServer()
+        redis.start()
+        redis_url = f"redis://{HOST}:{redis.port}/0"
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "DATABASE_URL": database_url,
+                "REDIS_URL": redis_url,
+                "JWT_SECRET_KEY": JWT_SECRET,
+                "ENVIRONMENT": "test",
+                "DEBUG": "false",
+                "RATE_LIMIT_ENABLED": "false",
+                "CORS_ORIGINS": f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
+                "TASKFORGE_RUNTIME_ENABLED": "false",
+                "TASKFORGE_RECOVERY_ENABLED": "false",
+                "TASKFORGE_CHECKPOINT_ENABLED": "false",
+                "TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP": "false",
+                "TASKFORGE_QWEN_ENABLED": "false",
+                "TASKFORGE_QWEN_INTEGRATION_TEST_ENABLED": "false",
+            }
+        )
+        # Drop any inherited Qwen credential fields; the isolated E2E backend
+        # must not even hold a real key in memory.
+        for name in list(env):
+            if name.startswith("TASKFORGE_QWEN_"):
+                env.pop(name, None)
+
+        _run_alembic(database_url, env)
+        TEST_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        db_url_file.write_text(database_url, encoding="utf-8")
+
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "uvicorn",
+                "app.main:app",
+                "--host",
+                HOST,
+                "--port",
+                str(PORT),
+                "--log-level",
+                "warning",
+            ],
+            cwd=BACKEND_DIR,
+            env=env,
+        )
+        _write_manifest(run_id, data_dir, db_url_file, process.pid)
+
+        def _terminate(signum: int, _frame: FrameType | None) -> None:
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _terminate)
+        signal.signal(signal.SIGINT, _terminate)
+
         _wait_for_backend()
         print(f"E2E backend ready at http://{HOST}:{PORT}", flush=True)
         return process.wait()
     finally:
-        if process.poll() is None:
+        if process is not None and process.poll() is None:
             process.terminate()
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
-        DB_URL_FILE.unlink(missing_ok=True)
-        redis.close()
-        server.cleanup()
+        db_url_file.unlink(missing_ok=True)
+        if redis is not None:
+            redis.close()
+        if server is not None:
+            server.cleanup()
         shutil.rmtree(data_dir, ignore_errors=True)
+        _manifest_path(run_id).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

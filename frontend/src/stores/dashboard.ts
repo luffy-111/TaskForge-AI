@@ -1,10 +1,11 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { approvalApi } from '@/api/approvals'
 import { runApi } from '@/api/runs'
 import { taskApi } from '@/api/tasks'
 import { errorMessage } from '@/lib/errors'
 import { createVisibilityPoller } from '@/lib/poller'
+import { useAuthStore } from '@/stores/auth'
 import type { ExecutionStep, RunDetail, TaskListItem, ToolCall } from '@/types/api'
 
 const POLL_INTERVAL_MS = 15_000
@@ -31,6 +32,7 @@ function settledValue<T>(result: PromiseSettledResult<T>): T | null {
 }
 
 export const useDashboardStore = defineStore('dashboard', () => {
+  const auth = useAuthStore()
   const summary = ref<DashboardSummary>(emptySummary())
   const recentTasks = ref<TaskListItem[]>([])
   const focusTask = ref<TaskListItem | null>(null)
@@ -195,6 +197,26 @@ export const useDashboardStore = defineStore('dashboard', () => {
     poller?.stop()
   }
 
+  function reset(): void {
+    requestId += 1
+    poller?.stop()
+    summary.value = emptySummary()
+    recentTasks.value = []
+    focusTask.value = null
+    clearFocus()
+    focusLoading.value = false
+    loading.value = false
+    refreshing.value = false
+    initialized.value = false
+    error.value = null
+    updatedAt.value = null
+  }
+
+  watch(
+    () => auth.sessionEpoch,
+    () => reset(),
+  )
+
   return {
     summary,
     recentTasks,
@@ -213,5 +235,6 @@ export const useDashboardStore = defineStore('dashboard', () => {
     refresh,
     start,
     stop,
+    reset,
   }
 })

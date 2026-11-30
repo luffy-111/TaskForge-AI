@@ -102,7 +102,7 @@ function syncStream(): void {
     return
   }
   if (store.isTerminal || TERMINAL_RUN_STATUSES.has(run.status)) {
-    stream.stop('unmount')
+    stream.showTerminalRun({ taskId: task.id, runId: run.id })
     return
   }
   if (stream.runId === run.id && stream.status !== 'idle' && stream.status !== 'ended') {

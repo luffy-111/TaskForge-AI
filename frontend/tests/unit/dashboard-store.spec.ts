@@ -1,6 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import type { ApprovalListItem, PageData, TaskListItem, ToolCall } from '@/types/api'
+import type {
+  ApprovalListItem,
+  PageData,
+  RunDetail,
+  RunListItem,
+  TaskListItem,
+  ToolCall,
+} from '@/types/api'
 
 vi.mock('@/api/tasks', () => ({
   taskApi: {
@@ -30,6 +38,7 @@ vi.mock('@/api/runs', () => ({
 import { taskApi } from '@/api/tasks'
 import { approvalApi } from '@/api/approvals'
 import { runApi } from '@/api/runs'
+import { useAuthStore } from '@/stores/auth'
 import { useDashboardStore } from '@/stores/dashboard'
 
 const runningTask: TaskListItem = {
@@ -259,5 +268,38 @@ describe('dashboard store', () => {
     resolveRefresh()
     await polling
     expect(store.focusRun?.id).toBe('run-1')
+  })
+})
+
+describe('dashboard session isolation', () => {
+  it('clears private dashboard data when the auth session changes', async () => {
+    mockTaskTotals({ all: 5, running: 2, pending: 1, waiting_approval: 0, completed: 2 })
+    vi.mocked(approvalApi.list).mockResolvedValue(page([approval], 1))
+    const run: RunListItem = {
+      id: 'run-1',
+      run_number: 1,
+      status: 'running',
+      retry_count: 0,
+      replan_count: 0,
+      started_at: '2026-01-01T00:00:00Z',
+      completed_at: null,
+    }
+    const runDetail: RunDetail = { ...run, task_id: 'task-1', token_usage: null }
+    vi.mocked(runApi.listForTask).mockResolvedValue(page([run], 1))
+    vi.mocked(runApi.get).mockResolvedValue(runDetail)
+    vi.mocked(runApi.listSteps).mockResolvedValue(page([], 0))
+    vi.mocked(runApi.listToolCalls).mockResolvedValue(page([], 0))
+
+    const store = useDashboardStore()
+    await store.refresh()
+    expect(store.summary.total).toBe(5)
+    expect(store.recentTasks).toHaveLength(1)
+
+    useAuthStore().clear()
+    await flushPromises()
+    expect(store.summary.total).toBeNull()
+    expect(store.recentTasks).toEqual([])
+    expect(store.focusTask).toBeNull()
+    expect(store.initialized).toBe(false)
   })
 })

@@ -3,8 +3,8 @@
 This starts the real FastAPI app, real PostgreSQL (pgserver), real Alembic
 schema, real checkpoints, real coordinator and real Agent graph. Only the
 external LLM transport is replaced by a deterministic in-process provider;
-Qwen is never called. Runtime stays isolated on port 8001 and a temporary
-database under the same ``tf_e2e_pg_`` cleanup prefix as the main E2E backend.
+Qwen is never called. Runtime stays isolated on port 8101 and uses a
+run-owned temporary database directory (``tf_e2e_pg_<run_id>_``).
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -45,6 +46,10 @@ from app.tools.current_time import CurrentTimeTool  # noqa: E402
 from app.tools.registry import ToolRegistry  # noqa: E402
 from app.tools.schemas import ToolContext, ToolDefinition, ToolResult  # noqa: E402
 from run_backend import FakeRedisServer, _run_alembic  # noqa: E402
+
+FRONTEND_DIR = Path(__file__).resolve().parents[2]
+TEST_RESULTS_DIR = FRONTEND_DIR / "test-results"
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 
 # psycopg 的异步连接池不支持 Windows 默认的 ProactorEventLoop；
 # 真实 Checkpoint 必须在 Selector 事件循环上运行。
@@ -302,65 +307,105 @@ async def _serve(settings: Settings) -> None:
         await _cleanup(database, checkpoints)
 
 
+def _run_id() -> str:
+    value = os.environ.get("E2E_RUN_ID", "").strip()
+    if not RUN_ID_PATTERN.fullmatch(value):
+        raise RuntimeError("E2E_RUN_ID 缺失或格式非法")
+    return value
+
+
+def _manifest_path(run_id: str) -> Path:
+    return TEST_RESULTS_DIR / f"e2e-run-{run_id}-runtime.json"
+
+
+def _write_manifest(run_id: str, data_dir: str) -> None:
+    TEST_RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "run_id": run_id,
+        "role": "runtime",
+        "data_dir": data_dir,
+        "db_url_file": None,
+        "backend_pid": os.getpid(),
+    }
+    target = _manifest_path(run_id)
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(target)
+
+
 def main() -> int:
+    try:
+        run_id = _run_id()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if _port_in_use(PORT):
         print(f"Refusing to start: {HOST}:{PORT} is already in use.", file=sys.stderr)
         return 1
 
-    data_dir = tempfile.mkdtemp(prefix="tf_e2e_pg_")
-    server = pgserver.get_server(data_dir)
-    database_url = server.get_uri().replace("postgresql://", "postgresql+asyncpg://", 1)
-    redis = FakeRedisServer()
-    redis.start()
-    redis_url = f"redis://{HOST}:{redis.port}/0"
-
-    env = os.environ.copy()
-    env.update(
-        {
-            "DATABASE_URL": database_url,
-            "REDIS_URL": redis_url,
-            "JWT_SECRET_KEY": JWT_SECRET,
-            "ENVIRONMENT": "test",
-            "DEBUG": "false",
-            "RATE_LIMIT_ENABLED": "false",
-            "CORS_ORIGINS": f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
-        }
-    )
-    _run_alembic(database_url, env)
-
-    settings = Settings(
-        _env_file=None,  # type: ignore[call-arg]
-        database_url=database_url,
-        redis_url=redis_url,
-        jwt_secret_key=JWT_SECRET,
-        environment="test",
-        debug=False,
-        rate_limit_enabled=False,
-        cors_origins=f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
-        runtime_enabled=True,
-        checkpoint_enabled=True,
-        checkpoint_setup_on_startup=True,
-        recovery_enabled=True,
-        recovery_scan_interval_seconds=0.5,
-        dispatcher_interval_seconds=0.2,
-        lease_ttl_seconds=3,
-        lease_heartbeat_seconds=1.0,
-        approval_ttl_seconds=600,
-        sse_poll_interval_seconds=0.2,
-        sse_heartbeat_interval_seconds=1.0,
-        sse_access_recheck_seconds=0.5,
-        sse_max_connection_seconds=6,
-        sse_send_timeout_seconds=2.0,
-        qwen_enabled=False,
-    )
-
+    data_dir = tempfile.mkdtemp(prefix=f"tf_e2e_pg_{run_id}_")
+    server = None
+    redis = None
     try:
+        _write_manifest(run_id, data_dir)
+        server = pgserver.get_server(data_dir)
+        database_url = server.get_uri().replace("postgresql://", "postgresql+asyncpg://", 1)
+        redis = FakeRedisServer()
+        redis.start()
+        redis_url = f"redis://{HOST}:{redis.port}/0"
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "DATABASE_URL": database_url,
+                "REDIS_URL": redis_url,
+                "JWT_SECRET_KEY": JWT_SECRET,
+                "ENVIRONMENT": "test",
+                "DEBUG": "false",
+                "RATE_LIMIT_ENABLED": "false",
+                "CORS_ORIGINS": f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
+            }
+        )
+        for name in list(env):
+            if name.startswith("TASKFORGE_QWEN_"):
+                env.pop(name, None)
+        _run_alembic(database_url, env)
+
+        settings = Settings(
+            _env_file=None,  # type: ignore[call-arg]
+            database_url=database_url,
+            redis_url=redis_url,
+            jwt_secret_key=JWT_SECRET,
+            environment="test",
+            debug=False,
+            rate_limit_enabled=False,
+            cors_origins=f"http://127.0.0.1:{WEB_PORT},http://localhost:{WEB_PORT}",
+            runtime_enabled=True,
+            checkpoint_enabled=True,
+            checkpoint_setup_on_startup=True,
+            recovery_enabled=True,
+            recovery_scan_interval_seconds=0.5,
+            dispatcher_interval_seconds=0.2,
+            lease_ttl_seconds=3,
+            lease_heartbeat_seconds=1.0,
+            approval_ttl_seconds=600,
+            sse_poll_interval_seconds=0.2,
+            sse_heartbeat_interval_seconds=1.0,
+            sse_access_recheck_seconds=0.5,
+            sse_max_connection_seconds=6,
+            sse_send_timeout_seconds=2.0,
+            qwen_enabled=False,
+        )
+
         asyncio.run(_serve(settings))
         return 0
     finally:
-        redis.close()
-        server.cleanup()
+        if redis is not None:
+            redis.close()
+        if server is not None:
+            server.cleanup()
         shutil.rmtree(data_dir, ignore_errors=True)
+        _manifest_path(run_id).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

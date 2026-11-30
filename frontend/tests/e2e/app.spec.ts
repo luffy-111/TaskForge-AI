@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { e2eDbUrlFile, screenshotDir } from './screenshot'
 
 const API = process.env.E2E_MAIN_API_URL ?? 'http://127.0.0.1:8100/api/v1'
 const PASSWORD = 'e2ePass123'
-const SCREENSHOT_DIR = '../docs/screenshots/04-c-1'
+const SCREENSHOT_DIR = screenshotDir()
 const BACKEND_PYTHON =
   process.platform === 'win32'
     ? resolve('../backend/.venv/Scripts/python.exe')
@@ -63,6 +64,7 @@ function seedTaskStates(email: string, selection = 'all'): void {
     cwd: process.cwd(),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, E2E_DB_URL_FILE: e2eDbUrlFile() },
   })
 }
 
@@ -534,4 +536,38 @@ test('tool-call API failure is not displayed as zero tool calls', async ({ page,
   await expect(page.getByText('这不代表本次运行没有调用记录。', { exact: false })).toBeVisible()
   await expect(page.getByText('尚未产生工具调用', { exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '重试' })).toBeVisible()
+})
+
+test('switching accounts never shows the previous account private tasks', async ({
+  page,
+  request,
+}) => {
+  const ownerEmail = uniqueEmail('session-owner')
+  const otherEmail = uniqueEmail('session-other')
+  await registerUser(request, ownerEmail)
+  await registerUser(request, otherEmail)
+  const ownerToken = await apiLogin(request, ownerEmail)
+  const objective = `【会话隔离】${Date.now()}`
+  const created = await createTask(request, ownerToken, objective)
+
+  await loginUi(page, ownerEmail)
+  await page.getByRole('link', { name: '任务管理' }).click()
+  await expect(page.getByText(objective).first()).toBeVisible()
+
+  await page.getByRole('button', { name: '退出登录' }).click()
+  await expect(page).toHaveURL(/\/login/)
+
+  // Delay the next account's list request so a stale cache would be visible.
+  await page.route('**/api/v1/tasks**', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 700))
+    await route.continue()
+  })
+  await loginUi(page, otherEmail)
+  await page.getByRole('link', { name: '任务管理' }).click()
+  await expect(page.getByText(objective)).toHaveCount(0)
+  await expect(page.getByText('还没有任务')).toBeVisible({ timeout: 15_000 })
+
+  await request.post(`${API}/tasks/${created.id}/cancel`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  })
 })

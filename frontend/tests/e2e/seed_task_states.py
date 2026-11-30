@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sys
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -29,7 +30,17 @@ from app.models.tool_call import ToolCall  # noqa: E402
 from app.models.tool_result import ToolResult  # noqa: E402
 from app.models.user import User  # noqa: E402
 
-DB_URL_FILE = Path(__file__).resolve().parents[2] / ".e2e-db-url"
+def _db_url_file() -> Path:
+    configured = os.environ.get("E2E_DB_URL_FILE", "").strip()
+    if configured:
+        return Path(configured)
+    run_id = os.environ.get("E2E_RUN_ID", "").strip()
+    if run_id:
+        return Path(__file__).resolve().parents[2] / "test-results" / f"e2e-db-url-{run_id}.txt"
+    return Path(__file__).resolve().parents[2] / ".e2e-db-url"
+
+
+DB_URL_FILE = _db_url_file()
 PREFIX = "【E2E夹具】"
 STATUSES = [
     "pending",

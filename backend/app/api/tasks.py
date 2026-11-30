@@ -8,7 +8,8 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_db
+from app.api.deps import get_current_user, get_db, get_settings
+from app.core.config import Settings
 from app.core.pagination import paginated
 from app.core.responses import success
 from app.models.user import User
@@ -24,8 +25,9 @@ async def create_task(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=255),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
-    service = TaskService(db, current_user.id)
+    service = TaskService(db, current_user.id, settings)
     key = idempotency_key.strip() if idempotency_key and idempotency_key.strip() else None
     task, _created = await service.create(payload, key)
     body = TaskCreated.model_validate(task).model_dump(mode="json")

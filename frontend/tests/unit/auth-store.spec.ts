@@ -124,3 +124,20 @@ describe('auth store', () => {
     expect(store.isAuthenticated).toBe(false)
   })
 })
+
+describe('auth session epoch', () => {
+  it('changes on login/logout but not on an ordinary token refresh', async () => {
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.refresh).mockResolvedValue(refreshed)
+    const store = useAuthStore()
+    const initial = store.sessionEpoch
+    await store.login('user@example.com', 'password1')
+    expect(store.sessionEpoch).toBe(initial + 1)
+
+    await store.refreshSession()
+    expect(store.sessionEpoch).toBe(initial + 1)
+
+    store.clear()
+    expect(store.sessionEpoch).toBe(initial + 2)
+  })
+})

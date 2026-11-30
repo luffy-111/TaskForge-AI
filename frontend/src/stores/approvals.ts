@@ -319,6 +319,11 @@ export const useApprovalStore = defineStore('approvals', () => {
     },
   )
 
+  watch(
+    () => auth.sessionEpoch,
+    () => reset(),
+  )
+
   return {
     listStatus,
     listItems,

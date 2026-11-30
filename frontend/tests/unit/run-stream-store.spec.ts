@@ -430,4 +430,111 @@ describe('run stream store', () => {
     expect(store.status).toBe('idle')
     expect(calls[0].options.signal.aborted).toBe(true)
   })
+
+  it('drops stream identity on logout even after a manual stop', async () => {
+    const store = await start('run-1')
+    store.stop()
+    await flushPromises()
+    expect(store.status).toBe('idle')
+
+    auth.clear()
+    await flushPromises()
+
+    expect(store.taskId).toBeNull()
+    expect(store.runId).toBeNull()
+    expect(store.recentEvents).toEqual([])
+  })
+})
+
+describe('run stream generation and run context', () => {
+  it('does not let a stale terminal sync close a newly selected run', async () => {
+    const store = await start('run-a')
+    const first = calls[0]
+    first.options.onOpen()
+
+    let releaseSync!: () => void
+    taskMock.syncLive.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseSync = resolve
+        }),
+    )
+    expect(first.options.onFrame(eventFrame(1, 'task_completed', {}))).toBe('stop')
+    first.resolve('stop')
+    await flushPromises()
+
+    void store.start({
+      taskId: 'task-1',
+      runId: 'run-b',
+      taskStatus: 'running',
+      runStatus: 'running',
+    })
+    await flushPromises()
+    const second = calls.at(-1)
+    expect(second).toBeDefined()
+    second?.options.onOpen()
+    expect(store.runId).toBe('run-b')
+    expect(store.status).toBe('live')
+
+    releaseSync()
+    await flushPromises()
+
+    expect(store.runId).toBe('run-b')
+    expect(store.status).toBe('live')
+    expect(second?.options.signal.aborted).toBe(false)
+    store.stop()
+    await flushPromises()
+  })
+
+  it('does not let a stale loop clear the new connection controller', async () => {
+    const store = await start('run-a')
+    expect(calls).toHaveLength(1)
+
+    // stopInternal() aborts run-a synchronously, then the new loop installs its
+    // controller before run-a's abort continuation reaches finally.
+    void store.start({
+      taskId: 'task-1',
+      runId: 'run-b',
+      taskStatus: 'running',
+      runStatus: 'running',
+    })
+    await flushPromises()
+    const second = calls.at(-1)
+    expect(second).toBeDefined()
+    expect(second?.options.signal.aborted).toBe(false)
+
+    store.stop()
+    await flushPromises()
+    expect(second?.options.signal.aborted).toBe(true)
+  })
+
+  it('clears visible events and cursor when selecting a terminal run', async () => {
+    const store = await start('run-a')
+    const call = calls[0]
+    call.options.onOpen()
+    expect(call.options.onFrame(eventFrame(5, 'step_started', { step_id: 's' }))).toBe('continue')
+    expect(store.recentEvents).toHaveLength(1)
+    expect(store.lastEventId).toBe(5)
+
+    store.showTerminalRun({ taskId: 'task-1', runId: 'run-terminal' })
+
+    expect(store.runId).toBe('run-terminal')
+    expect(store.status).toBe('ended')
+    expect(store.recentEvents).toEqual([])
+    expect(store.lastEventId).toBe(0)
+    expect(store.lastEventName).toBeNull()
+    expect(store.pendingApprovalId).toBeNull()
+    expect(call.options.signal.aborted).toBe(true)
+
+    void store.start({
+      taskId: 'task-1',
+      runId: 'run-c',
+      taskStatus: 'running',
+      runStatus: 'running',
+    })
+    await flushPromises()
+    expect(calls.at(-1)?.options.lastEventId).toBeNull()
+    store.stop()
+    await flushPromises()
+  })
 })

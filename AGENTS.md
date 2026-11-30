@@ -41,7 +41,10 @@ git log --oneline -5
 5. 真实 API 优先；不得伪造指标、演示数据或“执行中/已完成”状态。
    `Task.total_tokens` 不更新，不得当作真实 Token 汇总展示。
 6. Mock 只在 `npm run dev:mock` 的 Vite dev middleware 生效，不得进入生产 bundle。
-7. 页面后续批次不得自行进入；04-D 各阶段必须逐阶段批准，04-D-1 前不得修改生产代码、测试或 Migration。
+7. 页面后续批次不得自行进入；04-D 各阶段必须逐阶段批准。04-D-1-W 已获授权并完成
+   CD-01 至 CD-08 修复；归档前专项复核见
+   `docs/PHASE_02_BATCH_04D1_FINAL_REVIEW.md`，结论 APPROVED，未 CLOSED。
+   未获新授权不得进入 04-D-2 或修改生产架构。
 8. 前端门禁：`npm ci && npm run type-check && npm run lint && npm run format:check &&
    npm run test && npm run build && npm run test:e2e`。
 
@@ -58,9 +61,9 @@ git log --oneline -5
 
 ## 当前项目状态（2026-11-30）
 
-- 当前 Git 基线：`main` / `61ce6c2dc0bc5a842defebef3a701b492683eb79`（04-C-3 提交，
-  父提交 `4e5c7e8bb5544042f50985db2e1b3e39d0bbabf3`）。04-D-0-W 的文档修改尚未提交；
-  工作区若出现文档变更，属于本轮未提交交付物，不得误报为已产生新提交。
+- 当前 Git 基线：`main` / `0971bba85b61a5c6b8a05a2aa746a00142491551`（04-D-0 文档提交，
+  父提交 `61ce6c2dc0bc5a842defebef3a701b492683eb79`）。04-D-1-W 的生产代码、测试与
+  文档变更尚未提交；工作区若出现相关变更，属于本轮未提交交付物，不得误报为已产生新提交。
 - 批次状态：
   - Phase 02 Batch 01–04-B 已完成；04-B 报告口径为 CLOSED（范围内）。
   - Batch 04-C-1、04-C-1.1、04-C-2 报告口径为 DELIVERED/已交付；其中 04-C-1.1
@@ -138,11 +141,39 @@ git log --oneline -5
   `token_expired` 无界刷新）与 8 个 P2；详见
   `docs/PHASE_02_BATCH_04C3_ARCH_REVIEW.md`。审查后前端 220 个 Vitest、30 个
   Playwright 全部通过，后端 652 个测试未受影响。
-- 当前阶段：Batch 04-D-0-R 只读审查完成；04-D-0-W 文档治理已交付，等待用户验收；
-  **不得自行进入 04-D-1**。后续顺序：
-  04-D-1-R 只读预检 → 04-D-1-W 确定性基础设施验收 → 04-D-2 FakeProvider 功能验收 →
-  04-D-3 真实 Qwen 最小场景（单独授权）→ 04-D-4 视觉/体验 → 04-D-5 上线准备。
-  04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
+- 当前阶段：04-D-0-R / 04-D-0-W / 04-D-1-R 已完成；04-D-1-W 已交付并通过归档前
+  专项复核（APPROVED，未 CLOSED），**等待用户人工验收**，尚未进入 04-D-2，
+  不得自行进入。后续顺序：
+  04-D-2 FakeProvider 功能验收 → 04-D-3 真实 Qwen 最小场景（单独授权）→
+  04-D-4 视觉/体验 → 04-D-5 上线准备。04-D 待办见
+  `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
+- 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
+  - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
+  - CD-02：`refresh()` 增加选择代际，迟到刷新不得回退用户选中的 Run。
+  - CD-03：切换终态 Run 时清除可见事件与 Last-Event 展示，按 Run 游标仍隔离保留。
+  - CD-04：SSE transport 增加首字节 20s / 读空闲 75s 超时，复用既有有界重连。
+  - CD-05：创建准入使用 `max_user_concurrent`，默认值保持 3；用户行锁与原子准入不变。
+  - CD-06：登录/退出通过 `sessionEpoch` 清理 TaskList、Dashboard、TaskDetail、Approvals、
+    RunStream 的用户作用域缓存；Token 刷新不触发清理。
+  - CD-07：E2E 截图默认写入 `frontend/test-results/screenshots/<run_id>`，正式验收显式写
+    `docs/screenshots/04-d/04-d-1/`；禁止写入 04-C 历史目录。
+  - CD-08：E2E 每次运行生成 `E2E_RUN_ID`，临时 PG 目录与 manifest 绑定；清理只读取本 run
+    的 manifest，不扫描或按前缀批量删除；清理失败只记录，不扩大范围。
+- 04-D-1-W 门禁（2026-11-30，工作区未提交）：后端 `uv run pytest -q` **656 passed**；
+  Ruff 200 files、mypy 123 files、`uv lock --check` 102 packages、Alembic head
+  `0003_runtime_domain`；前端 Vitest **33 files / 244 passed**；Playwright
+  **27 + 4 = 31 passed**（主套件含新增跨账号隔离用例，Runtime 套件不变）；type-check /
+  lint / format:check / build 通过；历史截图 33 个文件逐文件 SHA-256 与
+  `docs/screenshots/04-d/04-d-1/historical-sha256.json` 一致。
+- 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
+  逐项复核通过，额外修复：
+  - CD-01：旧 `runLoop` 迟到 `finally` 不得清空新连接的 controller / `openedAt`。
+  - CD-04：已 abort 的外部 signal 在监听注册后再次检查，避免空等首字节超时。
+  - CD-06：`runStream` 在 `sessionEpoch` 变化时无条件 logout 清理（含按 Run 游标）。
+  - CD-07：截图目录增加 `realpath` 校验，拒绝 junction/symlink 重定向到仓库外或 04-C。
+  残余风险（F2 HTTP running 取消、F4 HTTP 429/503/403、F7 真实网卡故障注入、
+  P3 技术债）不阻塞 04-D-2 规划，详见
+  `docs/PHASE_02_BATCH_04D1_FINAL_REVIEW.md` G 节。
 - 真实 Qwen 预算冻结（仅 04-D-3，且需单独授权）：单任务最多 6 次模型调用、20,000 Token；
   整批最多 30 次模型调用、60,000 Token；调用前检查、调用后核算；出现预算不足、
   usage 无法确认、重复执行风险或账本状态不确定时停止。04-D-1/04-D-2 全部使用

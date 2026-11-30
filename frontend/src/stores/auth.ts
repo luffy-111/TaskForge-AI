@@ -11,6 +11,8 @@ export const useAuthStore = defineStore('auth', () => {
   const accessToken = ref<string | null>(null)
   const refreshToken = ref<string | null>(null)
   const user = ref<UserPublic | null>(null)
+  // Login/logout changes the private-data generation; token refresh does not.
+  const sessionEpoch = ref(0)
   const isAuthenticated = computed(() => accessToken.value !== null)
 
   /**
@@ -22,6 +24,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function setSession(result: LoginResult): void {
     generation += 1
+    sessionEpoch.value += 1
     accessToken.value = result.access_token
     refreshToken.value = result.refresh_token
     user.value = result.user
@@ -34,6 +37,7 @@ export const useAuthStore = defineStore('auth', () => {
 
   function clear(): void {
     generation += 1
+    sessionEpoch.value += 1
     refreshPromise = null
     accessToken.value = null
     refreshToken.value = null
@@ -95,6 +99,7 @@ export const useAuthStore = defineStore('auth', () => {
     accessToken,
     refreshToken,
     user,
+    sessionEpoch,
     isAuthenticated,
     login,
     register,

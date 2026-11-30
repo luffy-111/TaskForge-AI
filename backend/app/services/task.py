@@ -7,6 +7,7 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import Settings
 from app.core.exceptions import (
     IdempotencyConflictError,
     InvalidStateError,
@@ -39,9 +40,19 @@ VALID_STATUSES = {
 
 
 class TaskService:
-    def __init__(self, session: AsyncSession, user_id: uuid.UUID) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        user_id: uuid.UUID,
+        settings: Settings | None = None,
+    ) -> None:
         self.session = session
         self.user_id = user_id
+        # The API always passes the application Settings. Tests and legacy
+        # callers keep the historical default when no Settings is supplied.
+        self.max_executing_tasks = (
+            settings.max_user_concurrent if settings is not None else MAX_EXECUTING_TASKS
+        )
         self.tasks = TaskRepository(session, user_id)
         self.users = UserRepository(session)
         self.conversations = ConversationRepository(session, user_id)
@@ -60,7 +71,7 @@ class TaskService:
         # “先 COUNT 再写入”被并发请求绕过。
         if not await self.users.lock_user(self.user_id):
             raise NotFoundError("User not found")
-        if await self.tasks.count_executing(self.user_id) >= MAX_EXECUTING_TASKS:
+        if await self.tasks.count_executing(self.user_id) >= self.max_executing_tasks:
             raise TaskConcurrencyLimitError()
 
         config: dict[str, object] = dict(payload.config or {})

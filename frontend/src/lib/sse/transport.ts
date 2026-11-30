@@ -10,6 +10,8 @@ import { SseParser, SseProtocolError, type SseFrame } from '@/lib/sse/parser'
 
 const MAX_ERROR_BODY_BYTES = 4096
 const MAX_ERROR_BODY_CHARS = 4096
+const DEFAULT_CONNECT_TIMEOUT_MS = 20_000
+const DEFAULT_IDLE_TIMEOUT_MS = 75_000
 
 export type SseFrameAction = 'continue' | 'reconnect' | 'stop'
 export type SseCloseReason = 'eof' | 'reconnect' | 'stop'
@@ -31,6 +33,13 @@ export class SseAbortError extends Error {
   }
 }
 
+export class SseTimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SseTimeoutError'
+  }
+}
+
 export interface SseStreamOptions {
   runId: string
   token: string
@@ -38,6 +47,10 @@ export interface SseStreamOptions {
   signal: AbortSignal
   onOpen: () => void
   onFrame: (frame: SseFrame) => SseFrameAction
+  /** Time allowed between fetch start and the first response-body byte. */
+  connectTimeoutMs?: number
+  /** Time allowed between body bytes once the stream is open (>= server heartbeat). */
+  idleTimeoutMs?: number
 }
 
 function streamUrl(runId: string): string {
@@ -103,75 +116,106 @@ export async function consumeSseStream(options: SseStreamOptions): Promise<SseCl
     headers['Last-Event-ID'] = String(options.lastEventId)
   }
 
-  let response: Response
-  try {
-    response = await fetch(streamUrl(options.runId), {
-      method: 'GET',
-      headers,
-      cache: 'no-store',
-      credentials: 'omit',
-      redirect: 'error',
-      signal: options.signal,
-    })
-  } catch (cause) {
+  const controller = new AbortController()
+  const connectTimeoutMs =
+    options.connectTimeoutMs && options.connectTimeoutMs > 0
+      ? options.connectTimeoutMs
+      : DEFAULT_CONNECT_TIMEOUT_MS
+  const idleTimeoutMs =
+    options.idleTimeoutMs && options.idleTimeoutMs > 0
+      ? options.idleTimeoutMs
+      : DEFAULT_IDLE_TIMEOUT_MS
+  let timeoutKind: 'connect' | 'idle' | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+  const armTimer = (kind: 'connect' | 'idle', timeoutMs: number): void => {
+    clearTimer()
+    timer = setTimeout(() => {
+      timeoutKind = kind
+      controller.abort()
+    }, timeoutMs)
+  }
+  const onExternalAbort = (): void => {
+    controller.abort()
+  }
+  if (options.signal.aborted) {
+    throw new SseAbortError()
+  }
+  options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  // Close the addEventListener()/abort race window: an already-aborted signal
+  // must not leave the fetch running until the connect timer fires.
+  if (options.signal.aborted) {
+    controller.abort()
+  }
+  armTimer('connect', connectTimeoutMs)
+
+  const mapAbort = (cause: unknown): never => {
+    if (timeoutKind === 'connect') {
+      throw new SseTimeoutError('实时连接建立超时，正在重连。')
+    }
+    if (timeoutKind === 'idle') {
+      throw new SseTimeoutError('实时连接长时间无数据，正在重连。')
+    }
     if (options.signal.aborted) {
       throw new SseAbortError()
     }
     throw cause
   }
 
-  if (!response.ok) {
-    throw new SseHttpError(response.status, await readErrorMessage(response))
-  }
-  const contentType = response.headers.get('content-type') ?? ''
-  if (!contentType.toLowerCase().includes('text/event-stream')) {
-    await response.body?.cancel().catch(() => undefined)
-    throw new SseProtocolError('实时连接返回了非 SSE 内容')
-  }
-  if (!response.body) {
-    throw new SseProtocolError('实时连接没有可读取的响应体')
-  }
-
-  options.onOpen()
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder('utf-8')
-  const parser = new SseParser()
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
   let closed = false
-  let reason: SseCloseReason | null = null
-
-  const abortReader = (): void => {
-    void reader.cancel().catch(() => undefined)
-  }
-  options.signal.addEventListener('abort', abortReader, { once: true })
-
   try {
-    while (reason === null) {
-      let chunk: ReadableStreamReadResult<Uint8Array>
-      try {
-        chunk = await reader.read()
-      } catch (cause) {
-        if (options.signal.aborted) {
-          throw new SseAbortError()
-        }
-        throw cause
-      }
-      if (chunk.done) {
-        closed = true
-        break
-      }
-      const frames = parser.feed(decoder.decode(chunk.value, { stream: true }))
-      for (const frame of frames) {
-        const action = options.onFrame(frame)
-        if (action !== 'continue') {
-          reason = action
+    const response: Response = await fetch(streamUrl(options.runId), {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'error',
+      signal: controller.signal,
+    }).catch((cause: unknown) => mapAbort(cause))
+
+    if (!response.ok) {
+      throw new SseHttpError(response.status, await readErrorMessage(response))
+    }
+    const contentType = response.headers.get('content-type') ?? ''
+    if (!contentType.toLowerCase().includes('text/event-stream')) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new SseProtocolError('实时连接返回了非 SSE 内容')
+    }
+    if (!response.body) {
+      throw new SseProtocolError('实时连接没有可读取的响应体')
+    }
+
+    options.onOpen()
+    reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    const parser = new SseParser()
+    let reason: SseCloseReason | null = null
+
+    const abortReader = (): void => {
+      void reader?.cancel().catch(() => undefined)
+    }
+    options.signal.addEventListener('abort', abortReader, { once: true })
+
+    try {
+      while (reason === null) {
+        const chunk: ReadableStreamReadResult<Uint8Array> = await reader
+          .read()
+          .catch((cause: unknown) => mapAbort(cause))
+        if (chunk.done) {
+          closed = true
           break
         }
-      }
-    }
-    if (reason === null) {
-      const tail = decoder.decode()
-      if (tail) {
-        for (const frame of parser.feed(tail)) {
+        // Any byte, including an SSE heartbeat comment, proves the connection
+        // is alive and starts/resets the idle window.
+        armTimer('idle', idleTimeoutMs)
+        const frames = parser.feed(decoder.decode(chunk.value, { stream: true }))
+        for (const frame of frames) {
           const action = options.onFrame(frame)
           if (action !== 'continue') {
             reason = action
@@ -179,15 +223,31 @@ export async function consumeSseStream(options: SseStreamOptions): Promise<SseCl
           }
         }
       }
-      parser.end()
-      return 'eof'
+      if (reason === null) {
+        const tail = decoder.decode()
+        if (tail) {
+          for (const frame of parser.feed(tail)) {
+            const action = options.onFrame(frame)
+            if (action !== 'continue') {
+              reason = action
+              break
+            }
+          }
+        }
+        parser.end()
+        return 'eof'
+      }
+      return reason
+    } finally {
+      options.signal.removeEventListener('abort', abortReader)
+      clearTimer()
+      if (!closed) {
+        void reader.cancel().catch(() => undefined)
+      }
+      reader.releaseLock()
     }
-    return reason
   } finally {
-    options.signal.removeEventListener('abort', abortReader)
-    if (!closed) {
-      void reader.cancel().catch(() => undefined)
-    }
-    reader.releaseLock()
+    options.signal.removeEventListener('abort', onExternalAbort)
+    clearTimer()
   }
 }

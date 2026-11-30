@@ -1,8 +1,9 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { taskApi } from '@/api/tasks'
 import { errorMessage } from '@/lib/errors'
 import { createVisibilityPoller } from '@/lib/poller'
+import { useAuthStore } from '@/stores/auth'
 import type { TaskListItem, TaskStatus } from '@/types/api'
 
 export type TaskFilter = TaskStatus | 'all'
@@ -11,6 +12,7 @@ const PAGE_SIZE_OPTIONS = [10, 20, 50] as const
 const POLL_INTERVAL_MS = 10_000
 
 export const useTaskListStore = defineStore('taskList', () => {
+  const auth = useAuthStore()
   const items = ref<TaskListItem[]>([])
   const total = ref(0)
   const totalPages = ref(0)
@@ -130,7 +132,15 @@ export const useTaskListStore = defineStore('taskList', () => {
     initialized.value = false
     hasLoaded.value = false
     error.value = null
+    cancellingId.value = null
   }
+
+  // A token refresh keeps the same session; login/logout changes sessionEpoch
+  // and must invalidate every private list/cache before the next account loads.
+  watch(
+    () => auth.sessionEpoch,
+    () => reset(),
+  )
 
   return {
     items,

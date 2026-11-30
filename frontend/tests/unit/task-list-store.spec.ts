@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import type { PageData, TaskListItem } from '@/types/api'
 
@@ -12,6 +13,7 @@ vi.mock('@/api/tasks', () => ({
 }))
 
 import { taskApi } from '@/api/tasks'
+import { useAuthStore } from '@/stores/auth'
 import { useTaskListStore } from '@/stores/taskList'
 
 const task: TaskListItem = {
@@ -142,5 +144,37 @@ describe('task list store', () => {
       message: '取消任务失败，请刷新后重试。',
     })
     expect(store.cancellingId).toBeNull()
+  })
+})
+
+describe('task list session isolation', () => {
+  it('clears cached private tasks when the auth session changes', async () => {
+    vi.mocked(taskApi.list).mockResolvedValue(page())
+    const store = useTaskListStore()
+    await store.fetch()
+    expect(store.items).toHaveLength(1)
+
+    useAuthStore().clear()
+    await flushPromises()
+    expect(store.items).toEqual([])
+    expect(store.total).toBe(0)
+    expect(store.hasLoaded).toBe(false)
+  })
+
+  it('drops a late response from the previous session', async () => {
+    let release!: (value: PageData<TaskListItem>) => void
+    vi.mocked(taskApi.list).mockImplementationOnce(
+      () =>
+        new Promise<PageData<TaskListItem>>((resolve) => {
+          release = resolve
+        }),
+    )
+    const store = useTaskListStore()
+    const pending = store.fetch()
+    useAuthStore().clear()
+    await flushPromises()
+    release(page())
+    await pending
+    expect(store.items).toEqual([])
   })
 })

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { defineConfig, devices } from '@playwright/test'
 
 // Dedicated E2E ports: never reuse the real local dev services on 8000/5173,
@@ -8,6 +9,9 @@ const MAIN_WEB_PORT = Number(process.env.E2E_MAIN_WEB_PORT ?? 5273)
 const RUNTIME_WEB_PORT = Number(process.env.E2E_RUNTIME_WEB_PORT ?? 5274)
 const MAIN_API = `http://127.0.0.1:${MAIN_BACKEND_PORT}`
 const RUNTIME_API = `http://127.0.0.1:${RUNTIME_BACKEND_PORT}`
+const E2E_RUN_ID =
+  process.env.E2E_RUN_ID ?? `run-${Date.now()}-${randomUUID().replaceAll('-', '').slice(0, 12)}`
+process.env.E2E_RUN_ID = E2E_RUN_ID
 
 export default defineConfig({
   testDir: './tests/e2e',
@@ -49,6 +53,7 @@ export default defineConfig({
       timeout: 180_000,
       reuseExistingServer: false,
       env: {
+        E2E_RUN_ID,
         E2E_MAIN_BACKEND_PORT: String(MAIN_BACKEND_PORT),
         E2E_MAIN_WEB_PORT: String(MAIN_WEB_PORT),
       },
@@ -59,6 +64,7 @@ export default defineConfig({
       timeout: 240_000,
       reuseExistingServer: false,
       env: {
+        E2E_RUN_ID,
         E2E_RUNTIME_BACKEND_PORT: String(RUNTIME_BACKEND_PORT),
         E2E_RUNTIME_WEB_PORT: String(RUNTIME_WEB_PORT),
       },

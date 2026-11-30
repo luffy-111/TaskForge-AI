@@ -1118,7 +1118,10 @@ class TestAgentGraph:
   `TASKFORGE_CHECKPOINT_ENABLED=false`、`RATE_LIMIT_ENABLED=false`。
 - 不读取/调用真实千问，不消耗模型余额。
 - 每个测试注册独立用户，不共享业务数据库。
-- 全局 setup/teardown 清理 `tf_e2e_pg_*` 临时集群。
+- 每次运行生成唯一 `E2E_RUN_ID`；临时 PostgreSQL 目录为
+  `tf_e2e_pg_<run_id>_*`，并在 `frontend/test-results/` 写入 run 归属 manifest。
+- `globalTeardown` 只读取本 run 的 manifest 并停止/删除对应目录；不会扫描临时目录或按
+  前缀批量删除，也不按进程名终止 PostgreSQL/Node/Python。运行归属无法确认时只记录错误。
 - 04-C-2 增加真实 Runtime 套件：`runtime_app.py` 启用真实 Runtime、Checkpoint 与
   calculator，仅替换外部模型传输；`runtime.spec.ts` 轮询真实任务至 completed，校验
   持久化证据并由浏览器展示。禁止用直接改状态或 seed 冒充该验收。
@@ -1126,8 +1129,8 @@ class TestAgentGraph:
   `runtime-approval.spec.ts`；验证 SSE live、服务端连接到期后的 `Last-Event-ID` 重连、
   去重、UI 批准后 Recovery 恢复、结构化最终回答，以及真实拒绝链（failed +
   `approval_rejected`）。审批工具无外部副作用，只存在于隔离装配。
-- 04-D 阶段规划：04-D-0 文档治理（只改文档）；04-D-1 确定性基础设施验收（只改
-  tests/fixtures）；04-D-2 FakeProvider 功能验收；04-D-3 真实 Qwen 最小场景（单独授权）；
+- 04-D 阶段规划：04-D-0 文档治理（已完成）；04-D-1 确定性基础设施验收（04-D-1-W 已交付，
+  等待人工验收）；04-D-2 FakeProvider 功能验收；04-D-3 真实 Qwen 最小场景（单独授权）；
   04-D-4 视觉/体验；04-D-5 上线准备。04-D-1/04-D-2 全部使用 FakeProvider，不调用真实 Qwen。
 - 04-D-3 真实 Qwen 预算（仅单独授权后）：单任务 ≤6 次模型调用、≤20,000 Token；整批
   ≤30 次调用、≤60,000 Token；调用前检查、调用后核算。usage 不确定或预算不足时停止。
@@ -1139,10 +1142,12 @@ class TestAgentGraph:
 - 关键流程必须覆盖登录校验、主题持久化、任务创建/取消、移动端布局。
 - 详情/执行记录必须覆盖历史 Run、多计划版本、工具尝试、Token 与最终回答。
 - SSE 必须覆盖连接状态、`Last-Event-ID` 续传、去重、审批批准/拒绝与终态同步。
-- 截图保存到 `docs/screenshots/04-c-1/`、`04-c-2/`、`04-c-3/`；04-D 必须使用独立目录
-  `docs/screenshots/04-d/`（按子批次再分子目录），**不得覆盖历史批次截图**。
-  截图必须来自真实运行后端；fullPage 截图前先回到顶部并等待瞬时 toast 消失，避免 fixed
-  元素被绘制在滚动位置；对话框使用视口截图。
+- 截图保存到 `docs/screenshots/04-c-1/`、`04-c-2/`、`04-c-3/` 的是历史验收证据，运行测试
+  不得写入；04-D 使用 `docs/screenshots/04-d/<子批次>/`。默认 E2E 截图输出到
+  `frontend/test-results/screenshots/<E2E_RUN_ID>/`；正式验收通过
+  `E2E_SCREENSHOT_DIR=../docs/screenshots/04-d/04-d-1` 显式指定。截图目录守卫会拒绝
+  `docs/screenshots/04-c-*`。截图必须来自真实运行后端；fullPage 截图前先回到顶部并等待
+  瞬时 toast 消失，避免 fixed 元素被绘制在滚动位置；对话框使用视口截图。
 
 **示例**：
 

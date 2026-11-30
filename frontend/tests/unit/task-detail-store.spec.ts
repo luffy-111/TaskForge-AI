@@ -309,3 +309,30 @@ describe('task detail store', () => {
     expect(store.task?.status).toBe('running')
   })
 })
+
+describe('task detail selection revision', () => {
+  it('keeps a user selection that lands while an older refresh is still loading', async () => {
+    installHappyPath()
+    const store = useTaskDetailStore()
+    await store.openTask('task-1')
+    expect(store.selectedRunId).toBe('run-2')
+
+    let releaseRuns!: (value: PageData<RunListItem>) => void
+    vi.mocked(runApi.listForTask).mockImplementationOnce(
+      () =>
+        new Promise<PageData<RunListItem>>((resolve) => {
+          releaseRuns = resolve
+        }),
+    )
+    const refresh = store.refresh()
+    await Promise.resolve()
+    await store.selectRun('run-1')
+    expect(store.selectedRunId).toBe('run-1')
+
+    releaseRuns(page([runItem('run-1', 1), runItem('run-2', 2)]))
+    await refresh
+
+    expect(store.selectedRunId).toBe('run-1')
+    expect(store.run?.id).toBe('run-1')
+  })
+})

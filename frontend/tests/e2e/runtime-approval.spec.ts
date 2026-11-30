@@ -1,12 +1,9 @@
-import { mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
+import { screenshotDir } from './screenshot'
 
 const RUNTIME_API = process.env.E2E_RUNTIME_API_URL ?? 'http://127.0.0.1:8101/api/v1'
 const PASSWORD = 'e2ePass123'
-const SCREENSHOT_DIR = resolve('../docs/screenshots/04-c-3')
-
-mkdirSync(SCREENSHOT_DIR, { recursive: true })
+const SCREENSHOT_DIR = screenshotDir()
 
 const APPROVAL_OBJECTIVE =
   '请使用需要人工审批的受控工具 test_approval_tool 处理值 approved-test-value，并给出最终结果。'
