@@ -144,13 +144,22 @@ git log --oneline -5
 - 当前阶段：04-D-0-R / 04-D-0-W / 04-D-1-R / 04-D-2-R 已完成；04-D-1-W 已交付并
   通过归档前专项复核（APPROVED，未 CLOSED）；04-D-2-W 已交付并通过证据收口
   （APPROVED，未 CLOSED），等待用户人工验收与手动归档。04-D-3-R 只读预检已完成
-  （READY，仅限 04-D-3-P；`TOKEN_HARD_CAP_NOT_PROVEN`）。**04-D-3-P 已完成准备并
-  通过 P-FR-01/P-FR-02 最终准入收口（PREPARED），等待用户审查与单独的真实调用授权**；
-  未进入 04-D-3-W，不得自行进入。Token 方案 C 与不回显凭据方式已批准，W 启动前仍须
-  复核前端装配与真实网络路径。后续顺序：
-  04-D-3-W 真实 Qwen 最小场景（须用户单独授权；不得自动进入）→
-  04-D-4 视觉/体验 → 04-D-5 上线准备。
-  04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
+  （READY，仅限 04-D-3-P；`TOKEN_HARD_CAP_NOT_PROVEN`）。04-D-3-P 已提交
+  `ad54cab`（PREPARED，P-FR-01/P-FR-02 收口）。04-D-3-W 已由用户手动执行：运行
+  01/02 均因真实 **401** 停止，运行 03 使用新 Standard API Key 完成 **Q1–Q3 PASS、
+  Q6 PASS**；Q4/Q5 未执行。04-D-3-W 核心场景通过但**尚待最终验收收口，未 CLOSED**；
+  认证根因仍为 `AUTHENTICATION_CAUSE_NOT_CONFIRMED`（不归因旧 Key）。验收包装层的
+  事件循环资源缺陷与 HTTP 响应计量已修复并通过本地回归，同批次恢复机制已通过真实
+  恢复验证。04-D-3-BROWSER-Q1-PREP 已完成（PREPARED），Q1 浏览器验收截图已归档为
+  2026-11-30 上传、2026-12-02 重存的副本。运行 05 的 Q2 失败于
+  `planning_failed:invalid_plan_json`；已确认验收装配 `qwen_max_output_tokens=512`
+  为配置缺陷，04-D-3-R2-W 已恢复 4096、补齐 Provider 诊断/Q2/Q3 语义断言/确定性
+  测试（**REPAIR_PREPARED**），本轮真实 Qwen 调用 **0**。账本保持 `open`，剩余
+  **19 次 / 41,772 Token**；Q2/Q3 的 4096 真实验收、Q4/Q5 均未执行。不得自动执行
+  Q1/Q2/Q3/Q4/Q5、自动重试或进入 04-D-4。Token 方案 C 已批准，硬上限仍为
+  `TOKEN_HARD_CAP_NOT_PROVEN`。后续：等待用户审查 R2 修复报告并单独授权真实 Q2/Q3
+  验收与 04-D-3-W 收口决定。04-D 待办见
+  `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
   - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
   - CD-02：`refresh()` 增加选择代际，迟到刷新不得回退用户选中的 Run。
@@ -180,24 +189,91 @@ git log --oneline -5
   终态测试与取消后 Handler 退出/单槽位释放测试。收口专项 3 passed + E-5 复跑 1 passed，
   Ruff 通过；未重跑全量，历史 661/246/34 不得表述为收口后新结果。归档前证据核对与
   收口后结论为 APPROVED（未 CLOSED）。
-- 04-D-3-P 真实 Qwen 验收准备（2026-11-30，工作区未提交）：新增
+- 04-D-3-P 真实 Qwen 验收准备（2026-11-30，已提交 `ad54cab`）：新增
   `backend/scripts/acceptance_04d3/**`（SQLite 账本、原子预留、AttemptGuard 组合、
   Provider 包装、Transport 审计、隔离 Launcher、真实编排、本地受控 HTTP、资源保护）
-  与 `backend/tests/acceptance_04d3/**` **40 项**无外部调用测试。P-FR-01 已实际启动
+  与 `backend/tests/acceptance_04d3/**` **58 项**无外部调用测试。P-FR-01 已实际启动
   真实临时 PostgreSQL、Alembic、官方 Checkpoint、真实 Graph/RunBudgetGuard、
   QwenProvider/Adapter、Uvicorn 与本地受控 HTTP，并验证启动失败清理、端口占用拒绝与
   凭据 fail-closed（本地端点固定合成 Key；非本地端点须显式授权且安全注入
   `TF_D3_QWEN_API_KEY`）；P-FR-02 以真实 DB 联合验证正常、内部重试、独立预算拒绝、
-  Usage 缺失与账本重开计数，未使用兼容 AttemptGuard 替身。后端全量 **703 passed**
-  （251.72s）、Ruff **221 files**、mypy 123、lock 102、Alembic
+  Usage 缺失与账本重开计数，未使用兼容 AttemptGuard 替身。后端全量 **721 passed**
+  （290.27s）、Ruff **223 files**、mypy 123、lock 102、Alembic
   `0003_runtime_domain`；未修改生产代码、公开 API、Schema、
-  Migration、依赖、ADR、`.env` 或历史截图。用户已批准 Token 方案 C
+  Migration、依赖、ADR、`.env` 或历史截图。Token 方案 C
   （`ESTIMATED_AUTHORIZED`：整批 30/60,000、单任务 6/20,000、计划 35,000、余量 25,000、
-  Provider `max_retries=0`，调用前预留、Usage 确认、异常停止），但硬上限仍为
-  `TOKEN_HARD_CAP_NOT_PROVEN`；凭据须以 `getpass`/SecureString 不回显注入，禁止写入
-  命令行、日志、SQLite、报告或截图。`REAL_EXECUTION_AUTHORIZED=false`；真实 Qwen
-  调用 0 次。报告见 `docs/PHASE_02_BATCH_04D3_PREPARATION_REPORT.md`；未进入
-  04-D-3-W、未 CLOSED。
+  Provider `max_retries=0`）已批准，但硬上限仍为 `TOKEN_HARD_CAP_NOT_PROVEN`。
+  报告见 `docs/PHASE_02_BATCH_04D3_PREPARATION_REPORT.md`。
+- 04-D-3-W 真实 Qwen 授权与入口（2026-11-30，工作区未提交）：用户已单独授权本次
+  真实 Qwen 综合验收（`REAL_EXECUTION_AUTHORIZED=true` 仅限本批次），Token 仍为
+  `ESTIMATED_AUTHORIZED` / `TOKEN_HARD_CAP_NOT_PROVEN`。新增
+  `backend/scripts/acceptance_04d3/run_real.py`：启动前完成批次/账本/端口/策略门禁，
+  用 Python `getpass` 不回显读取 Key，Key 仅进入本进程并在隔离服务启动前取出；
+  PostgreSQL/Alembic/Checkpoint/前端子进程不继承 Key；支持 Q1-Q6 场景、
+  Conversation/Message 与 Run/Step/ToolCall/ToolResult 证据落盘。场景文本与预算已
+  对齐授权：Q1 5,000、Q2 8,000、Q3 8,000、Q6 0、Q4 9,000、Q5 5,000。
+- 04-D-3-W 真实运行事故与恢复（2026-11-30）：批次 `d3w-2026-12-01`。运行
+  `d3w-2026-12-01-01`（Task `de35b0ee-8174-485f-a98d-02295d756375`）与
+  `d3w-2026-12-01-02`（Task `c4200c11-8ce9-4db7-a2b6-5352a46e9dfb`）均在首次
+  `POST .../chat/completions` 返回 **401**，Task failed、`execution_blocked`、
+  `replan_count=0`，批次两次 stopped。认证链路经合成 Key 与本地非本地判定端点
+  验证，Authorization 精确匹配，**AUTHENTICATION_CAUSE_NOT_CONFIRMED**，不得归因
+  旧 Key。`isolation.py` 已修复跨事件循环启动/关闭 Checkpoint/Database/Provider 的
+  缺陷：资源在 Uvicorn 线程同一循环内启动与释放，`stop()` 仅信号/join 且幂等；
+  旧 `responses_received` 重命名为 `http_responses_received`（401 计 1）。
+  `resume_stopped()`/`--resume-stopped` 已通过两次真实恢复验证，保留首次失败与
+  审计。运行 `d3w-2026-12-01-03` 使用新 Standard API Key 获得 HTTP 200，完成
+  Q1（2,744 Token）、Q2（3,661）、Q3（3,859），Q6 PASS，均 `replan_count=0`；
+  Q4/Q5 未执行。账本 `open`：8 次尝试、8 次 HTTP 响应、6 次 Usage 确认、剩余 22 次 /
+  45,600 Token、unresolved 0。回归：验收专项 **58 passed**、后端全量 **721 passed**
+  （290.27s）、Ruff **223 files**、mypy 123、lock 102、Alembic
+  `0003_runtime_domain`；本轮真实 Qwen 新增调用 **0**。报告见
+  `docs/PHASE_02_BATCH_04D3_INCIDENT_REPORT.md`；结论：核心场景 PASS，04-D-3-W
+  待最终验收收口，未 CLOSED。
+- 04-D-3-BROWSER-Q1-PREP（2026-11-30，工作区未提交）：新增
+  `backend/scripts/acceptance_04d3/evidence.py` 完整 Evidence 导出（隔离 PostgreSQL
+  中的 Task/Run/Plan/Steps/ToolCalls/ToolResults/Token/Message，`NullPool` 独立循环
+  读取，脱敏无 Key/Authorization/原始响应）；`run_real.py` 增加 `--manual-review`
+  （要求 `--start-frontend`），场景完成并写入 Evidence 后保留 Runtime/FastAPI/临时
+  PostgreSQL/前端，输出服务 URL、独立验收账号、Task ID 与 Evidence 路径，按 Enter
+  或 Ctrl+C 后清理；`isolation.py` 增加 `retain_on_stop`/`cleanup_retained()`、幂等
+  `stop()`、Windows 前端进程树 `taskkill /T /F`，验收就绪改为 `/health/live` + 直接
+  `SELECT 1`（避免应用第二 Checkpoint 连接池在负载下阻塞）。新增保留/正常退出/异常
+  退出/证据完整性测试。验收专项 **60 passed**、后端全量 **723 passed**、Ruff
+  **224 files**、mypy 123、lock 102、Alembic `0003_runtime_domain`；真实 Qwen
+  调用 **0**，未修改生产代码/公开 API/Schema/Migration/依赖/ADR/`.env`/历史截图及
+  真实账本/Evidence。报告见
+  `docs/PHASE_02_BATCH_04D3_BROWSER_PREPARATION_REPORT.md`；状态 PREPARED，未
+  CLOSED，未进入 04-D-4。
+- 04-D-3-R2-W INVALID_PLAN 成组根因修复（2026-12-02，工作区未提交）：
+  - 运行 05 Q2（Task `f324b626-5803-4e21-a499-c1f8ad94f517` / Run
+    `814cfe30-782d-429f-8d07-e43eef65380a`）真实失败于
+    `planning_failed:invalid_plan_json`，Run Token `643 / 512 / 1155`，无
+    Steps/ToolCalls/ToolResults。`DIRECT_FAILURE_CONFIRMED`。
+  - 验收装配 `qwen_max_output_tokens=512` 与生产默认 4096 不一致，且 completion
+    恰为 512；`ACCEPTANCE_CONFIGURATION_DEFECT_CONFIRMED`。运行 05 未保留原始输出与
+    `finish_reason`，截断只是高置信度推断，`ROOT_CAUSE_NOT_CONFIRMED`。
+  - 修复：验收默认/`run_real`/preflight/实际 HTTP `max_tokens`/`output_reserve`
+    统一为 4096；`start_isolated_services()` 支持显式输出上限；本地低预算测试仍可
+    显式 512；未修改生产 Settings、Planner JSON 契约或预算语义。
+  - 新增 `ProviderDiagnostics`（attempt/task/run、fingerprint、max_output_tokens、
+    stage、http_status、finish_reason、content_length/sha256、request_id、Usage、
+    错误类别；`finish_reason=length` → `OUTPUT_TRUNCATED_REPORTED`），成功与失败均
+    写入 Evidence，不保存原始响应/Header/Key。
+  - 强化 Q2/Q3 语义断言（表达式与结果、双计算独立步骤、ToolCall/步骤表达式一致、
+    依赖路径与执行顺序、时间 offset/ISO、最终回答证明、Token 一致性）并新增负向测试。
+  - 门禁：验收专项 **98 passed**、后端全量 **761 passed**、Ruff **228 files**、
+    mypy 123、lock 102、Alembic `0003_runtime_domain`、`git diff --check` 通过。
+    生产代码/API/Schema/Migration/依赖/ADR/`.env` 未改；真实 Qwen 调用 **0**。
+  - Q1 六张截图已按 SHA-256 一致归档到 `docs/screenshots/04-d/04-d-3/`；来源为
+    2026-11-30 上传 ChatGPT、2026-12-02 重存的副本，不得宣称与已删除原图字节一致。
+  - 真实账本只读核对：`open`，11 次 attempts（9 confirmed / 2 failed），
+    `http_responses_received=11`，剩余 **19 次 / 41,772 Token**；Evidence 01–05
+    哈希未变，Evidence 06 尚不存在，账本哈希未变。Q4/Q5 NOT_EXECUTED；
+    `TOKEN_HARD_CAP_NOT_PROVEN`。报告见
+    `docs/PHASE_02_BATCH_04D3_INVALID_PLAN_REPAIR_REPORT.md`；
+    状态 **REPAIR_PREPARED — WAITING FOR REAL EXECUTION AUTHORIZATION**，
+    04-D-3-W 未 CLOSED，04-D-4 未启动。
 - 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
   逐项复核通过，额外修复：
   - CD-01：旧 `runLoop` 迟到 `finally` 不得清空新连接的 controller / `openedAt`。

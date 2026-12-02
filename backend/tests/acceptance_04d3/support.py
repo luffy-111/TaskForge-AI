@@ -14,6 +14,7 @@ import httpx
 from pydantic import SecretStr
 from scripts.acceptance_04d3 import make_policy as make_policy
 from scripts.acceptance_04d3.context import ExecutionIdentity, current_identity
+from scripts.acceptance_04d3.diagnostics import ProviderDiagnostics
 from scripts.acceptance_04d3.ledger import AcceptanceLedger
 from scripts.acceptance_04d3.provider import AcceptanceBudgetedProvider
 from scripts.acceptance_04d3.transport import AuditedTransport
@@ -108,8 +109,13 @@ def success_payload(
     }
 
 
-def make_client(handler: Callable[[httpx.Request], httpx.Response], ledger: AcceptanceLedger):
-    audited = AuditedTransport(httpx.MockTransport(handler), ledger=ledger)
+def make_client(
+    handler: Callable[[httpx.Request], httpx.Response],
+    ledger: AcceptanceLedger,
+    *,
+    diagnostics: ProviderDiagnostics | None = None,
+):
+    audited = AuditedTransport(httpx.MockTransport(handler), ledger=ledger, diagnostics=diagnostics)
     return httpx.AsyncClient(transport=audited, trust_env=False, follow_redirects=False), audited
 
 
@@ -119,18 +125,20 @@ def make_wrapped_provider(
     *,
     max_retries: int = 0,
     model: str = MODEL,
+    max_output_tokens: int = 512,
+    diagnostics: ProviderDiagnostics | None = None,
 ) -> tuple[AcceptanceBudgetedProvider, AuditedTransport, httpx.AsyncClient]:
-    client, audited = make_client(handler, ledger)
+    client, audited = make_client(handler, ledger, diagnostics=diagnostics)
     inner = QwenProvider(
         adapter=OpenAICompatibleProtocolAdapter(),
         api_key=SecretStr(API_KEY),
         base_url=BASE_URL,
         chat_path=CHAT_PATH,
         model=model,
-        capabilities=ModelCapabilities(tool_calling=True, max_output_tokens=512),
+        capabilities=ModelCapabilities(tool_calling=True, max_output_tokens=max_output_tokens),
         timeout_seconds=5.0,
         max_retries=max_retries,
-        max_output_tokens=512,
+        max_output_tokens=max_output_tokens,
         retry_base_delay_seconds=0.0,
         retry_max_delay_seconds=0.0,
         http_client=client,
@@ -142,6 +150,7 @@ def make_wrapped_provider(
         allowed_model=MODEL,
         allowed_url=URL,
         allowed_path=CHAT_PATH,
+        diagnostics=diagnostics,
     )
     return provider, audited, client
 

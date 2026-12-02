@@ -642,8 +642,9 @@ Checkpoint + calculator 工具与确定性测试 Provider；其余详情/登录�
 
 0. Batch 04-C-3 已由用户于 2026-11-30 确认人工验收通过并正式归档。
 1. Batch 04-D：04-D-0 文档治理已完成；04-D-1-W 确定性基础设施修复已交付（CD-01 至 CD-08），
-   归档前专项复核为 APPROVED（未 CLOSED），等待人工验收；后续 04-D-2 FakeProvider
-   功能验收、04-D-3 真实 Qwen 最小场景（单独授权）、04-D-4 视觉、04-D-5 上线准备。
+   归档前专项复核为 APPROVED（未 CLOSED），等待人工验收；04-D-2 FakeProvider 功能验收
+   已交付并完成证据收口（未 CLOSED）；04-D-3 真实 Qwen 核心场景 Q1–Q3 与 Q6 已真实
+   通过，Q4/Q5 未执行，待最终收口（未 CLOSED）；04-D-4 视觉未授权，04-D-5 上线准备。
 2. 04-D-1-W 前端增量：终态同步 generation 绑定、Run 选择代际、终态 Run 事件清理、
    SSE 首字节/读空闲超时、登录/退出用户作用域缓存清理、迟到 runLoop 不得清空新连接、
    截图目录 realpath/junction 校验。Vitest 33 文件 / 244 用例，

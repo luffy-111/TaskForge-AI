@@ -36,6 +36,81 @@ def _reserve(
     )
 
 
+def test_resume_recoverable_provider_stop_preserves_budget(tmp_path: Path) -> None:
+    ledger = AcceptanceLedger.initialize(
+        tmp_path / "ledger.sqlite",
+        make_policy(token_policy="ESTIMATED_AUTHORIZED", authorized=True),
+    )
+    try:
+        reservation = _reserve(ledger)
+        ledger.mark_sent(reservation.attempt_id)
+        ledger.fail(reservation.attempt_id, error_class="ProviderAuthError")
+        ledger.stop("provider_terminal_failure:provider_authentication_error")
+        before = ledger.metrics()
+        assert before.batch_status == "stopped"
+        assert before.batch_remaining_attempts == 29
+        result = ledger.resume_stopped(
+            confirmed_batch_id="batch-test-01",
+            reason="operator approved retry after credential correction",
+        )
+        after = ledger.metrics()
+        assert result["remaining_attempts"] == 29
+        assert result["previous_stop_reason"] == (
+            "provider_terminal_failure:provider_authentication_error"
+        )
+        assert after.batch_status == "open"
+        assert after.reserved_attempts == 1
+        assert after.batch_remaining_attempts == 29
+        assert after.batch_remaining_tokens == before.batch_remaining_tokens
+        rows = ledger._conn.execute("SELECT * FROM recovery_log").fetchall()
+        assert len(rows) == 1
+        ledger.assert_real_execution_allowed()
+    finally:
+        ledger.close()
+
+
+def test_resume_rejects_non_recoverable_stop(tmp_path: Path) -> None:
+    ledger = AcceptanceLedger.initialize(
+        tmp_path / "ledger.sqlite",
+        make_policy(token_policy="ESTIMATED_AUTHORIZED", authorized=True),
+    )
+    try:
+        ledger.stop("redirect_not_followed")
+        with pytest.raises(AcceptanceLedgerError, match="not recoverable"):
+            ledger.resume_stopped(confirmed_batch_id="batch-test-01", reason="retry")
+        assert ledger.metrics().batch_status == "stopped"
+    finally:
+        ledger.close()
+
+
+def test_resume_rejects_unresolved_attempt(tmp_path: Path) -> None:
+    ledger = AcceptanceLedger.initialize(
+        tmp_path / "ledger.sqlite",
+        make_policy(token_policy="ESTIMATED_AUTHORIZED", authorized=True),
+    )
+    try:
+        _reserve(ledger)
+        ledger.stop("provider_terminal_failure:provider_authentication_error")
+        with pytest.raises(AcceptanceLedgerError, match="unresolved attempts"):
+            ledger.resume_stopped(confirmed_batch_id="batch-test-01", reason="retry")
+        assert ledger.metrics().batch_status == "stopped"
+    finally:
+        ledger.close()
+
+
+def test_resume_rejects_wrong_batch_confirmation(tmp_path: Path) -> None:
+    ledger = AcceptanceLedger.initialize(
+        tmp_path / "ledger.sqlite",
+        make_policy(token_policy="ESTIMATED_AUTHORIZED", authorized=True),
+    )
+    try:
+        ledger.stop("provider_terminal_failure:provider_authentication_error")
+        with pytest.raises(AcceptanceLedgerError, match="identity"):
+            ledger.resume_stopped(confirmed_batch_id="other-batch", reason="retry")
+    finally:
+        ledger.close()
+
+
 def test_t01_reserve_send_confirm_and_usage(tmp_path: Path) -> None:
     ledger = AcceptanceLedger.initialize(tmp_path / "ledger.sqlite", make_policy())
     try:
@@ -43,6 +118,7 @@ def test_t01_reserve_send_confirm_and_usage(tmp_path: Path) -> None:
         assert ledger.metrics().reserved_attempts == 1
         assert ledger.metrics().transport_started_attempts == 0
         ledger.mark_sent(reservation.attempt_id)
+        ledger.record_response(reservation.attempt_id, 200)
         result = ledger.confirm(
             reservation.attempt_id,
             prompt_tokens=11,
@@ -54,7 +130,7 @@ def test_t01_reserve_send_confirm_and_usage(tmp_path: Path) -> None:
         metrics = ledger.metrics()
         assert metrics.reserved_attempts == 1
         assert metrics.transport_started_attempts == 1
-        assert metrics.responses_received == 1
+        assert metrics.http_responses_received == 1
         assert metrics.usage_confirmed_attempts == 1
         assert metrics.uncertain_attempts == 0
         assert metrics.batch_remaining_attempts == 29

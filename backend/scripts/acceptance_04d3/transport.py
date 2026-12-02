@@ -12,14 +12,22 @@ from typing import Any
 
 import httpx
 from scripts.acceptance_04d3.context import current_attempt
+from scripts.acceptance_04d3.diagnostics import ProviderDiagnostics
 from scripts.acceptance_04d3.ledger import AcceptanceLedger
 from scripts.acceptance_04d3.policy import AcceptanceTransportError
 
 
 class AuditedTransport(httpx.AsyncBaseTransport):
-    def __init__(self, inner: httpx.AsyncBaseTransport, *, ledger: AcceptanceLedger):
+    def __init__(
+        self,
+        inner: httpx.AsyncBaseTransport,
+        *,
+        ledger: AcceptanceLedger,
+        diagnostics: ProviderDiagnostics | None = None,
+    ) -> None:
         self._inner = inner
         self._ledger = ledger
+        self._diagnostics = diagnostics
         self.transport_attempts = 0
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -62,8 +70,12 @@ class AuditedTransport(httpx.AsyncBaseTransport):
                 error_class=type(exc).__name__,
                 uncertain_reason="transport_error",
             )
+            if self._diagnostics is not None:
+                self._diagnostics.record_failure(reservation.attempt_id, type(exc).__name__)
             raise
         self._ledger.record_response(reservation.attempt_id, response.status_code)
+        if self._diagnostics is not None:
+            self._diagnostics.record_http(reservation.attempt_id, response.status_code)
         if 300 <= response.status_code < 400:
             self._ledger.fail(
                 reservation.attempt_id,

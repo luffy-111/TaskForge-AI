@@ -3,11 +3,11 @@
 | 项目 | 内容 |
 |---|---|
 | 日期 | 2026-11-30 |
-| 状态 | **PREPARED — 等待用户审查；不进入 04-D-3-W** |
-| 真实 Qwen 调用 | **0 次** |
+| 状态 | **PREPARED（P 阶段结论）**；后续 04-D-3-W 已执行，见事故与恢复报告 |
+| 真实 Qwen 调用 | P 阶段 **0 次**；后续 W 见事故与恢复报告 |
 | TOKEN_HARD_CAP | **TOKEN_HARD_CAP_NOT_PROVEN** |
-| REAL_EXECUTION_AUTHORIZED | **false** |
-| 04-D-3-W | **未授权，未执行** |
+| REAL_EXECUTION_AUTHORIZED | P 阶段 **false**；W 阶段按用户单独授权执行 |
+| 04-D-3-W | **Q1–Q3 PASS / Q6 PASS；Q4/Q5 未执行；待最终验收收口** |
 
 ---
 
@@ -340,7 +340,7 @@ Launcher 默认 dry-run；真实模式必须同时满足第 M 节全部条件。
 ## N. T01-T20 测试结果及额外测试
 
 全部测试不访问真实千问，使用真实 SQLite/事务、真实 Qwen Adapter、MockTransport、
-本地 HTTP 服务与合成 Usage。完整后端回归 **703 passed** 已包含以下测试。
+本地 HTTP 服务与合成 Usage。完整后端回归 **721 passed** 已包含以下测试。
 
 | 编号 | 测试 | 结果 |
 |---|---|---|
@@ -375,8 +375,9 @@ Launcher 默认 dry-run；真实模式必须同时满足第 M 节全部条件。
 - `test_estimator_covers_complete_request_and_is_labelled`
 - 未授权估算策略在 `test_t19...` 中断言
 
-测试总数：**40 passed**（`tests/acceptance_04d3`；30 项 T01-T20 预算专项 +
-5 项 P-FR-02 真实 Runtime 联合 + 5 项 P-FR-01 Launcher 编排与凭据门禁，46.49s）。
+测试总数：**58 passed**（`tests/acceptance_04d3`；30 项 T01-T20 预算专项 +
+5 项 P-FR-02 真实 Runtime 联合 + 5 项 P-FR-01 Launcher 编排与凭据门禁 +
+10 项 W 交互入口/本地端到端 + 8 项 04-D-3-W 事故回归）。
 
 ---
 
@@ -400,9 +401,9 @@ Launcher 默认 dry-run；真实模式必须同时满足第 M 节全部条件。
 
 | 命令 | 实际结果 |
 |---|---|
-| `uv run pytest -q` | **703 passed, 7 warnings in 251.72s**，exit 0 |
+| `uv run pytest -q` | **721 passed, 9 warnings in 290.27s**，exit 0 |
 | `uv run ruff check app tests migrations scripts` | All checks passed |
-| `uv run ruff format --check app tests migrations scripts` | **221 files** already formatted |
+| `uv run ruff format --check app tests migrations scripts` | **223 files** already formatted |
 | `uv run mypy app` | **123 source files**，no issues |
 | `uv lock --check` | **102 packages** |
 | `uv run alembic heads` | `0003_runtime_domain (head)` |
@@ -452,7 +453,7 @@ Launcher 默认 dry-run；真实模式必须同时满足第 M 节全部条件。
 
 | 门禁 | 状态 |
 |---|---|
-| A. P 无外部调用测试通过 | **通过**（40 项） |
+| A. P 无外部调用测试通过 | **通过**（58 项） |
 | B. 全部实际 HTTP 受包装控制 | **通过**（P-FR-02 真实 Transport + 本地 HTTP 计数一致） |
 | C. 单任务/整批次数可强制 | **通过**（6/30；真实 RunBudgetGuard 联合验证） |
 | D. Token 保守上界或替代方案批准 | **方案 C 已批准；硬上限 NOT_PROVEN** |
@@ -470,15 +471,20 @@ W 仍被 I 阻塞；D 已按用户决策以方案 C 通过，但估算不构成�
 
 **PREPARED — 04-D-3-P 准备完成并通过最终准入收口，等待用户审查。**
 
+> 后续状态（2026-11-30）：04-D-3-W 已由用户手动执行。运行 01/02 均因真实 401
+> 停止，运行 03 使用新 Standard API Key 完成 Q1–Q3，Q6 PASS；Q4/Q5 未执行。
+> 完整事故、恢复与账本证据见 `docs/PHASE_02_BATCH_04D3_INCIDENT_REPORT.md`。
+> 04-D-3-W 尚待最终验收收口，未 CLOSED；04-D-4 未授权。
+
 - 独立预算包装层、SQLite 账本、Transport 审计、隔离启动器门禁、P-FR-01 Launcher
   实际编排与 P-FR-02 真实预算联合验收已完成。
-- 无外部调用测试 **40 passed**（30 + P-FR-02 5 + P-FR-01 5）。
-- 完整后端回归 **703 passed**（7 warnings，251.72s）；Ruff **221 files**；mypy 123；
+- 无外部调用测试 **58 passed**（30 + P-FR-02 5 + P-FR-01 5 + W 入口 10 + 事故回归 8）。
+- 完整后端回归 **721 passed**（9 warnings，290.27s）；Ruff **223 files**；mypy 123；
   lock 102；Alembic `0003_runtime_domain`。
 - Token 方案 C 已获用户批准；实际口径仍为 **TOKEN_HARD_CAP_NOT_PROVEN**。
 - 未修改生产代码、公开 API、Schema、Migration、依赖、ADR 或 `.env`；未执行 Git 写操作。
-- 真实 Qwen 调用 **0**；**REAL_EXECUTION_AUTHORIZED=false**；未进入 04-D-3-W；
-  未标记 CLOSED。
+- **P 阶段口径**：真实 Qwen 调用 **0**；`REAL_EXECUTION_AUTHORIZED=false`；
+  未进入 04-D-3-W；未标记 CLOSED。后续 W 状态见上方后续状态说明及事故报告。
 
 必须单独记录：
 
@@ -486,8 +492,8 @@ W 仍被 I 阻塞；D 已按用户决策以方案 C 通过，但估算不构成�
 - **REAL_EXECUTION_AUTHORIZED=false**
 
 即使全部准入测试通过，也必须停止并等待用户单独授权真实 Qwen 调用；不得自动进入
-04-D-3-W。W 启动前仍需按 U.3 以不回显方式注入凭据，并完成前端装配与真实网络路径
-复核。
+04-D-3-W。**P 阶段**W 启动前仍需按 U.3 以不回显方式注入凭据，并完成前端装配与
+真实网络路径复核。
 
 ---
 
@@ -589,78 +595,48 @@ Usage 缺失场景提交 failed，`final_answer=None`，未触发重规划或无
 且 `TF_D3_QWEN_API_KEY` 已由安全输入注入，否则 fail-closed。Key 不进入命令行参数、
 日志、SQLite、报告或截图。
 
-W 正式运行操作顺序：
+W 正式运行入口（2026-11-30 补齐）：`scripts/acceptance_04d3/run_real.py`。
+`launcher --real` 仍按设计返回 2，不承载真实执行；真实入口独立存在，启动前完成全部
+门禁，然后用 Python `getpass` 不回显读取 Key。
+
+正式状态：`REAL_EXECUTION_AUTHORIZED=true`（仅本次 04-D-3-W 授权）、
+`TOKEN_POLICY=ESTIMATED_AUTHORIZED`、`TOKEN_HARD_CAP_NOT_PROVEN`。
+
+操作步骤：
+
+1. 在独立本地 PowerShell 终端执行；不要通过 Claude Code 工具传递 Key。
+2. 命令先创建仓库外账本目录，再启动 Python 入口；入口在提示前完成批次/账本/端口/
+   策略检查。
+3. 看到 `Qwen API Key (input hidden):` 后输入专用 Key；输入不回显。
+4. 入口把 Key 仅放入本进程环境，并在启动隔离服务前取出；PostgreSQL/Alembic/
+   Checkpoint/前端子进程均不继承 Key。
+5. 运行结束后查看屏幕摘要与 `<账本目录>\evidence\<run_id>.json`；Key 从进程环境清除。
 
 ```powershell
-# 1. 交互式安全输入，不回显
-$secure = Read-Host -AsSecureString "TF_D3_QWEN_API_KEY"
-$env:TF_D3_QWEN_API_KEY = [Runtime.InteropServices.Marshal]::PtrToStringBSTR(
-  [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-)
-# 2. 固定批次/账本/运行标识；仅在用户单独批准后设置
-$env:TF_D3_BATCH_ID = "d3w-2026-12-01"
-$env:TF_D3_LEDGER_PATH = "D:\acceptance\04d3\d3w.sqlite"
-$env:E2E_RUN_ID = "d3w-2026-12-01-01"
-# 3. 先 dry-run（不读取 backend/.env、不调用 Qwen）
-cd backend
-uv run python -m scripts.acceptance_04d3.launcher --dry-run
+New-Item -ItemType Directory -Force -Path 'D:\TaskForgeAcceptance\04d3' | Out-Null
+cd D:\Project\task-forge-ai\backend
+uv run python -m scripts.acceptance_04d3.run_real `
+  --batch-id d3w-2026-12-01 `
+  --run-id d3w-2026-12-01-01 `
+  --ledger 'D:\TaskForgeAcceptance\04d3\d3w.sqlite' `
+  --scenarios Q1,Q2,Q3 `
+  --init-ledger `
+  --start-frontend
 ```
 
-W 实际启动命令（本轮不执行；需用户批准后由操作者运行）。当前 `launcher --real`
-仍按设计返回 2，W 授权批次需先接通真实入口；以下为隔离编排的直接入口：
+首次运行使用 `--init-ledger`；后续运行可继续使用 `--init-ledger`（同批次同策略会
+安全打开原账本），也可省略该参数（要求账本已存在）。每次运行必须使用新的
+`--run-id`，不得覆盖既有 evidence。Q4/Q5 可选场景须在核心验收完成后另行执行，
+并先核对剩余预算。
 
-```powershell
-cd backend
-@'
-import asyncio
-import os
-from pathlib import Path
-
-from scripts.acceptance_04d3 import (
-    ESTIMATED_AUTHORIZED,
-    AcceptanceLedger,
-    make_policy,
-)
-from scripts.acceptance_04d3.isolation import (
-    run_scenario_plan,
-    start_isolated_services,
-)
-
-batch_id = os.environ["TF_D3_BATCH_ID"]
-ledger_path = Path(os.environ["TF_D3_LEDGER_PATH"])
-if ledger_path.exists():
-    AcceptanceLedger.open_existing(ledger_path, batch_id).close()
-else:
-    AcceptanceLedger.initialize(
-        ledger_path,
-        make_policy(batch_id, token_policy=ESTIMATED_AUTHORIZED, authorized=True),
-    ).close()
-
-services = start_isolated_services(
-    run_id=os.environ["E2E_RUN_ID"],
-    batch_id=batch_id,
-    provider_base_url="https://maas.qianwenaiapi.com/compatible-mode/v1/chat/completions",
-    backend_port=8102,
-    web_port=5275,
-    ledger_path=ledger_path,
-    start_frontend=True,
-    real_execution_authorized=True,
-)
-try:
-    print(asyncio.run(run_scenario_plan("http://127.0.0.1:8102", ["Q1", "Q2", "Q3"])))
-finally:
-    services.stop()
-'@ | uv run python -
-```
-
-Key 仅存在于 `TF_D3_QWEN_API_KEY` 进程环境，由 `resolve_provider_key()` 读取后立即封装
-为 `SecretStr`；非本地端点缺少该变量时在启动阶段失败，不会发出 HTTP。
+Key 只从 `getpass` 进入本进程；`resolve_provider_key()` 读取后立即封装为
+`SecretStr`；非本地端点缺少 Key 时在启动阶段 fail-closed，不会发出 HTTP。
 
 ### U.4 04-D-3-W 准入逐项核对
 
 | 门禁 | 状态 | 证据 |
 |---|---|---|
-| A. P 无外部调用测试 | **通过** | 40 项 |
+| A. P 无外部调用测试 | **通过** | 58 项 |
 | B. 全部 HTTP 受包装控制 | **通过** | Runtime + Transport + 本地服务三处计数一致 |
 | C. 单任务/整批次数 | **通过** | 6/30 账本拒绝测试；真实 Run 预算事件一致 |
 | D. Token 上界或替代方案 | **方案 C 已批准；NOT_PROVEN** | 用户接受估算限制 |

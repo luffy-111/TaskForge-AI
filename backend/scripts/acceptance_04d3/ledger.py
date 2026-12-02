@@ -40,6 +40,7 @@ USAGE_MISSING = "usage_missing"
 USAGE_INVALID = "usage_invalid"
 OVER_RESERVE = "over_reserve"
 NOT_SENT = "not_sent"
+RECOVERABLE_STOP_PREFIXES = ("provider_terminal_failure:",)
 
 _BLOCKING_STATUSES = (
     RESERVED,
@@ -122,7 +123,7 @@ class ConfirmResult:
 class LedgerMetrics:
     reserved_attempts: int
     transport_started_attempts: int
-    responses_received: int
+    http_responses_received: int
     usage_confirmed_attempts: int
     uncertain_attempts: int
     blocked_attempts: int
@@ -204,6 +205,15 @@ class AcceptanceLedger:
                 );
                 CREATE INDEX idx_attempts_batch ON attempts(batch_id);
                 CREATE INDEX idx_attempts_task ON attempts(batch_id, task_id);
+                CREATE TABLE IF NOT EXISTS recovery_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id TEXT NOT NULL,
+                    previous_stop_reason TEXT NOT NULL,
+                    recovery_reason TEXT NOT NULL,
+                    remaining_attempts INTEGER NOT NULL,
+                    remaining_tokens INTEGER NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             now = _utc_now()
@@ -643,6 +653,75 @@ class AcceptanceLedger:
         with self._transaction() as connection:
             self._stop_in_transaction(connection, reason)
 
+    def resume_stopped(self, *, confirmed_batch_id: str, reason: str) -> dict[str, int | str]:
+        """Explicitly lift only a recoverable provider-terminal stop.
+
+        The original attempts, reserved tokens and stop reason are preserved.
+        Ledger corruption, identity mismatch and unresolved attempts remain
+        non-recoverable and fail closed.
+        """
+        if confirmed_batch_id != self.policy.batch_id:
+            raise AcceptanceLedgerError("resume confirmation does not match batch identity")
+        if not reason.strip():
+            raise AcceptanceLedgerError("resume reason is required")
+        with self._transaction() as connection:
+            meta = self._meta()
+            if meta["batch_status"] != "stopped":
+                raise AcceptanceLedgerError("only a stopped batch can be resumed")
+            stop_reason = str(meta["stop_reason"] or "")
+            if not stop_reason.startswith(RECOVERABLE_STOP_PREFIXES):
+                raise AcceptanceLedgerError(f"stop reason is not recoverable: {stop_reason[:200]}")
+            if self._unresolved_count(self.policy.batch_id):
+                raise AcceptanceLedgerError("unresolved attempts block resume")
+            remaining_attempts = max(
+                0, int(meta["batch_attempt_limit"]) - self._batch_attempt_count(connection)
+            )
+            remaining_tokens = max(
+                0,
+                int(meta["batch_token_limit"])
+                - self._effective_tokens(connection, "batch_id = ?", (self.policy.batch_id,)),
+            )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS recovery_log ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                "batch_id TEXT NOT NULL,"
+                "previous_stop_reason TEXT NOT NULL,"
+                "recovery_reason TEXT NOT NULL,"
+                "remaining_attempts INTEGER NOT NULL,"
+                "remaining_tokens INTEGER NOT NULL,"
+                "created_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO recovery_log (batch_id, previous_stop_reason, recovery_reason, "
+                "remaining_attempts, remaining_tokens, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    self.policy.batch_id,
+                    stop_reason,
+                    reason.strip()[:200],
+                    remaining_attempts,
+                    remaining_tokens,
+                    _utc_now(),
+                ),
+            )
+            connection.execute(
+                "UPDATE meta SET batch_status = 'open', stop_reason = NULL, updated_at = ? "
+                "WHERE id = 1",
+                (_utc_now(),),
+            )
+            return {
+                "batch_id": self.policy.batch_id,
+                "previous_stop_reason": stop_reason,
+                "remaining_attempts": remaining_attempts,
+                "remaining_tokens": remaining_tokens,
+            }
+
+    def _batch_attempt_count(self, connection: sqlite3.Connection) -> int:
+        row = connection.execute(
+            "SELECT COUNT(*) AS n FROM attempts WHERE batch_id = ?",
+            (self.policy.batch_id,),
+        ).fetchone()
+        return int(row["n"])
+
     # ------------------------------------------------------------- metrics
     def metrics(self) -> LedgerMetrics:
         connection = self._conn
@@ -669,9 +748,11 @@ class AcceptanceLedger:
             counts.get(status, 0)
             for status in (SENT, CONFIRMED, USAGE_MISSING, USAGE_INVALID, OVER_RESERVE)
         ) + sum(counts.get(status, 0) for status in (FAILED, TIMEOUT, UNCERTAIN))
-        responses = sum(
-            counts.get(status, 0)
-            for status in (CONFIRMED, USAGE_MISSING, USAGE_INVALID, OVER_RESERVE)
+        responses = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM attempts WHERE batch_id = ? AND http_status IS NOT NULL",
+                (self.policy.batch_id,),
+            ).fetchone()[0]
         )
         uncertain = sum(
             counts.get(status, 0)
@@ -680,7 +761,7 @@ class AcceptanceLedger:
         return LedgerMetrics(
             reserved_attempts=batch_attempts,
             transport_started_attempts=transport_started,
-            responses_received=responses,
+            http_responses_received=responses,
             usage_confirmed_attempts=counts.get(CONFIRMED, 0),
             uncertain_attempts=uncertain,
             blocked_attempts=int(meta["blocked_attempts"]),

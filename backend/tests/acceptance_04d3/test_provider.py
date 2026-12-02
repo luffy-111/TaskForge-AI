@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+from scripts.acceptance_04d3.diagnostics import ProviderDiagnostics
 from scripts.acceptance_04d3.ledger import AcceptanceLedger
 from scripts.acceptance_04d3.policy import AcceptanceBudgetRejected, AcceptanceUsageError
 from tests.acceptance_04d3.support import (
@@ -216,6 +217,69 @@ async def test_request_model_outside_allowlist_is_rejected_before_http(tmp_path:
             with pytest.raises(BudgetExceededError, match="model"):
                 await provider.chat_completion(request, attempt_guard=FakeInnerGuard())
         assert audited.transport_attempts == 0
+    finally:
+        await client.aclose()
+        ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_real_4096_output_reserve_settles_against_reported_usage(tmp_path: Path) -> None:
+    """The acceptance output reservation must equal the real max_output_tokens."""
+    ledger = _ledger(tmp_path)
+    diagnostics = ProviderDiagnostics()
+    provider, audited, client = make_wrapped_provider(
+        ledger,
+        lambda _request: httpx.Response(200, json=success_payload()),
+        max_output_tokens=4096,
+        diagnostics=diagnostics,
+    )
+    try:
+        async with bound_identity(ledger.policy.batch_id):
+            await provider.chat_completion(request_payload(), attempt_guard=FakeInnerGuard())
+        rows = ledger._conn.execute(
+            "SELECT input_reserve, output_reserve, total_reserve, usage_status FROM attempts"
+        ).fetchall()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["output_reserve"] == 4096
+        assert row["total_reserve"] == row["input_reserve"] + 4096
+        assert row["usage_status"] == "reported"
+        metrics = ledger.metrics()
+        assert metrics.transport_started_attempts == 1
+        assert metrics.usage_confirmed_attempts == 1
+        # Settlement uses the reported usage, never the conservative reserve.
+        assert metrics.batch_remaining_tokens == 60_000 - 18
+        records = diagnostics.as_list()
+        assert len(records) == 1
+        assert records[0]["max_output_tokens"] == 4096
+        assert records[0]["request_max_output_tokens"] == 512
+        assert records[0]["finish_reason"] == "stop"
+        assert audited.transport_attempts == 1
+    finally:
+        await client.aclose()
+        ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_4096_output_reserve_fails_closed_when_task_budget_is_insufficient(
+    tmp_path: Path,
+) -> None:
+    """A 4096 output reservation must be refused before any HTTP send."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("HTTP must not be sent after a budget rejection")
+
+    ledger = _ledger(tmp_path, task_token_limit=4_000)
+    provider, audited, client = make_wrapped_provider(ledger, handler, max_output_tokens=4096)
+    try:
+        async with bound_identity(ledger.policy.batch_id):
+            with pytest.raises(AcceptanceBudgetRejected, match="task token"):
+                await provider.chat_completion(request_payload(), attempt_guard=FakeInnerGuard())
+        assert audited.transport_attempts == 0
+        metrics = ledger.metrics()
+        assert metrics.reserved_attempts == 0
+        assert metrics.blocked_attempts == 1
+        assert metrics.batch_status == "open"
     finally:
         await client.aclose()
         ledger.close()

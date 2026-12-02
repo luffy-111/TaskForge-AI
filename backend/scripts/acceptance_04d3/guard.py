@@ -16,6 +16,7 @@ from scripts.acceptance_04d3.context import (
     ExecutionIdentity,
     current_attempt,
 )
+from scripts.acceptance_04d3.diagnostics import ProviderDiagnostics
 from scripts.acceptance_04d3.estimator import TokenEstimate, estimate_request
 from scripts.acceptance_04d3.ledger import AcceptanceLedger, Reservation
 
@@ -44,6 +45,7 @@ class AcceptanceAttemptGuard:
         max_output_tokens: int,
         allowed_url: str,
         allowed_path: str,
+        diagnostics: ProviderDiagnostics | None = None,
     ) -> None:
         self._inner = inner
         self._ledger = ledger
@@ -53,8 +55,10 @@ class AcceptanceAttemptGuard:
         self._max_output_tokens = max_output_tokens
         self._allowed_url = allowed_url
         self._allowed_path = allowed_path
+        self._diagnostics = diagnostics
         self._fingerprint = request_fingerprint(request)
         self._reservation: Reservation | None = None
+        self._last_reservation: Reservation | None = None
         self._permit: AttemptPermit | None = None
         self._estimate: TokenEstimate | None = None
         self._context_token: Any = None
@@ -62,6 +66,10 @@ class AcceptanceAttemptGuard:
     @property
     def reservation(self) -> Reservation | None:
         return self._reservation
+
+    @property
+    def last_reservation(self) -> Reservation | None:
+        return self._last_reservation
 
     async def before_attempt(self, timeout_seconds: float) -> AttemptPermit:
         if self._reservation is not None:
@@ -77,7 +85,17 @@ class AcceptanceAttemptGuard:
             output_reserve=estimate.output_reserve,
         )
         self._reservation = reservation
+        self._last_reservation = reservation
         self._estimate = estimate
+        if self._diagnostics is not None:
+            self._diagnostics.record_attempt(
+                attempt_id=reservation.attempt_id,
+                task_id=reservation.task_id,
+                run_id=reservation.run_id,
+                request_fingerprint=self._fingerprint,
+                max_output_tokens=self._max_output_tokens,
+                request=self._request,
+            )
         try:
             permit = await self._inner.before_attempt(timeout_seconds)
         except BaseException:
@@ -131,6 +149,8 @@ class AcceptanceAttemptGuard:
                 ),
                 timeout=isinstance(error, ProviderTimeoutError),
             )
+            if self._diagnostics is not None:
+                self._diagnostics.record_failure(reservation.attempt_id, type(error).__name__)
         finally:
             self._clear_context()
         await self._inner.after_failed_attempt(permit, error)
@@ -145,6 +165,8 @@ class AcceptanceAttemptGuard:
                 uncertain_reason=reason,
             )
             self._ledger.stop(reason)
+            if self._diagnostics is not None:
+                self._diagnostics.record_failure(reservation.attempt_id, "abandoned_attempt")
             self._reservation = None
         self._clear_context()
 

@@ -267,6 +267,44 @@ async def test_pfr02_independent_rejection_sends_no_second_http(
 
 
 @pytest.mark.asyncio
+async def test_pfr02_401_is_not_retried_and_counted_as_http_response(
+    tmp_path: Path,
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    server = LocalQwenServer(fail_first=1, fail_status=401)
+    _settings, ledger, client, _provider, handler, fixture = await _run_stack(
+        tmp_path=tmp_path,
+        graph_settings=graph_settings,
+        checkpoint_manager=checkpoint_manager,
+        session_factory=session_factory,
+        server=server,
+        max_retries=0,
+    )
+    try:
+        outcome = await handler.run(fixture.context())
+        assert outcome.stage_outcome == "execution_blocked"
+        finalized = await FinalizationService(session_factory).finalize_outcome(
+            fixture.context(), outcome
+        )
+        assert finalized.status == "committed"
+        async with session_factory() as session:
+            task = await session.get(Task, fixture.task_id)
+        assert task is not None and task.status == "failed"
+        assert task.final_answer is None
+        assert server.request_count == 1
+        metrics = ledger.metrics()
+        assert metrics.reserved_attempts == 1
+        assert metrics.transport_started_attempts == 1
+        assert metrics.http_responses_received == 1
+        assert metrics.usage_confirmed_attempts == 0
+        assert metrics.batch_status == "stopped"
+    finally:
+        await _close(client, ledger, server)
+
+
+@pytest.mark.asyncio
 async def test_pfr02_missing_usage_stops_before_verifier(
     tmp_path: Path,
     graph_settings: Settings,

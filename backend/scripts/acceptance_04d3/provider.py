@@ -11,6 +11,7 @@ from __future__ import annotations
 from urllib.parse import urlparse
 
 from scripts.acceptance_04d3.context import current_identity
+from scripts.acceptance_04d3.diagnostics import ProviderDiagnostics
 from scripts.acceptance_04d3.guard import AcceptanceAttemptGuard
 from scripts.acceptance_04d3.ledger import AcceptanceLedger
 
@@ -28,6 +29,7 @@ class AcceptanceBudgetedProvider(BaseProvider):
         allowed_model: str,
         allowed_url: str,
         allowed_path: str,
+        diagnostics: ProviderDiagnostics | None = None,
     ) -> None:
         parsed = urlparse(allowed_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -41,6 +43,7 @@ class AcceptanceBudgetedProvider(BaseProvider):
         self._allowed_model = allowed_model
         self._allowed_url = allowed_url
         self._allowed_path = allowed_path
+        self._diagnostics = diagnostics
 
     @property
     def model(self) -> str:
@@ -80,9 +83,14 @@ class AcceptanceBudgetedProvider(BaseProvider):
             max_output_tokens=self._inner.capabilities.max_output_tokens or 4096,
             allowed_url=self._allowed_url,
             allowed_path=self._allowed_path,
+            diagnostics=self._diagnostics,
         )
         try:
-            return await self._inner.chat_completion(request, attempt_guard=guard)
+            response = await self._inner.chat_completion(request, attempt_guard=guard)
+            reservation = guard.last_reservation
+            if self._diagnostics is not None and reservation is not None:
+                self._diagnostics.record_response(reservation.attempt_id, response)
+            return response
         except BaseException as exc:
             # If the failure happened outside after_failed_attempt (cancellation,
             # transport rejection, unexpected error), persist an uncertain row and
