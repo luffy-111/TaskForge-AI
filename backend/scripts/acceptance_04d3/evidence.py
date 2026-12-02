@@ -8,9 +8,11 @@ credentials, request headers, raw model responses or checkpoint blobs.
 
 from __future__ import annotations
 
+import sqlite3
 import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
@@ -255,4 +257,72 @@ async def _collect(
     }
 
 
-__all__ = ["collect_run_evidence"]
+def collect_ledger_attempts(
+    ledger_path: Path,
+    diagnostics: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Export only whitelisted per-attempt ledger facts for one acceptance Run.
+
+    The ledger is opened read-only. Attempts are selected by the attempt IDs
+    recorded by this process's diagnostics, because ``attempts.run_id`` stores
+    the execution Run UUID rather than the acceptance ``--run-id`` label. Raw
+    request/response bodies, headers, API keys and environment values are never
+    stored in the ledger, and this function only selects the explicit fields
+    below.
+    """
+    if not ledger_path.exists():
+        return []
+    by_attempt = {
+        str(item.get("attempt_id")): item
+        for item in (diagnostics or [])
+        if isinstance(item, dict) and item.get("attempt_id")
+    }
+    attempt_ids = list(by_attempt)
+    if not attempt_ids:
+        return []
+    try:
+        connection = sqlite3.connect(
+            f"file:{ledger_path.as_posix()}?mode=ro", uri=True, timeout=5.0
+        )
+    except sqlite3.Error:
+        return []
+    connection.row_factory = sqlite3.Row
+    placeholders = ",".join("?" for _ in attempt_ids)
+    try:
+        rows = connection.execute(
+            "SELECT attempt_id, status, error_class, uncertain_reason, "
+            "input_reserve, output_reserve, total_reserve, created_at, updated_at "
+            f"FROM attempts WHERE attempt_id IN ({placeholders}) "
+            "ORDER BY created_at, attempt_id",
+            attempt_ids,
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        connection.close()
+
+    exported: list[dict[str, Any]] = []
+    for row in rows:
+        attempt_id = str(row["attempt_id"])
+        record = by_attempt.get(attempt_id, {})
+        exported.append(
+            {
+                "attempt_id": attempt_id,
+                "status": row["status"],
+                "error_class": row["error_class"],
+                "uncertain_reason": row["uncertain_reason"],
+                "input_reserve": int(row["input_reserve"]),
+                "output_reserve": int(row["output_reserve"]),
+                "total_reserve": int(row["total_reserve"]),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "elapsed_ms": record.get("elapsed_ms"),
+                "transport_error_class": record.get("transport_error_class"),
+                "provider_error_class": record.get("provider_error_class"),
+                "timeout_phase": record.get("timeout_phase"),
+            }
+        )
+    return exported
+
+
+__all__ = ["collect_ledger_attempts", "collect_run_evidence"]

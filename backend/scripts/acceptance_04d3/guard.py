@@ -150,7 +150,9 @@ class AcceptanceAttemptGuard:
                 timeout=isinstance(error, ProviderTimeoutError),
             )
             if self._diagnostics is not None:
-                self._diagnostics.record_failure(reservation.attempt_id, type(error).__name__)
+                self._diagnostics.record_provider_failure(
+                    reservation.attempt_id, type(error).__name__
+                )
         finally:
             self._clear_context()
         await self._inner.after_failed_attempt(permit, error)
@@ -166,7 +168,9 @@ class AcceptanceAttemptGuard:
             )
             self._ledger.stop(reason)
             if self._diagnostics is not None:
-                self._diagnostics.record_failure(reservation.attempt_id, "abandoned_attempt")
+                self._diagnostics.record_provider_failure(
+                    reservation.attempt_id, "abandoned_attempt"
+                )
             self._reservation = None
         self._clear_context()
 

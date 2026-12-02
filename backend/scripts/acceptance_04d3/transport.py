@@ -8,6 +8,8 @@ single-use reservation, and validates method/URL/model before sending.
 from __future__ import annotations
 
 import json
+import time
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -62,17 +64,38 @@ class AuditedTransport(httpx.AsyncBaseTransport):
         # reservation is rejected before a second HTTP send.
         self._ledger.mark_sent(reservation.attempt_id)
         self.transport_attempts += 1
+        started_at = datetime.now(UTC)
+        started_monotonic = time.monotonic()
+        if self._diagnostics is not None:
+            self._diagnostics.record_transport_started(
+                reservation.attempt_id, started_at.isoformat()
+            )
         try:
             response = await self._inner.handle_async_request(request)
         except BaseException as exc:
+            finished_at = datetime.now(UTC)
+            elapsed_ms = round((time.monotonic() - started_monotonic) * 1000, 3)
             self._ledger.fail(
                 reservation.attempt_id,
                 error_class=type(exc).__name__,
                 uncertain_reason="transport_error",
             )
             if self._diagnostics is not None:
-                self._diagnostics.record_failure(reservation.attempt_id, type(exc).__name__)
+                self._diagnostics.record_transport_finished(
+                    reservation.attempt_id,
+                    finished_at=finished_at.isoformat(),
+                    elapsed_ms=elapsed_ms,
+                    error_class=type(exc).__name__,
+                )
             raise
+        finished_at = datetime.now(UTC)
+        elapsed_ms = round((time.monotonic() - started_monotonic) * 1000, 3)
+        if self._diagnostics is not None:
+            self._diagnostics.record_transport_finished(
+                reservation.attempt_id,
+                finished_at=finished_at.isoformat(),
+                elapsed_ms=elapsed_ms,
+            )
         self._ledger.record_response(reservation.attempt_id, response.status_code)
         if self._diagnostics is not None:
             self._diagnostics.record_http(reservation.attempt_id, response.status_code)

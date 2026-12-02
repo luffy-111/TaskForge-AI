@@ -154,11 +154,15 @@ git log --oneline -5
   2026-11-30 上传、2026-12-02 重存的副本。运行 05 的 Q2 失败于
   `planning_failed:invalid_plan_json`；已确认验收装配 `qwen_max_output_tokens=512`
   为配置缺陷，04-D-3-R2-W 已恢复 4096、补齐 Provider 诊断/Q2/Q3 语义断言/确定性
-  测试（**REPAIR_PREPARED**），本轮真实 Qwen 调用 **0**。账本保持 `open`，剩余
-  **19 次 / 41,772 Token**；Q2/Q3 的 4096 真实验收、Q4/Q5 均未执行。不得自动执行
-  Q1/Q2/Q3/Q4/Q5、自动重试或进入 04-D-4。Token 方案 C 已批准，硬上限仍为
-  `TOKEN_HARD_CAP_NOT_PROVEN`。后续：等待用户审查 R2 修复报告并单独授权真实 Q2/Q3
-  验收与 04-D-3-W 收口决定。04-D 待办见
+  测试。后续运行 06 的 Q2 因验收 10 秒 ReadTimeout 失败
+  （`planning_failed:provider_error:retry_budget_exhausted`，单次 attempt uncertain）；
+  04-D-3-TR 已把验收 Timeout 统一为 **60 秒**、保留原始异常类型并导出 Evidence
+  `attempts`（**REPAIR_PREPARED**），本轮真实 Qwen 调用 **0**。真实账本因 Run 06
+  处于 `stopped`：12 attempts（9 confirmed / 2 failed / 1 uncertain），剩余
+  **18 次 / 36,033 Token**；不得自动 resume、清除 uncertain 或重跑 Q2/Q3。
+  Q4/Q5 未执行；不得自动执行 Q1/Q2/Q3/Q4/Q5、自动重试或进入 04-D-4。Token 方案 C
+  已批准，硬上限仍为 `TOKEN_HARD_CAP_NOT_PROVEN`。后续：等待用户审查 Timeout 修复
+  报告，并单独决定账本处理与真实 Q2/Q3 验收授权。04-D 待办见
   `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
   - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
@@ -269,11 +273,41 @@ git log --oneline -5
     2026-11-30 上传 ChatGPT、2026-12-02 重存的副本，不得宣称与已删除原图字节一致。
   - 真实账本只读核对：`open`，11 次 attempts（9 confirmed / 2 failed），
     `http_responses_received=11`，剩余 **19 次 / 41,772 Token**；Evidence 01–05
-    哈希未变，Evidence 06 尚不存在，账本哈希未变。Q4/Q5 NOT_EXECUTED；
+    哈希未变，R2 收口时 Evidence 06 尚不存在（Run 06 后已存在，见下一项），
+    账本哈希未变。Q4/Q5 NOT_EXECUTED；
     `TOKEN_HARD_CAP_NOT_PROVEN`。报告见
     `docs/PHASE_02_BATCH_04D3_INVALID_PLAN_REPAIR_REPORT.md`；
     状态 **REPAIR_PREPARED — WAITING FOR REAL EXECUTION AUTHORIZATION**，
     04-D-3-W 未 CLOSED，04-D-4 未启动。
+- 04-D-3-TR Provider Timeout 修复准备（2026-12-02，工作区未提交）：
+  - Run 06 Q2（Task `6f34ad0b-7152-4775-8c5d-17f053ec9da9` / Run
+    `844fcf89-015a-4f1b-b527-76a0b21729fe`）真实失败于
+    `planning_failed:provider_error:retry_budget_exhausted`；账本记录原始
+    `ReadTimeout`，单次 attempt 约 10.25 秒后 `uncertain`，`http_status=null`，
+    `usage_confirmed` 不增加，批次 `stopped`（`provider_terminal_failure:
+    retry_budget_exhausted`）。
+  - 修复：验收 Timeout 统一为 **60 秒**（`REAL_QWEN_TIMEOUT_SECONDS`），
+    `start_isolated_services()` 增加显式参数，Settings/httpx client/`run_real`/
+    preflight 全部一致；`qwen_max_output_tokens=4096`、`qwen_max_retries=0` 不变；
+    本地测试可显式使用 0.2 秒；未修改生产 Settings/Planner 300 秒/Run 1800 秒。
+  - 诊断：分别保留 `transport_error_class`、`provider_error_class`、`timeout_phase`、
+    `elapsed_ms`、`transport_started_at`、`transport_finished_at`；Timeout 分类为
+    `PROVIDER_TIMEOUT`；Provider 归一化异常不再覆盖原始传输异常。
+  - Evidence：新增 top-level `attempts`（白名单字段，含成功与失败 attempt）、
+    `qwen_timeout_seconds`、`qwen_max_retries`；账本以 `mode=ro` 读取；不导出
+    Key/Authorization/请求体/响应体。
+  - 测试：新增 `tests/acceptance_04d3/test_timeout_repair.py` T01–T05 共 **13** 项；
+    验收专项 **111 passed**、后端全量 **774 passed**、Ruff **229 files**、mypy 123、
+    lock 102、Alembic `0003_runtime_domain`、`git diff --check` 通过；真实 Qwen 调用
+    **0**。
+  - 真实账本：`stopped`，12 attempts（9 confirmed / 2 failed / 1 uncertain），剩余
+    **18 次 / 36,033 Token**；账本 SHA-256
+    `8CEDAB6408B8A36D856A729A0D43235ED1125635E3F6D23F0D64E7CC47F19EAA`，mtime 仍为
+    Run 06 停止时刻；Evidence 01–05 哈希未变，06 未修改
+    （`BD8A4DEFFA4EED93011F6ED3B037EAE07945B801CB38E08717A8FB362D468FFE`）。
+  - 报告见 `docs/PHASE_02_BATCH_04D3_TIMEOUT_REPAIR_REPORT.md`；状态
+    **REPAIR_PREPARED — WAITING FOR REAL EXECUTION AUTHORIZATION**；不得自动 resume、
+    清除 uncertain、重跑 Q2/Q3 或进入 04-D-4。
 - 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
   逐项复核通过，额外修复：
   - CD-01：旧 `runLoop` 迟到 `finally` 不得清空新连接的 controller / `openedAt`。

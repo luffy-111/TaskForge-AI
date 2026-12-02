@@ -57,6 +57,11 @@ JWT_SECRET = "acceptance-04d3-local-secret-0123456789abcdef"
 SYNTHETIC_KEY = "synthetic-acceptance-key-do-not-log"
 MODEL = "qwen3.7-plus"
 PLAN_PATH = "/chat/completions"
+# The real acceptance run must not inherit a short local test timeout. The
+# production default (Settings.qwen_timeout_seconds) is the baseline; the
+# consistency test pins both values to this constant.
+REAL_QWEN_TIMEOUT_SECONDS = 60.0
+REAL_QWEN_MAX_RETRIES = 0
 
 
 def resolve_provider_key(
@@ -166,6 +171,8 @@ class IsolatedServices:
     transport: AuditedTransport
     provider_diagnostics: ProviderDiagnostics
     provider_max_output_tokens: int
+    provider_timeout_seconds: float
+    provider_max_retries: int
     handler: AcceptanceExecutionHandler
     database: Database
     checkpoints: CheckpointManager
@@ -278,6 +285,7 @@ def start_isolated_services(
     real_execution_authorized: bool = False,
     retain_on_stop: bool = False,
     qwen_max_output_tokens: int = REAL_QWEN_MAX_OUTPUT_TOKENS,
+    qwen_timeout_seconds: float = REAL_QWEN_TIMEOUT_SECONDS,
 ) -> IsolatedServices:
     resources = _StartupResources()
     try:
@@ -294,6 +302,7 @@ def start_isolated_services(
             real_execution_authorized=real_execution_authorized,
             retain_on_stop=retain_on_stop,
             qwen_max_output_tokens=qwen_max_output_tokens,
+            qwen_timeout_seconds=qwen_timeout_seconds,
         )
     except BaseException:
         resources.cleanup()
@@ -314,6 +323,7 @@ def _start_isolated_services_impl(
     real_execution_authorized: bool = False,
     retain_on_stop: bool = False,
     qwen_max_output_tokens: int = REAL_QWEN_MAX_OUTPUT_TOKENS,
+    qwen_timeout_seconds: float = REAL_QWEN_TIMEOUT_SECONDS,
 ) -> IsolatedServices:
     stored_key = os.environ.pop("TF_D3_QWEN_API_KEY", "")
     if not _port_free(backend_port):
@@ -374,8 +384,8 @@ def _start_isolated_services_impl(
         qwen_model=MODEL,
         qwen_tool_calling=True,
         qwen_max_output_tokens=qwen_max_output_tokens,
-        qwen_timeout_seconds=10.0,
-        qwen_max_retries=0,
+        qwen_timeout_seconds=qwen_timeout_seconds,
+        qwen_max_retries=REAL_QWEN_MAX_RETRIES,
     )
 
     ledger = AcceptanceLedger.open_existing(ledger_path, batch_id)
@@ -392,7 +402,7 @@ def _start_isolated_services_impl(
         transport=audited,
         trust_env=False,
         follow_redirects=False,
-        timeout=httpx.Timeout(10.0),
+        timeout=httpx.Timeout(qwen_timeout_seconds),
     )
     resources.http_client = client
     inner = build_provider(settings, http_client=client)
@@ -474,6 +484,8 @@ def _start_isolated_services_impl(
         transport=audited,
         provider_diagnostics=diagnostics,
         provider_max_output_tokens=qwen_max_output_tokens,
+        provider_timeout_seconds=qwen_timeout_seconds,
+        provider_max_retries=REAL_QWEN_MAX_RETRIES,
         handler=handler,
         database=database,
         checkpoints=checkpoints,
@@ -583,11 +595,7 @@ async def run_smoke_scenario(base_url: str) -> dict[str, Any]:
     async with httpx.AsyncClient(base_url=api, timeout=60.0) as client:
         registered = await client.post(
             "/auth/register",
-            json={
-                "email": email,
-                "password": "acceptancePass123",
-                "nickname": "acceptance",
-            },
+            json={"email": email, "password": "acceptancePass123", "nickname": "acceptance"},
         )
         if registered.status_code != 201:
             raise RuntimeError(f"acceptance registration failed: {registered.text[:500]}")
@@ -667,9 +675,7 @@ async def _run_evidence(
         )
         evidence["messages"] = (
             await _get_data(
-                client,
-                f"/conversations/{conversation_id}/messages?page_size=100",
-                headers,
+                client, f"/conversations/{conversation_id}/messages?page_size=100", headers
             )
         )["items"]
     return evidence
@@ -728,10 +734,7 @@ async def run_scenario_plan(
                 payload["conversation_id"] = conversation_id
             created = await client.post(
                 "/tasks",
-                headers={
-                    **headers,
-                    "Idempotency-Key": f"{scenario.scenario_id}-{time.time_ns()}",
-                },
+                headers={**headers, "Idempotency-Key": f"{scenario.scenario_id}-{time.time_ns()}"},
                 json=payload,
             )
             created.raise_for_status()
@@ -776,10 +779,7 @@ async def run_scenario_plan(
             if task.get("status") != "completed" or result["acceptance"]["verdict"] != "PASS":
                 break
     if conversation_id is not None and conversation_scenario in {"Q1", "Q3"}:
-        q1 = next(
-            (item for item in results if item["scenario_id"] == conversation_scenario),
-            None,
-        )
+        q1 = next((item for item in results if item["scenario_id"] == conversation_scenario), None)
         if q1 is not None:
             messages = q1.get("messages", [])
             assistants = [item for item in messages if item.get("role") == "assistant"]
@@ -800,6 +800,8 @@ async def run_scenario_plan(
 
 __all__ = [
     "IsolatedServices",
+    "REAL_QWEN_MAX_RETRIES",
+    "REAL_QWEN_TIMEOUT_SECONDS",
     "run_scenario_plan",
     "run_smoke_scenario",
     "start_isolated_services",

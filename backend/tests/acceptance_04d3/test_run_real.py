@@ -237,9 +237,13 @@ def test_main_local_end_to_end_uses_hidden_input(
     assert code == 0
     captured = capsys.readouterr()
     assert f'"qwen_max_output_tokens": {REAL_QWEN_MAX_OUTPUT_TOKENS}' in captured.out
+    assert '"qwen_timeout_seconds": 60.0' in captured.out
+    assert '"qwen_max_retries": 0' in captured.out
     evidence_path = tmp_path / "evidence" / f"{run_id}.json"
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
     assert evidence["qwen_max_output_tokens"] == REAL_QWEN_MAX_OUTPUT_TOKENS
+    assert evidence["qwen_timeout_seconds"] == 60.0
+    assert evidence["qwen_max_retries"] == 0
     diagnostics = evidence["provider_diagnostics"]
     assert len(diagnostics) == 2
     assert all(item["max_output_tokens"] == REAL_QWEN_MAX_OUTPUT_TOKENS for item in diagnostics)
@@ -251,6 +255,15 @@ def test_main_local_end_to_end_uses_hidden_input(
     assert evidence["scenarios"][-1]["scenario_id"] == "Q6"
     assert evidence["scenarios"][-1]["status"] == "PASS"
     assert evidence["scenarios"][-1]["acceptance"]["verdict"] == "PASS"
+    attempts = evidence["attempts"]
+    assert len(attempts) == 2
+    assert all(item["status"] == "confirmed" for item in attempts)
+    assert all(item["output_reserve"] == REAL_QWEN_MAX_OUTPUT_TOKENS for item in attempts)
+    assert all(item["transport_error_class"] is None for item in attempts)
+    assert all(item["provider_error_class"] is None for item in attempts)
+    assert all(item["timeout_phase"] is None for item in attempts)
+    assert all(item["elapsed_ms"] is not None and item["elapsed_ms"] >= 0 for item in attempts)
+    assert {item["attempt_id"] for item in attempts} == {item["attempt_id"] for item in diagnostics}
     database = evidence["scenarios"][0]["database"]
     assert database["plans"]
     assert database["plans"][0]["plan_version"] >= 1

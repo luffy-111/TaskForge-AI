@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from scripts.acceptance_04d3 import ESTIMATED_AUTHORIZED, AcceptanceLedger, make_policy
-from scripts.acceptance_04d3.isolation import run_scenario_plan, start_isolated_services
+from scripts.acceptance_04d3.evidence import collect_ledger_attempts
+from scripts.acceptance_04d3.isolation import (
+    REAL_QWEN_MAX_RETRIES,
+    REAL_QWEN_TIMEOUT_SECONDS,
+    run_scenario_plan,
+    start_isolated_services,
+)
 from scripts.acceptance_04d3.policy import (
     REAL_QWEN_MAX_OUTPUT_TOKENS,
     AcceptanceBudgetRejected,
@@ -161,14 +167,20 @@ def _full_evidence(
     error: str | None,
     provider_diagnostics: list[dict[str, Any]] | None = None,
     qwen_max_output_tokens: int = REAL_QWEN_MAX_OUTPUT_TOKENS,
+    qwen_timeout_seconds: float = REAL_QWEN_TIMEOUT_SECONDS,
+    qwen_max_retries: int = REAL_QWEN_MAX_RETRIES,
+    attempts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "batch_id": batch_id,
         "run_id": run_id,
         "captured_at": datetime.now(UTC).isoformat(),
         "qwen_max_output_tokens": qwen_max_output_tokens,
+        "qwen_timeout_seconds": qwen_timeout_seconds,
+        "qwen_max_retries": qwen_max_retries,
         "scenarios": results,
         "provider_diagnostics": provider_diagnostics or [],
+        "attempts": attempts or [],
         "ledger": None if metrics is None else asdict(metrics),
         "error": error,
         "token_hard_cap_proven": False,
@@ -240,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     provider_diagnostics: list[dict[str, Any]] | None = None
     metrics_snapshot: Any = None
     evidence_path: Path | None = None
+    ledger_path: Path | None = None
+    attempts: list[dict[str, Any]] | None = None
     evidence_written = False
     error: str | None = None
     try:
@@ -273,13 +287,12 @@ def main(argv: list[str] | None = None) -> int:
             "ledger": str(ledger_path),
             "provider_url": PROVIDER_URL,
             "qwen_max_output_tokens": REAL_QWEN_MAX_OUTPUT_TOKENS,
+            "qwen_timeout_seconds": REAL_QWEN_TIMEOUT_SECONDS,
+            "qwen_max_retries": REAL_QWEN_MAX_RETRIES,
             "token_policy": ESTIMATED_AUTHORIZED,
             "token_hard_cap_proven": False,
         }
-        print(
-            json.dumps({"preflight": preflight}, ensure_ascii=True, indent=2),
-            flush=True,
-        )
+        print(json.dumps({"preflight": preflight}, ensure_ascii=True, indent=2), flush=True)
 
         key = _validate_api_key(getpass.getpass("Qwen API Key (input hidden): "))
         os.environ.pop(KEY_ENV, None)
@@ -296,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
             start_frontend=args.start_frontend,
             real_execution_authorized=True,
             qwen_max_output_tokens=REAL_QWEN_MAX_OUTPUT_TOKENS,
+            qwen_timeout_seconds=REAL_QWEN_TIMEOUT_SECONDS,
         )
         results = asyncio.run(
             run_scenario_plan(
@@ -308,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         provider_diagnostics = services.provider_diagnostics.as_list()
+        if ledger_path is not None:
+            attempts = collect_ledger_attempts(ledger_path, provider_diagnostics)
         if not _all_completed(results, scenarios):
             error = "one or more requested scenarios did not pass acceptance"
         if args.close_batch and error is None:
@@ -321,6 +337,9 @@ def main(argv: list[str] | None = None) -> int:
             error=error,
             provider_diagnostics=provider_diagnostics,
             qwen_max_output_tokens=REAL_QWEN_MAX_OUTPUT_TOKENS,
+            qwen_timeout_seconds=REAL_QWEN_TIMEOUT_SECONDS,
+            qwen_max_retries=REAL_QWEN_MAX_RETRIES,
+            attempts=attempts,
         )
         _write_evidence(evidence_path, full)
         evidence_written = True
@@ -348,10 +367,7 @@ def main(argv: list[str] | None = None) -> int:
                     else None
                 ),
                 "tasks": [
-                    {
-                        "scenario_id": item.get("scenario_id"),
-                        "task_id": item.get("task_id"),
-                    }
+                    {"scenario_id": item.get("scenario_id"), "task_id": item.get("task_id")}
                     for item in results
                 ],
                 "login": {
@@ -360,14 +376,8 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "evidence": str(evidence_path),
             }
-            print(
-                json.dumps({"manual_review": manual}, ensure_ascii=True, indent=2),
-                flush=True,
-            )
-            print(
-                "Press Enter after browser acceptance to stop services and clean up.",
-                flush=True,
-            )
+            print(json.dumps({"manual_review": manual}, ensure_ascii=True, indent=2), flush=True)
+            print("Press Enter after browser acceptance to stop services and clean up.", flush=True)
             try:
                 input()
             except (EOFError, KeyboardInterrupt):
@@ -380,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.pop(KEY_ENV, None)
 
     if evidence_path is not None and not evidence_written:
+        if ledger_path is not None and attempts is None:
+            attempts = collect_ledger_attempts(ledger_path, provider_diagnostics)
         full = _full_evidence(
             results,
             metrics_snapshot,
@@ -388,6 +400,9 @@ def main(argv: list[str] | None = None) -> int:
             error=error,
             provider_diagnostics=provider_diagnostics,
             qwen_max_output_tokens=REAL_QWEN_MAX_OUTPUT_TOKENS,
+            qwen_timeout_seconds=REAL_QWEN_TIMEOUT_SECONDS,
+            qwen_max_retries=REAL_QWEN_MAX_RETRIES,
+            attempts=attempts,
         )
         _write_evidence(evidence_path, full)
 

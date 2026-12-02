@@ -38,6 +38,21 @@ def _usage(usage: TokenUsage) -> dict[str, Any]:
     }
 
 
+_TIMEOUT_PHASES = {
+    "ConnectTimeout": "connect",
+    "ReadTimeout": "read",
+    "WriteTimeout": "write",
+    "PoolTimeout": "pool",
+}
+
+
+def timeout_phase_for(error_class: str | None) -> str | None:
+    """Map a raw httpx timeout class name to its transport phase."""
+    if not error_class:
+        return None
+    return _TIMEOUT_PHASES.get(error_class)
+
+
 def _classification(finish_reason: str) -> str | None:
     if finish_reason == "length":
         return "OUTPUT_TRUNCATED_REPORTED"
@@ -79,6 +94,12 @@ class ProviderDiagnostics:
             "request_id": None,
             "usage": None,
             "error_class": None,
+            "transport_error_class": None,
+            "provider_error_class": None,
+            "timeout_phase": None,
+            "elapsed_ms": None,
+            "transport_started_at": None,
+            "transport_finished_at": None,
             "classification": None,
             "created_at": datetime.now(UTC).isoformat(),
         }
@@ -109,6 +130,52 @@ class ProviderDiagnostics:
             }
         )
 
+    def record_transport_started(self, attempt_id: str, started_at: str) -> None:
+        record = self._records.get(attempt_id)
+        if record is not None:
+            record["transport_started_at"] = started_at
+
+    def record_transport_finished(
+        self,
+        attempt_id: str,
+        *,
+        finished_at: str,
+        elapsed_ms: float,
+        error_class: str | None = None,
+    ) -> None:
+        record = self._records.get(attempt_id)
+        if record is None:
+            return
+        record["transport_finished_at"] = finished_at
+        record["elapsed_ms"] = elapsed_ms
+        if error_class is None:
+            return
+        # Preserve the first raw transport exception type; never let the
+        # Provider-level normalized error overwrite it.
+        if record["transport_error_class"] is None:
+            record["transport_error_class"] = error_class
+        if record["error_class"] is None:
+            record["error_class"] = error_class
+        phase = timeout_phase_for(error_class)
+        if phase is not None:
+            record["timeout_phase"] = phase
+            record["classification"] = "PROVIDER_TIMEOUT"
+        elif record["classification"] is None:
+            record["classification"] = "TRANSPORT_ERROR"
+
+    def record_provider_failure(self, attempt_id: str, error_class: str) -> None:
+        """Record the Provider-normalized error without overwriting transport facts."""
+        record = self._records.get(attempt_id)
+        if record is None:
+            return
+        record["provider_error_class"] = error_class
+        if record["error_class"] is None:
+            record["error_class"] = error_class
+        if error_class == "ProviderTimeoutError" or record["timeout_phase"] is not None:
+            record["classification"] = "PROVIDER_TIMEOUT"
+        elif record["classification"] is None:
+            record["classification"] = "PROVIDER_ERROR"
+
     def record_failure(self, attempt_id: str, error_class: str) -> None:
         record = self._records.get(attempt_id)
         if record is not None:
@@ -119,10 +186,9 @@ class ProviderDiagnostics:
         return [
             dict(record)
             for record in sorted(
-                self._records.values(),
-                key=lambda item: (item["created_at"], item["attempt_id"]),
+                self._records.values(), key=lambda item: (item["created_at"], item["attempt_id"])
             )
         ]
 
 
-__all__ = ["ProviderDiagnostics"]
+__all__ = ["ProviderDiagnostics", "timeout_phase_for"]

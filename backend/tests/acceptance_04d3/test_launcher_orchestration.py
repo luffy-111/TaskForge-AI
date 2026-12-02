@@ -12,6 +12,7 @@ from pathlib import Path
 import pgserver
 import pytest
 from scripts.acceptance_04d3.isolation import (
+    REAL_QWEN_TIMEOUT_SECONDS,
     SYNTHETIC_KEY,
     resolve_provider_key,
     run_scenario_plan,
@@ -142,6 +143,8 @@ def test_pfr01_launcher_starts_real_stack_and_cleans_up(tmp_path: Path) -> None:
         assert server.request_count == 2
         assert services.transport.transport_attempts == 2
         assert services.provider_max_output_tokens == REAL_QWEN_MAX_OUTPUT_TOKENS
+        assert services.provider_timeout_seconds == REAL_QWEN_TIMEOUT_SECONDS
+        assert services.provider_max_retries == 0
         assert all(item["max_tokens"] == REAL_QWEN_MAX_OUTPUT_TOKENS for item in server.requests)
         diagnostics = services.provider_diagnostics.as_list()
         assert len(diagnostics) == 2
@@ -171,9 +174,7 @@ def test_pfr01_launcher_starts_real_stack_and_cleans_up(tmp_path: Path) -> None:
         server.stop()
 
 
-def test_explicit_512_output_cap_is_preserved_for_low_budget_tests(
-    tmp_path: Path,
-) -> None:
+def test_explicit_512_output_cap_is_preserved_for_low_budget_tests(tmp_path: Path) -> None:
     run_id = f"pfr01-{uuid.uuid4().hex[:8]}"
     ledger_path = tmp_path / "ledger.sqlite"
     AcceptanceLedger.initialize(
