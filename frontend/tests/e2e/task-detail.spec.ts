@@ -107,6 +107,10 @@ test('opens task detail from the dashboard and shows real run evidence', async (
     '150',
   )
   await expect(page.locator('[data-final-answer="present"]')).toContainText('5187')
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.getByRole('button', { name: '复制任务结果' }).click()
+  const copiedAnswer = await page.evaluate(() => navigator.clipboard.readText())
+  expect(copiedAnswer).toContain('5187')
   const toolCard = page.locator('[data-tool-call-id]').first()
   await expect(toolCard).toContainText('calculator')
   // Tool input/output are collapsed by default; the full JSON appears on demand.
@@ -148,6 +152,10 @@ test('switches between historical runs without losing real state', async ({ page
   )
   await expect(page.locator('[data-step-status="failed"]')).toContainText('首次计算')
   await expect(page.locator('[data-tool-result-id]')).toContainText('工具执行超时')
+  // The failed run surfaces a real error summary with a locate entry.
+  await expect(page.locator('[data-failure-summary]')).toContainText('工具执行超时')
+  await page.getByRole('button', { name: '定位到执行步骤' }).click()
+  await expect(page.locator('[data-step-status="failed"]')).toBeVisible()
   // Task-level final answer remains from the completed task, but the selected run is failed.
   await expect(page.locator('[data-final-answer="present"]')).toContainText('5187')
 
@@ -157,6 +165,7 @@ test('switches between historical runs without losing real state', async ({ page
     'data-token-value',
     '150',
   )
+  await expect(page.locator('[data-failure-summary]')).toHaveCount(0)
 })
 
 test('shows multiple plan versions and every tool attempt', async ({ page, request }) => {

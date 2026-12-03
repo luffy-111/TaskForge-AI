@@ -98,12 +98,18 @@ export const useTaskListStore = defineStore('taskList', () => {
   }
 
   async function cancel(id: string): Promise<{ ok: boolean; message: string }> {
+    if (cancellingId.value !== null) {
+      return { ok: false, message: '正在取消另一个任务，请稍候。' }
+    }
     cancellingId.value = id
     try {
       await taskApi.cancel(id)
       await fetch()
       return { ok: true, message: '任务已取消。' }
     } catch (cause) {
+      // 取消失败（例如任务已并发完成或进入其他终态）后必须重新读取权威列表，
+      // 不能把旧状态留在页面上，也不能把失败误报为取消成功。
+      await fetch()
       return { ok: false, message: errorMessage(cause, '取消任务失败，请刷新后重试。') }
     } finally {
       cancellingId.value = null

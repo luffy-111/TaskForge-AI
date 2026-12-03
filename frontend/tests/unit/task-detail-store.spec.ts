@@ -306,7 +306,25 @@ describe('task detail store', () => {
     const outcome = await store.cancelTask()
     expect(outcome.ok).toBe(false)
     expect(outcome.message).toContain('当前状态不允许此操作')
+    // A failed cancel must re-read the authoritative task instead of leaving stale state.
+    expect(taskApi.get).toHaveBeenCalledTimes(2)
     expect(store.task?.status).toBe('running')
+  })
+
+  it('adopts the authoritative terminal status when a cancel loses a race', async () => {
+    installHappyPath()
+    vi.mocked(taskApi.get)
+      .mockResolvedValueOnce({ ...task, status: 'running', final_answer: null })
+      .mockResolvedValueOnce({ ...task, status: 'completed' })
+    vi.mocked(taskApi.cancel).mockRejectedValue(httpError(409, 40902))
+    const store = useTaskDetailStore()
+    await store.openTask('task-1')
+
+    const outcome = await store.cancelTask()
+
+    expect(outcome.ok).toBe(false)
+    expect(store.task?.status).toBe('completed')
+    expect(store.canCancel).toBe(false)
   })
 })
 

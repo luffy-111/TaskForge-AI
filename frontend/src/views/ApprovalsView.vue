@@ -69,6 +69,7 @@ async function confirmDecision(reason: string): Promise<void> {
   dialogError.value = outcome.message
   if (outcome.conflict) {
     decisionOpen.value = false
+    toast.info(outcome.message)
   }
 }
 

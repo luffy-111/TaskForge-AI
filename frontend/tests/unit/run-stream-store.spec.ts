@@ -339,6 +339,24 @@ describe('run stream store', () => {
     vi.useRealTimers()
   })
 
+  it('treats a transient network interruption as reconnectable, not a task failure', async () => {
+    vi.useFakeTimers()
+    sseMock.consume.mockImplementationOnce(() => Promise.reject(new Error('network down')))
+    const store = useRunStreamStore()
+    void store.start({
+      taskId: 'task-1',
+      runId: 'run-1',
+      taskStatus: 'running',
+      runStatus: 'running',
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.status).toBe('reconnecting')
+    expect(store.errorMessage).toContain('网络连接中断')
+    expect(store.errorMessage).not.toContain('执行记录不存在')
+    store.stop()
+    vi.useRealTimers()
+  })
+
   it('resets a rejected cursor once and reconnects from the beginning', async () => {
     sseMock.consume.mockImplementationOnce(() =>
       Promise.reject(new sseMock.SseHttpError(400, 'invalid cursor')),

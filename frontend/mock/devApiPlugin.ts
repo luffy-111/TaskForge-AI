@@ -407,6 +407,33 @@ function send(res: ServerResponse, status: number, body: string): void {
   res.end(body)
 }
 
+function approvalItems() {
+  return [
+    {
+      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      task_id: tasks[1]!.id,
+      title: '写入工作区文件',
+      description: '工具请求写入 /workspace/summary.md',
+      risk_level: 'high',
+      request_data: { path: '/workspace/summary.md' },
+      status: 'pending',
+      expires_at: iso(-20),
+      created_at: iso(20),
+    },
+    {
+      id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      task_id: tasks[0]!.id,
+      title: '执行 shell 命令',
+      description: '工具请求执行只读检查命令',
+      risk_level: 'medium',
+      request_data: { command: 'ls -la' },
+      status: 'pending',
+      expires_at: iso(-30),
+      created_at: iso(30),
+    },
+  ]
+}
+
 export function devMockPlugin(): Plugin {
   return {
     name: 'taskforge-dev-mock',
@@ -602,31 +629,19 @@ export function devMockPlugin(): Plugin {
         }
 
         if (path === '/api/v1/approvals' && method === 'GET') {
-          const items = [
-            {
-              id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-              task_id: tasks[1]!.id,
-              title: '写入工作区文件',
-              description: '工具请求写入 /workspace/summary.md',
-              risk_level: 'high',
-              request_data: { path: '/workspace/summary.md' },
-              status: 'pending',
-              expires_at: iso(-20),
-              created_at: iso(20),
-            },
-            {
-              id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
-              task_id: tasks[0]!.id,
-              title: '执行 shell 命令',
-              description: '工具请求执行只读检查命令',
-              risk_level: 'medium',
-              request_data: { command: 'ls -la' },
-              status: 'pending',
-              expires_at: iso(-30),
-              created_at: iso(30),
-            },
-          ]
-          send(res, 200, envelope(paginate(items, page, pageSize)))
+          send(res, 200, envelope(paginate(approvalItems(), page, pageSize)))
+          return
+        }
+
+        const approvalMatch = path.match(/^\/api\/v1\/approvals\/([^/]+)$/)
+        if (approvalMatch && method === 'GET') {
+          const found = approvalItems().find((item) => item.id === approvalMatch[1])
+          if (!found) {
+            const error = failure(404, 40401, 'not found')
+            send(res, error.status, error.body)
+            return
+          }
+          send(res, 200, envelope({ ...found, decided_at: null, decision_reason: null }))
           return
         }
 

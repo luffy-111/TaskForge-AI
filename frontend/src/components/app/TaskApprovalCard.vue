@@ -58,6 +58,9 @@ async function confirm(reason: string): Promise<void> {
   }
   dialogError.value = outcome.message
   if (outcome.conflict) {
+    // 冲突时权威状态已刷新：关闭旧决策对话框，避免用户在过期状态上重复提交。
+    dialogOpen.value = false
+    toast.info(outcome.message)
     emit('decided')
   }
 }

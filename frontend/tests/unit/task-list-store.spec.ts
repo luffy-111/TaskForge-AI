@@ -145,6 +145,38 @@ describe('task list store', () => {
     })
     expect(store.cancellingId).toBeNull()
   })
+
+  it('reconciles the authoritative list after a failed cancel', async () => {
+    vi.mocked(taskApi.list)
+      .mockResolvedValueOnce(page())
+      .mockResolvedValueOnce(page({ items: [{ ...task, status: 'completed' }] }))
+    vi.mocked(taskApi.cancel).mockRejectedValue(new Error('conflict'))
+    const store = useTaskListStore()
+    await store.fetch()
+
+    const outcome = await store.cancel('task-1')
+
+    expect(outcome.ok).toBe(false)
+    expect(taskApi.list).toHaveBeenCalledTimes(2)
+    expect(store.items[0]?.status).toBe('completed')
+  })
+
+  it('rejects overlapping cancel requests while one is in flight', async () => {
+    vi.mocked(taskApi.list).mockResolvedValue(page())
+    let release!: (value: { id: string; status: 'cancelled' }) => void
+    vi.mocked(taskApi.cancel).mockReturnValue(
+      new Promise((resolve) => {
+        release = resolve
+      }),
+    )
+    const store = useTaskListStore()
+    const first = store.cancel('task-1')
+    const second = await store.cancel('task-2')
+    expect(second.ok).toBe(false)
+    expect(second.message).toContain('正在取消')
+    release({ id: 'task-1', status: 'cancelled' })
+    await first
+  })
 })
 
 describe('task list session isolation', () => {

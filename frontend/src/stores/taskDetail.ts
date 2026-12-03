@@ -716,12 +716,17 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     if (!CANCELLABLE_TASK_STATUSES.has(task.value.status)) {
       return { ok: false, message: '当前任务状态不可取消，请刷新后重试。' }
     }
+    if (cancelling.value) {
+      return { ok: false, message: '正在提交取消请求，请稍候。' }
+    }
     cancelling.value = true
     try {
       await taskApi.cancel(task.value.id)
       await refresh()
       return { ok: true, message: '任务已取消。' }
     } catch (cause) {
+      // 取消与完成并发时，以服务端最终状态为准：失败后重新读取权威任务详情。
+      await refresh()
       return { ok: false, message: errorMessage(cause, '取消任务失败，请稍后重试。') }
     } finally {
       cancelling.value = false

@@ -39,6 +39,9 @@ const toolName = computed(() => {
   return typeof value === 'string' && value ? value : null
 })
 
+const isPending = computed(() => props.approval?.status === 'pending')
+const canSubmit = computed(() => isPending.value && !props.submitting)
+
 const title = computed(() =>
   props.decision === 'reject' ? '确认拒绝该工具调用？' : '确认批准该工具调用？',
 )
@@ -55,8 +58,15 @@ function close(): void {
   }
 }
 
+function onOpenChange(value: boolean): void {
+  // 提交进行中禁止关闭，避免用户误以为请求被取消；请求结果仍以权威状态为准。
+  if (value || !props.submitting) {
+    emit('update:open', value)
+  }
+}
+
 function confirm(): void {
-  if (!props.submitting) {
+  if (canSubmit.value) {
     emit('confirm', reason.value)
   }
 }
@@ -69,7 +79,7 @@ function confirm(): void {
     :description="description"
     size="default"
     data-approval-decision-dialog
-    @update:open="emit('update:open', $event)"
+    @update:open="onOpenChange"
   >
     <div v-if="approval" class="space-y-3">
       <div class="rounded-lg border bg-muted/20 px-3 py-2.5">
@@ -116,11 +126,24 @@ function confirm(): void {
         {{ error }}
       </p>
 
+      <p
+        v-if="!isPending"
+        class="rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        role="status"
+        data-approval-not-pending
+      >
+        该审批已处理或已过期，不能再次提交；状态已按服务端权威数据刷新。
+      </p>
+
       <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-        <Button variant="ghost" :disabled="submitting" @click="close">取消</Button>
+        <Button variant="ghost" :disabled="submitting" @click="close">
+          {{ isPending ? '取消' : '关闭' }}
+        </Button>
         <Button
+          v-if="isPending"
           :variant="decision === 'reject' ? 'destructive' : 'default'"
           :loading="submitting"
+          :disabled="!canSubmit"
           @click="confirm"
         >
           {{ decision === 'reject' ? '确认拒绝' : '确认批准' }}
