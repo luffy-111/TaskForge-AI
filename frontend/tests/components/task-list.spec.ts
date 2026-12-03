@@ -110,6 +110,16 @@ describe('TaskList view', () => {
     wrapper.unmount()
   })
 
+  it('keeps view as the primary mobile action and cancel as secondary', async () => {
+    const { wrapper } = await mountTaskList()
+    const view = wrapper.get('[data-mobile-action="view"]')
+    expect(view.classes()).toContain('bg-primary')
+    const cancel = wrapper.get('[data-mobile-action="cancel"]')
+    expect(cancel.classes()).toContain('text-destructive')
+    expect(cancel.classes()).not.toContain('flex-1')
+    wrapper.unmount()
+  })
+
   it('shows a cancelled task using the backend terminal end time, never created_at', async () => {
     const cancelled: TaskListItem = {
       id: '33333333-3333-4333-8333-333333333333',

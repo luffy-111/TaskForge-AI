@@ -17,7 +17,7 @@ const description = computed(() =>
 
 <template>
   <div class="space-y-6">
-    <PageHeader eyebrow="后续批次" :title="title" :description="description" />
+    <PageHeader eyebrow="尚未开放" :title="title" :description="description" />
 
     <Card>
       <CardContent class="flex flex-col items-center px-6 py-16 text-center">
@@ -26,14 +26,14 @@ const description = computed(() =>
         >
           <Construction class="h-7 w-7" aria-hidden="true" />
         </div>
-        <Badge variant="muted" class="mb-3">尚未交付</Badge>
+        <Badge variant="muted" class="mb-3">尚未开放</Badge>
         <h2 class="text-lg font-semibold">{{ title }}模块暂未开放</h2>
         <p class="mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
-          本页面仅作为导航占位。当前批次聚焦工作台、任务列表与主题系统，不包含该模块的接口调用或交互。
+          本页面仅作为导航占位；该模块尚未开放，当前版本聚焦任务执行、实时状态与人工审批。
         </p>
         <div class="mt-6 flex items-center gap-2 text-[11px] text-muted-foreground">
           <Sparkles class="h-3.5 w-3.5" aria-hidden="true" />
-          Batch 04-C-1 · 无演示数据
+          当前版本 · 无演示数据
         </div>
         <RouterLink
           to="/"

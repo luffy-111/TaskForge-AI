@@ -299,18 +299,19 @@ function onCreated(): void {
                   <span class="font-mono">#{{ task.id.slice(0, 8) }}</span>
                   <span>{{ formatDateTime(task.created_at) }}</span>
                 </div>
-                <div class="flex flex-wrap gap-2">
+                <div class="flex flex-wrap items-center gap-2">
                   <RouterLink
                     :to="{ name: 'task-detail', params: { taskId: task.id } }"
-                    :class="[buttonVariants({ variant: 'outline', size: 'sm' }), 'flex-1']"
+                    data-mobile-action="view"
+                    :class="[buttonVariants({ variant: 'default' }), 'flex-1']"
                   >
                     查看详情
                   </RouterLink>
                   <Button
                     v-if="canCancel(task)"
-                    variant="outline"
-                    size="sm"
-                    class="flex-1 text-destructive"
+                    data-mobile-action="cancel"
+                    variant="ghost"
+                    class="text-destructive hover:bg-destructive/10 hover:text-destructive"
                     :disabled="store.cancellingId === task.id"
                     @click="askCancel(task)"
                   >

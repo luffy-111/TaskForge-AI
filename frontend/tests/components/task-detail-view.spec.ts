@@ -243,6 +243,15 @@ describe('TaskDetailView', () => {
     wrapper.unmount()
   })
 
+  it('keeps the desktop side column sticky without changing the mobile flow', async () => {
+    installHappyPath()
+    const { wrapper } = await mountDetail()
+    const left = wrapper.get('[data-detail-left]')
+    expect(left.classes()).toContain('xl:sticky')
+    expect(left.classes()).toContain('xl:self-start')
+    wrapper.unmount()
+  })
+
   it('starts bounded polling for an active task and stops on unmount', async () => {
     installHappyPath()
     vi.mocked(taskApi.get).mockResolvedValue({

@@ -275,7 +275,7 @@ watch(
 
     <template v-else-if="store.task">
       <div class="grid gap-4 xl:grid-cols-[minmax(0,35fr)_minmax(0,65fr)]">
-        <div class="space-y-4">
+        <div data-detail-left class="space-y-4 xl:sticky xl:top-20 xl:self-start">
           <Card>
             <CardHeader
               class="flex flex-row items-start justify-between gap-3 space-y-0 border-b bg-muted/30"

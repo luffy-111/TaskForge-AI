@@ -85,7 +85,7 @@ const banner = computed<ExecutionBanner | null>(() => {
       return {
         icon: ShieldAlert,
         title: '等待人工审批',
-        description: 'Agent 已暂停，审批通过后才会继续；审批交互页面将在后续批次提供。',
+        description: 'Agent 已暂停，审批通过后才会继续；可在任务详情或审批中心处理。',
         toneClass:
           'border-warning/25 bg-warning/5 text-amber-700 dark:border-amber-400/25 dark:text-amber-300',
       }

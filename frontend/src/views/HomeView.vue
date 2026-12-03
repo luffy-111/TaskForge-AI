@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   CheckCircle2,
+  ChevronDown,
   CircleAlert,
   Clock3,
   ListTodo,
@@ -158,13 +159,33 @@ function onCreated(): void {
         </div>
       </div>
 
-      <p class="text-[11px] text-muted-foreground">
-        任务 Token 汇总字段当前不会被后端更新，因此工作台不展示该指标；运行级 Token 仅在可用时显示。
-        <span class="mx-1.5">·</span>
-        未完成任务为待执行、执行中、等待审批三个互斥状态的合计；待审批为审批请求计数，与任务状态口径不同，独立展示，不与任务数相加。
-        <span class="mx-1.5">·</span>
-        最近任务 {{ formatNumber(dashboard.recentTasks.length) }} 条。
-      </p>
+      <div class="space-y-1.5 text-[11px] text-muted-foreground">
+        <p>
+          未完成任务为待执行、执行中、等待审批三项合计；待审批为审批请求计数，口径不同。最近任务
+          {{ formatNumber(dashboard.recentTasks.length) }} 条。
+        </p>
+        <details class="group rounded-lg border bg-muted/20 px-3 py-2">
+          <summary
+            class="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-foreground/80"
+          >
+            指标口径说明
+            <ChevronDown
+              class="h-3.5 w-3.5 text-muted-foreground transition-transform group-open:rotate-180"
+              aria-hidden="true"
+            />
+          </summary>
+          <div class="mt-2 space-y-1 leading-relaxed">
+            <p>全部任务：当前账户的全部历史任务。</p>
+            <p>未完成任务：待执行、执行中、等待审批三个互斥状态的合计。</p>
+            <p>待审批：审批请求计数，与任务状态口径不同，独立展示，不与任务数相加。</p>
+            <p>已完成：全部已成功完成的任务。</p>
+            <p>
+              Token：Task.total_tokens 当前不会被后端更新，因此工作台不展示任务级 Token 汇总；运行级
+              Token 仅在选中 Run 可用时显示。
+            </p>
+          </div>
+        </details>
+      </div>
     </template>
 
     <TaskCreateDialog v-model:open="createOpen" @created="onCreated" />

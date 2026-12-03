@@ -126,6 +126,8 @@ describe('AgentPipeline', () => {
   it('shows waiting approval with a waiting tool stage', () => {
     const wrapper = mountPipeline('waiting_approval')
     expect(wrapper.text()).toContain('等待人工审批')
+    expect(wrapper.text()).toContain('可在任务详情或审批中心处理')
+    expect(wrapper.text()).not.toContain('后续批次提供')
     expect(wrapper.get('[data-stage="tool"]').attributes('data-state')).toBe('waiting')
     expect(wrapper.find('[data-state="active"]').exists()).toBe(false)
     wrapper.unmount()

@@ -159,6 +159,17 @@ describe('HomeView', () => {
     wrapper.unmount()
   })
 
+  it('collapses the metric definitions by default and exposes them on demand', async () => {
+    const wrapper = await mountHome()
+    const details = wrapper.find('details')
+    expect(details.exists()).toBe(true)
+    expect(details.attributes('open')).toBeUndefined()
+    expect(details.find('summary').text()).toContain('指标口径说明')
+    expect(details.text()).toContain('待审批：审批请求计数')
+    expect(details.text()).toContain('Token：Task.total_tokens')
+    wrapper.unmount()
+  })
+
   it('does not fabricate token totals when run usage is unavailable', async () => {
     vi.mocked(runApi.get).mockResolvedValue({
       id: 'run-1',
