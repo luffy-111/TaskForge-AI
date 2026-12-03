@@ -59,7 +59,7 @@ git log --oneline -5
 
 每批任务完成后提供：变更清单、测试命令与结果、安全边界核对、未完成项与风险。
 
-## 当前项目状态（2026-11-30）
+## 当前项目状态（2026-12-03）
 
 - 当前 Git 基线：`main` / `2886cb2c3f0ba2791d84dd936bca2dae74d08bc3`（04-D-1-W 修复
   提交，父提交 `0971bba85b61a5c6b8a05a2aa746a00142491551`）。04-D-2-W 的测试、文档与
@@ -161,14 +161,19 @@ git log --oneline -5
   处于 `stopped`：12 attempts（9 confirmed / 2 failed / 1 uncertain），剩余
   **18 次 / 36,033 Token**；不得自动 resume、清除 uncertain 或重跑 Q2/Q3。
   Q4/Q5 未执行；不得自动执行 Q1/Q2/Q3/Q4/Q5、自动重试或进入 04-D-4。Token 方案 C
-  已批准，硬上限仍为 `TOKEN_HARD_CAP_NOT_PROVEN`。04-D-3-BUDGET-INHERITANCE 已完成
-  方案 C 的验收工具实现（PREPARED），并完成 04-D-3-BUDGET-INHERITANCE-HARDENING
-  （**REPAIR_PREPARED — WAITING FOR USER REVIEW**）：父批次固定为
-  `d3w-2026-12-01`，继承前计算并保存 Snapshot Hash，打开/预留/真实执行前重算校验；
-  父批次继承后持久封印；子批次预算字段不可变；真实执行只允许固定账本路径且禁止
-  `--init-ledger`；uncertain 仍按已消耗继承，不退款、不重试；真实账本未执行继承。
-  后续：等待用户审查加固报告，并单独决定账本继承与真实 Q2/Q3 验收授权。04-D 待办见
-  `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
+  已批准，硬上限仍为 `TOKEN_HARD_CAP_NOT_PROVEN`。04-D-3-BUDGET-INHERITANCE 与
+  BUDGET-INHERITANCE-HARDENING 已归档（提交 `2d0321a`）；真实预算继承已执行：父批次
+  `d3w-2026-12-01` 持久封印、12 条历史 Attempt 不变，子批次
+  `d3w-2026-12-01-bi-01` 继承 **18 次 / 36,033 Token**。2026-12-03 运行
+  `d3w-2026-12-01-07` 完成真实 Qwen Q2/Q3 验收：两项均 completed/PASS、
+  failed_checks 0、replan 0，4 次模型调用全部 HTTP 200；子批次已用 4 次 /
+  8,342 Token，剩余 **14 次 / 27,691 Token**，`batch_status=open`。Q4/Q5
+  `NOT_EXECUTED`；Q6 仍为历史 API 级证据。04-D-3 已于 2026-12-03 由用户最终验收通过并正式 **CLOSED**；交付
+  `docs/PHASE_02_BATCH_04D3_FINAL_ACCEPTANCE_REPORT.md`。Q4/Q5 接受为
+  `NOT_EXECUTED`，Q6 为 API 级，Q3 无会话证据；`TOKEN_HARD_CAP_NOT_PROVEN` 与
+  历史 Key 撤销未确认作为遗留风险保留；子批次保持 `open`，剩余 14 次 / 27,691
+  名义 Token 不再用于本阶段。04-D-4 状态 **READY_TO_START**（仅记录既有计划，未实施）。
+  04-D 待办见 `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
   - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
   - CD-02：`refresh()` 增加选择代际，迟到刷新不得回退用户选中的 Run。
@@ -361,6 +366,26 @@ git log --oneline -5
   - 报告见 `docs/PHASE_02_BATCH_04D3_BUDGET_INHERITANCE_HARDENING_REPORT.md`；状态
     **REPAIR_PREPARED — WAITING FOR USER REVIEW**；不得自动继承、resume 父批次、
     清除 uncertain、重跑 Q2/Q3 或进入 04-D-4。
+- 04-D-3-FINAL-CLOSURE（2026-12-03，工作区未提交）：真实预算继承与 Run 07 Q2/Q3
+  真实 Qwen 验收完成：子批次 `d3w-2026-12-01-bi-01` 继承 18 次 / 36,033 Token；
+  Run `d3w-2026-12-01-07` 的 Q2/Q3 均 completed/PASS、failed_checks 0、replan 0，
+  4 次模型调用全部 HTTP 200；已用 4 次 / 8,342 Token，剩余 **14 次 / 27,691 Token**，
+  `batch_status=open`。预算继承审计与父批次 Snapshot 重算一致；父批次 12 条历史
+  Attempt、recovery_log 与 Evidence 01–06 哈希均未变。Q4/Q5 `NOT_EXECUTED`；
+  Q6 仍为历史 API 级证据。真实 Qwen 调用 4 次（本轮收口核验 0 次）；真实账本只读
+  核验；无 Git 写操作；无生产代码修改。报告见
+  `docs/PHASE_02_BATCH_04D3_FINAL_ACCEPTANCE_REPORT.md`；状态 **CLOSED**（2026-12-03
+  用户最终验收通过）；04-D-4 状态 **READY_TO_START**（未实施）。
+- 04-D-3 正式关闭（2026-12-03，工作区未提交）：用户接受最终收口核验报告并批准关闭。
+  最终状态：04-D-3-P / 04-D-3-W / 04-D-3-R2-W / 04-D-3-TR /
+  04-D-3-BUDGET-INHERITANCE / 04-D-3-BUDGET-INHERITANCE-HARDENING /
+  04-D-3-BUDGET-INHERITANCE-EXECUTION = **CLOSED**；
+  04-D-3-MANDATORY-ACCEPTANCE = **PASS**；04-D-3 = **CLOSED**；
+  04-D-4 = **READY_TO_START**。历史阶段状态、事故事实与原始证据保留，不改写。
+  04-D-4 既有冻结范围为产品体验与视觉优化（`docs/DEVELOPMENT.md` 04-D 阶段规划、
+  `docs/FRONTEND_DESIGN.md` 十三节）：视觉一致性精修、最终回答多场景兼容、SSE 长时
+  稳定性、失败/恢复与取消/审批冲突等体验收尾；仅记录既有计划，不设计新架构、不修改
+  前后端代码、不启动 04-D-4。
 - 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
   逐项复核通过，额外修复：
   - CD-01：旧 `runLoop` 迟到 `finally` 不得清空新连接的 controller / `openedAt`。
