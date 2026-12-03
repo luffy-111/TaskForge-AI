@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import ipaddress
 import json
 import os
 import re
@@ -19,6 +20,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from scripts.acceptance_04d3 import ESTIMATED_AUTHORIZED, AcceptanceLedger, make_policy
 from scripts.acceptance_04d3.evidence import collect_ledger_attempts
@@ -36,6 +38,7 @@ from scripts.acceptance_04d3.policy import (
 from scripts.acceptance_04d3.resources import validate_run_id
 
 PROVIDER_URL = "https://maas.qianwenaiapi.com/compatible-mode/v1/chat/completions"
+APPROVED_REAL_LEDGER_PATH = Path(r"D:\TaskForgeAcceptance\04d3\d3w.sqlite")
 DEFAULT_BATCH_ID = "d3w-2026-12-01"
 DEFAULT_BACKEND_PORT = 8102
 DEFAULT_WEB_PORT = 5275
@@ -55,6 +58,18 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _is_local_provider() -> bool:
+    host = urlparse(PROVIDER_URL).hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+def _normalized_path(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
 def _parse_scenarios(raw: str) -> list[str]:
     items = [item.strip().upper() for item in raw.replace(" ", ",").split(",") if item.strip()]
     if not items:
@@ -67,7 +82,9 @@ def _parse_scenarios(raw: str) -> list[str]:
     return items
 
 
-def _validate_paths(batch_id: str, run_id: str, ledger_path: Path) -> Path:
+def _validate_paths(
+    batch_id: str, run_id: str, ledger_path: Path, *, enforce_real: bool | None = None
+) -> Path:
     if not BATCH_ID_PATTERN.fullmatch(batch_id):
         raise GateError("acceptance_batch_id must match [A-Za-z0-9._-]{3,80}")
     validate_run_id(run_id)
@@ -80,6 +97,9 @@ def _validate_paths(batch_id: str, run_id: str, ledger_path: Path) -> Path:
         raise GateError("ledger must live outside the repository")
     if not resolved.parent.is_dir():
         raise GateError("ledger parent directory must already exist")
+    real_mode = (not _is_local_provider()) if enforce_real is None else enforce_real
+    if real_mode and _normalized_path(resolved) != _normalized_path(APPROVED_REAL_LEDGER_PATH):
+        raise GateError("real execution must use the approved acceptance ledger path")
     return resolved
 
 
@@ -115,7 +135,10 @@ def _open_ledger(
     resume_stopped: bool = False,
     confirm_resume: str = "",
     resume_reason: str = "",
+    enforce_real: bool = False,
 ) -> AcceptanceLedger:
+    if enforce_real and initialize:
+        raise GateError("--init-ledger is forbidden for real acceptance execution")
     policy = make_policy(
         batch_id,
         token_policy=ESTIMATED_AUTHORIZED,
@@ -128,9 +151,18 @@ def _open_ledger(
             ledger = AcceptanceLedger.initialize(path, policy)
         else:
             ledger = AcceptanceLedger.open_existing(path, batch_id)
-        if ledger.policy != policy:
+        if ledger.is_inherited:
+            try:
+                ledger.verify_inheritance()
+            except AcceptanceLedgerError as exc:
+                ledger.close()
+                raise GateError(f"inheritance verification failed: {exc}") from exc
+        elif ledger.policy != policy:
             ledger.close()
             raise GateError("ledger policy differs from the authorized plan C policy")
+        if enforce_real and not ledger.is_inherited:
+            ledger.close()
+            raise GateError("real execution requires an inherited child batch")
         if resume_stopped:
             ledger.resume_stopped(
                 confirmed_batch_id=confirm_resume,
@@ -261,13 +293,16 @@ def main(argv: list[str] | None = None) -> int:
             raise GateError("--ledger is required (outside the repository)")
         if args.manual_review and not args.start_frontend:
             raise GateError("--manual-review requires --start-frontend")
+        enforce_real = not _is_local_provider()
+        if enforce_real and args.init_ledger:
+            raise GateError("--init-ledger is forbidden for real acceptance execution")
         scenarios = _parse_scenarios(args.scenarios)
         account_email = f"acceptance-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}@example.com"
-        ledger_path = _validate_paths(args.batch_id, args.run_id, Path(args.ledger))
-        candidate = _evidence_path(ledger_path, args.run_id)
+        candidate = Path(args.ledger).parent / "evidence" / f"{args.run_id}.json"
         if candidate.exists():
             raise GateError(f"evidence already exists for run {args.run_id}; use a new --run-id")
-        evidence_path = candidate
+        ledger_path = _validate_paths(args.batch_id, args.run_id, Path(args.ledger))
+        evidence_path = _evidence_path(ledger_path, args.run_id)
         _validate_ports(args.backend_port, args.web_port)
         ledger = _open_ledger(
             ledger_path,
@@ -276,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             resume_stopped=args.resume_stopped,
             confirm_resume=args.confirm_resume,
             resume_reason=args.resume_reason,
+            enforce_real=enforce_real,
         )
         preflight = {
             "batch_id": args.batch_id,
@@ -289,6 +325,11 @@ def main(argv: list[str] | None = None) -> int:
             "qwen_max_output_tokens": REAL_QWEN_MAX_OUTPUT_TOKENS,
             "qwen_timeout_seconds": REAL_QWEN_TIMEOUT_SECONDS,
             "qwen_max_retries": REAL_QWEN_MAX_RETRIES,
+            "batch_attempt_limit": ledger.policy.batch_attempt_limit,
+            "batch_token_limit": ledger.policy.batch_token_limit,
+            "task_attempt_limit": ledger.policy.task_attempt_limit,
+            "task_token_limit": ledger.policy.task_token_limit,
+            "parent_batch_id": ledger.parent_batch_id,
             "token_policy": ESTIMATED_AUTHORIZED,
             "token_hard_cap_proven": False,
         }

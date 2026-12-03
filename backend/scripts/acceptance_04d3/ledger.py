@@ -7,6 +7,10 @@ keys, Authorization headers, request/response bodies or hidden reasoning.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import re
 import sqlite3
 import uuid
 from collections.abc import Iterator
@@ -14,11 +18,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from scripts.acceptance_04d3.policy import (
     BATCH_ATTEMPT_LIMIT,
     BATCH_TOKEN_LIMIT,
     ESTIMATED_AUTHORIZED,
+    REAL_QWEN_MAX_OUTPUT_TOKENS,
     SCHEMA_VERSION,
     STRICT_UNPROVEN,
     TASK_ATTEMPT_LIMIT,
@@ -41,6 +47,15 @@ USAGE_INVALID = "usage_invalid"
 OVER_RESERVE = "over_reserve"
 NOT_SENT = "not_sent"
 RECOVERABLE_STOP_PREFIXES = ("provider_terminal_failure:",)
+APPROVED_PARENT_BATCH_ID = "d3w-2026-12-01"
+INHERITANCE_POLICY_VERSION = "budget-inheritance-v2"
+INHERITANCE_TRIGGERS = {
+    "child_batches_immutable_fields": "child_batches",
+    "child_batches_no_delete": "child_batches",
+    "inheritance_audit_no_update": "inheritance_audit",
+    "inheritance_audit_no_delete": "inheritance_audit",
+}
+_BATCH_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{3,80}$")
 
 _BLOCKING_STATUSES = (
     RESERVED,
@@ -135,17 +150,61 @@ class LedgerMetrics:
     batch_status: str
 
 
+@dataclass(frozen=True)
+class InheritanceExpectations:
+    """Pinned integrity expectations for the audited source batch.
+
+    These values are intentionally exact: the source batch must match the
+    reviewed 12-attempt / 23,967-Token accounting before any budget is
+    inherited.
+    """
+
+    parent_attempt_limit: int = 30
+    parent_token_limit: int = 60_000
+    task_attempt_limit: int = TASK_ATTEMPT_LIMIT
+    task_token_limit: int = TASK_TOKEN_LIMIT
+    total_attempts: int = 12
+    confirmed_attempts: int = 9
+    failed_attempts: int = 2
+    uncertain_attempts: int = 1
+    confirmed_tokens: int = 14_092
+    failed_reserve_tokens: int = 4_136
+    uncertain_reserve_tokens: int = 5_739
+    remaining_attempts: int = 18
+    remaining_tokens: int = 36_033
+    output_reserve: int = REAL_QWEN_MAX_OUTPUT_TOKENS
+
+
+@dataclass(frozen=True)
+class InheritanceResult:
+    parent_batch_id: str
+    child_batch_id: str
+    inherited_attempts: int
+    inherited_tokens: int
+    uncertain_attempts_carried_as_consumed: int
+    source_snapshot_hash: str
+    audit_id: int
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
 class AcceptanceLedger:
-    """One SQLite file, one fixed acceptance batch identity."""
+    """SQLite ledger with one primary batch and append-only child batches."""
 
-    def __init__(self, path: Path, connection: sqlite3.Connection, policy: AcceptancePolicy):
+    def __init__(
+        self,
+        path: Path,
+        connection: sqlite3.Connection,
+        policy: AcceptancePolicy,
+        *,
+        parent_batch_id: str | None = None,
+    ):
         self.path = path
         self._conn = connection
         self.policy = policy
+        self.parent_batch_id = parent_batch_id
 
     # ------------------------------------------------------------- lifecycle
     @classmethod
@@ -216,6 +275,7 @@ class AcceptanceLedger:
                 );
                 """
             )
+            cls._ensure_inheritance_schema(connection)
             now = _utc_now()
             connection.execute(
                 """
@@ -265,8 +325,41 @@ class AcceptanceLedger:
             connection.close()
             raise AcceptanceLedgerError("acceptance ledger schema version mismatch")
         if meta["batch_id"] != batch_id:
-            connection.close()
-            raise AcceptanceLedgerConflict("acceptance ledger belongs to another batch")
+            try:
+                child = connection.execute(
+                    "SELECT * FROM child_batches WHERE batch_id = ?", (batch_id,)
+                ).fetchone()
+            except sqlite3.DatabaseError:
+                child = None
+            if child is None:
+                connection.close()
+                raise AcceptanceLedgerConflict("acceptance ledger belongs to another batch")
+            if child["schema_version"] != SCHEMA_VERSION:
+                connection.close()
+                raise AcceptanceLedgerError("acceptance ledger schema version mismatch")
+            policy = AcceptancePolicy(
+                batch_id=str(child["batch_id"]),
+                batch_attempt_limit=int(child["batch_attempt_limit"]),
+                task_attempt_limit=int(child["task_attempt_limit"]),
+                batch_token_limit=int(child["batch_token_limit"]),
+                task_token_limit=int(child["task_token_limit"]),
+                token_policy=str(child["token_policy"]),
+                token_policy_authorized=bool(child["token_policy_authorized"]),
+                schema_version=int(child["schema_version"]),
+            )
+            policy.validate()
+            ledger = cls(
+                path,
+                connection,
+                policy,
+                parent_batch_id=str(child["parent_batch_id"]),
+            )
+            try:
+                ledger.verify_inheritance()
+            except BaseException:
+                connection.close()
+                raise
+            return ledger
         policy = AcceptancePolicy(
             batch_id=str(meta["batch_id"]),
             batch_attempt_limit=int(meta["batch_attempt_limit"]),
@@ -291,6 +384,68 @@ class AcceptanceLedger:
         except sqlite3.DatabaseError as exc:
             raise AcceptanceLedgerError("cannot open acceptance ledger") from exc
         return connection
+
+    @staticmethod
+    def _ensure_inheritance_schema(connection: sqlite3.Connection) -> None:
+        """Create append-only child-batch and inheritance-audit tables.
+
+        The unique constraints are the durable one-time inheritance guard; the
+        triggers make the audit row immutable.
+        """
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS child_batches (
+                batch_id TEXT PRIMARY KEY,
+                parent_batch_id TEXT NOT NULL UNIQUE,
+                schema_version INTEGER NOT NULL,
+                batch_status TEXT NOT NULL,
+                stop_reason TEXT,
+                token_policy TEXT NOT NULL,
+                token_policy_authorized INTEGER NOT NULL,
+                batch_attempt_limit INTEGER NOT NULL,
+                task_attempt_limit INTEGER NOT NULL,
+                batch_token_limit INTEGER NOT NULL,
+                task_token_limit INTEGER NOT NULL,
+                blocked_attempts INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS inheritance_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                parent_batch_id TEXT NOT NULL UNIQUE,
+                child_batch_id TEXT NOT NULL UNIQUE,
+                source_snapshot_hash TEXT NOT NULL,
+                inherited_attempts INTEGER NOT NULL,
+                inherited_tokens INTEGER NOT NULL,
+                uncertain_attempts_carried_as_consumed INTEGER NOT NULL,
+                inheritance_timestamp TEXT NOT NULL,
+                inheritance_policy_version TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS inheritance_audit_no_update
+            BEFORE UPDATE ON inheritance_audit
+            BEGIN
+                SELECT RAISE(ABORT, 'inheritance audit is append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS inheritance_audit_no_delete
+            BEFORE DELETE ON inheritance_audit
+            BEGIN
+                SELECT RAISE(ABORT, 'inheritance audit is append-only');
+            END;
+            CREATE TRIGGER IF NOT EXISTS child_batches_immutable_fields
+            BEFORE UPDATE OF batch_id, parent_batch_id, schema_version,
+                token_policy, token_policy_authorized, batch_attempt_limit,
+                task_attempt_limit, batch_token_limit, task_token_limit,
+                created_at ON child_batches
+            BEGIN
+                SELECT RAISE(ABORT, 'child batch budget identity is immutable');
+            END;
+            CREATE TRIGGER IF NOT EXISTS child_batches_no_delete
+            BEFORE DELETE ON child_batches
+            BEGIN
+                SELECT RAISE(ABORT, 'child batch cannot be deleted');
+            END;
+            """
+        )
 
     def close(self) -> None:
         self._conn.close()
@@ -317,8 +472,68 @@ class AcceptanceLedger:
             raise AcceptanceLedgerError("acceptance ledger meta row missing")
         return row
 
-    def _assert_batch(self, batch_id: str) -> sqlite3.Row:
+    @property
+    def _is_primary(self) -> bool:
+        return self.parent_batch_id is None
+
+    def _batch_meta(self) -> sqlite3.Row:
         meta = self._meta()
+        if str(meta["batch_id"]) == self.policy.batch_id:
+            return meta
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM child_batches WHERE batch_id = ?",
+                (self.policy.batch_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            raise AcceptanceLedgerError("child batch metadata is missing") from exc
+        if row is None:
+            raise AcceptanceLedgerError("acceptance batch metadata missing")
+        return row
+
+    def _touch_batch(self, connection: sqlite3.Connection, timestamp: str) -> None:
+        if self._is_primary:
+            connection.execute("UPDATE meta SET updated_at = ? WHERE id = 1", (timestamp,))
+        else:
+            connection.execute(
+                "UPDATE child_batches SET updated_at = ? WHERE batch_id = ?",
+                (timestamp, self.policy.batch_id),
+            )
+
+    def _update_batch_state(self, connection: sqlite3.Connection, **fields: object) -> None:
+        allowed = {"batch_status", "stop_reason", "blocked_attempts"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise AcceptanceLedgerError(f"unsupported batch state update: {sorted(unknown)}")
+        now = _utc_now()
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        values = [*fields.values(), now]
+        if self._is_primary:
+            connection.execute(
+                f"UPDATE meta SET {assignments}, updated_at = ? WHERE id = 1",
+                (*values,),
+            )
+        else:
+            connection.execute(
+                f"UPDATE child_batches SET {assignments}, updated_at = ? WHERE batch_id = ?",
+                (*values, self.policy.batch_id),
+            )
+
+    def _is_sealed(self, batch_id: str) -> bool:
+        """A parent batch with an inheritance audit row is permanently sealed."""
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM inheritance_audit WHERE parent_batch_id = ? LIMIT 1",
+                (batch_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
+    def _assert_batch(self, batch_id: str) -> sqlite3.Row:
+        if self._is_sealed(batch_id):
+            raise AcceptanceBudgetRejected("acceptance batch is sealed by budget inheritance")
+        meta = self._batch_meta()
         if meta["batch_id"] != batch_id:
             raise AcceptanceLedgerConflict("reservation batch identity mismatch")
         if meta["batch_status"] != "open":
@@ -362,6 +577,8 @@ class AcceptanceLedger:
         total_reserve = input_reserve + output_reserve
         if total_reserve <= 0:
             raise AcceptanceBudgetRejected("token reservation must be positive")
+        if self.is_inherited:
+            self.verify_inheritance()
 
         with self._transaction() as connection:
             meta = self._assert_batch(self.policy.batch_id)
@@ -427,10 +644,7 @@ class AcceptanceLedger:
                     now,
                 ),
             )
-            connection.execute(
-                "UPDATE meta SET updated_at = ? WHERE id = 1",
-                (now,),
-            )
+            self._touch_batch(connection, now)
         return Reservation(
             attempt_id=attempt_id,
             attempt_number=attempt_number,
@@ -444,12 +658,21 @@ class AcceptanceLedger:
             total_reserve=total_reserve,
         )
 
-    @staticmethod
-    def _record_blocked(connection: sqlite3.Connection, reason: str) -> None:
-        connection.execute(
-            "UPDATE meta SET blocked_attempts = blocked_attempts + 1, updated_at = ? WHERE id = 1",
-            (_utc_now(),),
-        )
+    def _record_blocked(self, connection: sqlite3.Connection, reason: str) -> None:
+        del reason  # the reason is represented by the caller's rejection
+        now = _utc_now()
+        if self._is_primary:
+            connection.execute(
+                "UPDATE meta SET blocked_attempts = blocked_attempts + 1, updated_at = ? "
+                "WHERE id = 1",
+                (now,),
+            )
+        else:
+            connection.execute(
+                "UPDATE child_batches SET blocked_attempts = blocked_attempts + 1, "
+                "updated_at = ? WHERE batch_id = ?",
+                (now, self.policy.batch_id),
+            )
 
     def mark_sent(self, attempt_id: str, http_status: int | None = None) -> None:
         with self._transaction() as connection:
@@ -625,7 +848,7 @@ class AcceptanceLedger:
                 "batch_id = ? AND task_id = ?",
                 (self.policy.batch_id, str(row["task_id"])),
             )
-            meta = self._meta()
+            meta = self._batch_meta()
             if batch_total > meta["batch_token_limit"] or task_total > meta["task_token_limit"]:
                 connection.execute(
                     "UPDATE attempts SET status = ?, usage_status = 'over_reserve', "
@@ -643,13 +866,15 @@ class AcceptanceLedger:
         )
 
     def _stop_in_transaction(self, connection: sqlite3.Connection, reason: str) -> None:
-        connection.execute(
-            "UPDATE meta SET batch_status = 'stopped', stop_reason = ?, updated_at = ? "
-            "WHERE id = 1",
-            (reason[:200], _utc_now()),
+        self._update_batch_state(
+            connection,
+            batch_status="stopped",
+            stop_reason=reason[:200],
         )
 
     def stop(self, reason: str) -> None:
+        if self._is_sealed(self.policy.batch_id):
+            raise AcceptanceLedgerError("sealed batch cannot be stopped or modified")
         with self._transaction() as connection:
             self._stop_in_transaction(connection, reason)
 
@@ -664,8 +889,10 @@ class AcceptanceLedger:
             raise AcceptanceLedgerError("resume confirmation does not match batch identity")
         if not reason.strip():
             raise AcceptanceLedgerError("resume reason is required")
+        if self._is_sealed(self.policy.batch_id):
+            raise AcceptanceLedgerError("batch is sealed by budget inheritance and cannot resume")
         with self._transaction() as connection:
-            meta = self._meta()
+            meta = self._batch_meta()
             if meta["batch_status"] != "stopped":
                 raise AcceptanceLedgerError("only a stopped batch can be resumed")
             stop_reason = str(meta["stop_reason"] or "")
@@ -703,10 +930,10 @@ class AcceptanceLedger:
                     _utc_now(),
                 ),
             )
-            connection.execute(
-                "UPDATE meta SET batch_status = 'open', stop_reason = NULL, updated_at = ? "
-                "WHERE id = 1",
-                (_utc_now(),),
+            self._update_batch_state(
+                connection,
+                batch_status="open",
+                stop_reason=None,
             )
             return {
                 "batch_id": self.policy.batch_id,
@@ -722,10 +949,408 @@ class AcceptanceLedger:
         ).fetchone()
         return int(row["n"])
 
+    # ------------------------------------------------------- budget inheritance
+    @property
+    def is_inherited(self) -> bool:
+        return self.parent_batch_id is not None
+
+    def inheritance_record(self) -> dict[str, object] | None:
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM inheritance_audit WHERE child_batch_id = ?",
+                (self.policy.batch_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _assert_inheritance_triggers(connection: sqlite3.Connection) -> None:
+        placeholders = ",".join("?" for _ in INHERITANCE_TRIGGERS)
+        rows = connection.execute(
+            f"SELECT name, tbl_name FROM sqlite_master "
+            f"WHERE type = 'trigger' AND name IN ({placeholders})",
+            tuple(INHERITANCE_TRIGGERS),
+        ).fetchall()
+        found = {str(row["name"]): str(row["tbl_name"]) for row in rows}
+        if found != INHERITANCE_TRIGGERS:
+            raise AcceptanceLedgerError("inheritance protection triggers are missing")
+
+    @classmethod
+    def _build_expected_snapshot(
+        cls,
+        source: sqlite3.Row,
+        rows: list[sqlite3.Row],
+        *,
+        expected: InheritanceExpectations,
+    ) -> tuple[dict[str, object], str, dict[str, Any]]:
+        """Build the canonical parent snapshot used for hashing and verification."""
+        parent_attempt_limit = int(source["batch_attempt_limit"])
+        parent_token_limit = int(source["batch_token_limit"])
+        task_attempt_limit = int(source["task_attempt_limit"])
+        task_token_limit = int(source["task_token_limit"])
+        if (
+            parent_attempt_limit != expected.parent_attempt_limit
+            or parent_token_limit != expected.parent_token_limit
+            or task_attempt_limit != expected.task_attempt_limit
+            or task_token_limit != expected.task_token_limit
+            or expected.output_reserve != REAL_QWEN_MAX_OUTPUT_TOKENS
+        ):
+            raise AcceptanceLedgerError("source batch budget baseline mismatch")
+
+        counts = {CONFIRMED: 0, FAILED: 0, UNCERTAIN: 0}
+        confirmed_tokens = 0
+        failed_reserve = 0
+        uncertain_reserve = 0
+        for row in rows:
+            status = str(row["status"])
+            if int(row["total_reserve"]) != int(row["input_reserve"]) + int(row["output_reserve"]):
+                raise AcceptanceLedgerError("attempt reservation accounting is inconsistent")
+            if status == CONFIRMED:
+                counts[CONFIRMED] += 1
+                total = row["total_tokens"]
+                if (
+                    total is None
+                    or str(row["usage_status"]) != "reported"
+                    or int(total) > int(row["total_reserve"])
+                ):
+                    raise AcceptanceLedgerError("confirmed attempt usage is incomplete")
+                confirmed_tokens += int(total)
+            elif status == FAILED:
+                counts[FAILED] += 1
+                if row["total_tokens"] is not None:
+                    raise AcceptanceLedgerError("failed attempt carries confirmed usage")
+                failed_reserve += int(row["total_reserve"])
+            elif status == UNCERTAIN:
+                counts[UNCERTAIN] += 1
+                if row["total_tokens"] is not None or not row["uncertain_reason"]:
+                    raise AcceptanceLedgerError("uncertain attempt accounting is incomplete")
+                uncertain_reserve += int(row["total_reserve"])
+            else:
+                raise AcceptanceLedgerError(f"unsupported source attempt status: {status}")
+
+        if (
+            len(rows) != expected.total_attempts
+            or counts[CONFIRMED] != expected.confirmed_attempts
+            or counts[FAILED] != expected.failed_attempts
+            or counts[UNCERTAIN] != expected.uncertain_attempts
+            or confirmed_tokens != expected.confirmed_tokens
+            or failed_reserve != expected.failed_reserve_tokens
+            or uncertain_reserve != expected.uncertain_reserve_tokens
+        ):
+            raise AcceptanceLedgerError("source batch attempt classification mismatch")
+
+        effective_tokens = confirmed_tokens + failed_reserve + uncertain_reserve
+        remaining_attempts = parent_attempt_limit - len(rows)
+        remaining_tokens = parent_token_limit - effective_tokens
+        if (
+            remaining_attempts != expected.remaining_attempts
+            or remaining_tokens != expected.remaining_tokens
+        ):
+            raise AcceptanceLedgerError("source batch remaining budget mismatch")
+        if remaining_attempts <= 0 or remaining_tokens <= 0:
+            raise AcceptanceLedgerError("source batch has no inheritable budget")
+
+        snapshot: dict[str, object] = {
+            "parent_batch_id": str(source["batch_id"]),
+            "source": dict(source),
+            "attempts": [dict(row) for row in rows],
+            "counts": counts,
+            "confirmed_tokens": confirmed_tokens,
+            "failed_reserve_tokens": failed_reserve,
+            "uncertain_reserve_tokens": uncertain_reserve,
+            "effective_tokens": effective_tokens,
+            "remaining_attempts": remaining_attempts,
+            "remaining_tokens": remaining_tokens,
+            "output_reserve": expected.output_reserve,
+            "inheritance_policy_version": INHERITANCE_POLICY_VERSION,
+        }
+        snapshot_hash = hashlib.sha256(
+            json.dumps(
+                snapshot,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        stats: dict[str, Any] = {
+            "counts": counts,
+            "confirmed_tokens": confirmed_tokens,
+            "failed_reserve_tokens": failed_reserve,
+            "uncertain_reserve_tokens": uncertain_reserve,
+            "effective_tokens": effective_tokens,
+            "remaining_attempts": remaining_attempts,
+            "remaining_tokens": remaining_tokens,
+        }
+        return snapshot, snapshot_hash, stats
+
+    def verify_inheritance(self) -> dict[str, object]:
+        """Recompute and verify the parent snapshot for an inherited child batch."""
+        if not self.is_inherited:
+            raise AcceptanceLedgerError("ledger is not an inherited child batch")
+        expected = InheritanceExpectations()
+        parent_batch_id = self.parent_batch_id
+        if parent_batch_id != APPROVED_PARENT_BATCH_ID:
+            raise AcceptanceLedgerError("inherited parent batch is not the approved source")
+        child = self._batch_meta()
+        if str(child["parent_batch_id"]) != parent_batch_id:
+            raise AcceptanceLedgerError("child batch parent identity mismatch")
+        record = self.inheritance_record()
+        if record is None:
+            raise AcceptanceLedgerError("inheritance audit record is missing")
+        if str(record["inheritance_policy_version"]) != INHERITANCE_POLICY_VERSION:
+            raise AcceptanceLedgerError("inheritance policy version mismatch")
+        if (
+            str(record["parent_batch_id"]) != parent_batch_id
+            or str(record["child_batch_id"]) != self.policy.batch_id
+        ):
+            raise AcceptanceLedgerError("inheritance audit identity mismatch")
+        meta = self._meta()
+        if str(meta["batch_id"]) != parent_batch_id:
+            raise AcceptanceLedgerError("inherited parent batch is missing")
+        if str(meta["batch_status"]) != "stopped":
+            raise AcceptanceLedgerError("inherited parent batch is not stopped")
+        self._assert_inheritance_triggers(self._conn)
+        rows = list(
+            self._conn.execute(
+                "SELECT * FROM attempts WHERE batch_id = ? ORDER BY created_at, attempt_id",
+                (parent_batch_id,),
+            ).fetchall()
+        )
+        _, snapshot_hash, stats = self._build_expected_snapshot(meta, rows, expected=expected)
+        if not hmac.compare_digest(snapshot_hash, str(record["source_snapshot_hash"])):
+            raise AcceptanceLedgerError("parent snapshot hash mismatch")
+        counts = stats["counts"]
+        assert isinstance(counts, dict)
+        if (
+            int(stats["remaining_attempts"]) != int(record["inherited_attempts"])
+            or int(stats["remaining_tokens"]) != int(record["inherited_tokens"])
+            or int(counts[UNCERTAIN]) != int(record["uncertain_attempts_carried_as_consumed"])
+        ):
+            raise AcceptanceLedgerError("inheritance audit budget mismatch")
+        if (
+            self.policy.batch_attempt_limit != int(record["inherited_attempts"])
+            or self.policy.batch_token_limit != int(record["inherited_tokens"])
+            or self.policy.task_attempt_limit != expected.task_attempt_limit
+            or self.policy.task_token_limit != expected.task_token_limit
+            or self.policy.token_policy != ESTIMATED_AUTHORIZED
+            or not self.policy.token_policy_authorized
+        ):
+            raise AcceptanceLedgerError("child batch budget mismatch")
+        return record
+
+    @classmethod
+    def inherit_remaining_budget(
+        cls,
+        path: Path,
+        *,
+        parent_batch_id: str,
+        child_batch_id: str,
+    ) -> InheritanceResult:
+        """Create one append-only child batch carrying the parent's residual budget.
+
+        The source must be the fixed audited parent batch, stopped, with exact
+        accounting. The uncertain reservation is carried as already consumed; it
+        is never refunded, cleared or retried. A database UNIQUE constraint on
+        ``child_batches.parent_batch_id`` / ``inheritance_audit.parent_batch_id``
+        guarantees that a parent can be inherited at most once, even across
+        processes and restarts.
+        """
+        expected = InheritanceExpectations()
+        if _BATCH_ID_PATTERN.fullmatch(parent_batch_id) is None:
+            raise AcceptanceLedgerError("parent_batch_id is invalid")
+        if _BATCH_ID_PATTERN.fullmatch(child_batch_id) is None:
+            raise AcceptanceLedgerError("child_batch_id is invalid")
+        if parent_batch_id != APPROVED_PARENT_BATCH_ID:
+            raise AcceptanceLedgerError("parent batch is not the approved inheritance source")
+        if parent_batch_id == child_batch_id:
+            raise AcceptanceLedgerError("child batch must differ from the parent")
+
+        path = Path(path)
+        if not path.exists() or path.stat().st_size == 0:
+            raise AcceptanceLedgerError("acceptance ledger does not exist")
+        connection = cls._connect(path)
+        try:
+            try:
+                cls._ensure_inheritance_schema(connection)
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.DatabaseError as exc:
+                raise AcceptanceLedgerError("inheritance could not lock the ledger") from exc
+            try:
+                meta = connection.execute("SELECT * FROM meta WHERE id = 1").fetchone()
+                if meta is None:
+                    raise AcceptanceLedgerError("acceptance ledger has no meta row")
+                if int(meta["schema_version"]) != SCHEMA_VERSION:
+                    raise AcceptanceLedgerError("acceptance ledger schema version mismatch")
+                if str(meta["batch_id"]) != parent_batch_id:
+                    raise AcceptanceLedgerError(
+                        "parent batch not found or is not the primary batch"
+                    )
+                cls._assert_inheritance_triggers(connection)
+                if str(meta["batch_status"]) != "stopped":
+                    raise AcceptanceLedgerError("only a stopped batch can be inherited")
+                if str(meta["token_policy"]) != ESTIMATED_AUTHORIZED or not bool(
+                    meta["token_policy_authorized"]
+                ):
+                    raise AcceptanceLedgerError("parent batch token policy is not authorized")
+
+                rows = list(
+                    connection.execute(
+                        "SELECT * FROM attempts WHERE batch_id = ? "
+                        "ORDER BY created_at, attempt_id",
+                        (parent_batch_id,),
+                    ).fetchall()
+                )
+                _, snapshot_hash, stats = cls._build_expected_snapshot(
+                    meta, rows, expected=expected
+                )
+                remaining_attempts = int(stats["remaining_attempts"])
+                remaining_tokens = int(stats["remaining_tokens"])
+                counts = stats["counts"]
+                assert isinstance(counts, dict)
+
+                if connection.execute(
+                    "SELECT 1 FROM inheritance_audit "
+                    "WHERE parent_batch_id = ? OR child_batch_id = ? LIMIT 1",
+                    (parent_batch_id, child_batch_id),
+                ).fetchone():
+                    raise AcceptanceLedgerConflict("parent budget was already inherited")
+                if connection.execute(
+                    "SELECT 1 FROM child_batches "
+                    "WHERE parent_batch_id = ? OR batch_id = ? LIMIT 1",
+                    (parent_batch_id, child_batch_id),
+                ).fetchone():
+                    raise AcceptanceLedgerConflict("child batch identity is already used")
+                if connection.execute(
+                    "SELECT 1 FROM meta WHERE batch_id = ?", (child_batch_id,)
+                ).fetchone():
+                    raise AcceptanceLedgerConflict(
+                        "child batch identity duplicates the primary batch"
+                    )
+                if int(
+                    connection.execute(
+                        "SELECT COUNT(*) AS n FROM attempts WHERE batch_id = ?",
+                        (child_batch_id,),
+                    ).fetchone()["n"]
+                ):
+                    raise AcceptanceLedgerConflict("child batch already owns attempts")
+
+                child_policy = AcceptancePolicy(
+                    batch_id=child_batch_id,
+                    batch_attempt_limit=remaining_attempts,
+                    batch_token_limit=remaining_tokens,
+                    task_attempt_limit=expected.task_attempt_limit,
+                    task_token_limit=expected.task_token_limit,
+                    token_policy=ESTIMATED_AUTHORIZED,
+                    token_policy_authorized=True,
+                    schema_version=SCHEMA_VERSION,
+                )
+                child_policy.validate()
+                now = _utc_now()
+                cls._insert_inherited_child(
+                    connection,
+                    parent_batch_id=parent_batch_id,
+                    policy=child_policy,
+                    timestamp=now,
+                )
+                audit_id = cls._insert_inheritance_audit(
+                    connection,
+                    parent_batch_id=parent_batch_id,
+                    child_batch_id=child_batch_id,
+                    source_snapshot_hash=snapshot_hash,
+                    inherited_attempts=remaining_attempts,
+                    inherited_tokens=remaining_tokens,
+                    uncertain_attempts_carried_as_consumed=counts[UNCERTAIN],
+                    timestamp=now,
+                )
+                connection.commit()
+            except sqlite3.IntegrityError as exc:
+                connection.rollback()
+                raise AcceptanceLedgerConflict("parent budget was already inherited") from exc
+            except sqlite3.DatabaseError as exc:
+                connection.rollback()
+                raise AcceptanceLedgerError("budget inheritance failed") from exc
+            except BaseException:
+                connection.rollback()
+                raise
+        finally:
+            connection.close()
+        return InheritanceResult(
+            parent_batch_id=parent_batch_id,
+            child_batch_id=child_batch_id,
+            inherited_attempts=remaining_attempts,
+            inherited_tokens=remaining_tokens,
+            uncertain_attempts_carried_as_consumed=counts[UNCERTAIN],
+            source_snapshot_hash=snapshot_hash,
+            audit_id=audit_id,
+        )
+
+    @staticmethod
+    def _insert_inherited_child(
+        connection: sqlite3.Connection,
+        *,
+        parent_batch_id: str,
+        policy: AcceptancePolicy,
+        timestamp: str,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO child_batches ("
+            "batch_id, parent_batch_id, schema_version, batch_status, stop_reason, "
+            "token_policy, token_policy_authorized, batch_attempt_limit, "
+            "task_attempt_limit, batch_token_limit, task_token_limit, "
+            "blocked_attempts, created_at, updated_at"
+            ") VALUES (?, ?, ?, 'open', NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            (
+                policy.batch_id,
+                parent_batch_id,
+                policy.schema_version,
+                policy.token_policy,
+                int(policy.token_policy_authorized),
+                policy.batch_attempt_limit,
+                policy.task_attempt_limit,
+                policy.batch_token_limit,
+                policy.task_token_limit,
+                timestamp,
+                timestamp,
+            ),
+        )
+
+    @staticmethod
+    def _insert_inheritance_audit(
+        connection: sqlite3.Connection,
+        *,
+        parent_batch_id: str,
+        child_batch_id: str,
+        source_snapshot_hash: str,
+        inherited_attempts: int,
+        inherited_tokens: int,
+        uncertain_attempts_carried_as_consumed: int,
+        timestamp: str,
+    ) -> int:
+        cursor = connection.execute(
+            "INSERT INTO inheritance_audit ("
+            "parent_batch_id, child_batch_id, source_snapshot_hash, "
+            "inherited_attempts, inherited_tokens, "
+            "uncertain_attempts_carried_as_consumed, inheritance_timestamp, "
+            "inheritance_policy_version"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                parent_batch_id,
+                child_batch_id,
+                source_snapshot_hash,
+                inherited_attempts,
+                inherited_tokens,
+                uncertain_attempts_carried_as_consumed,
+                timestamp,
+                INHERITANCE_POLICY_VERSION,
+            ),
+        )
+        return int(cursor.lastrowid)
+
     # ------------------------------------------------------------- metrics
     def metrics(self) -> LedgerMetrics:
         connection = self._conn
-        meta = self._meta()
+        meta = self._batch_meta()
         status_rows = connection.execute(
             "SELECT status, COUNT(*) AS n FROM attempts WHERE batch_id = ? GROUP BY status",
             (self.policy.batch_id,),
@@ -781,7 +1406,11 @@ class AcceptanceLedger:
 
     def assert_real_execution_allowed(self) -> None:
         """Fail closed unless strict proof or explicit estimate authorization exists."""
-        meta = self._meta()
+        if self.is_inherited:
+            self.verify_inheritance()
+        if self._is_sealed(self.policy.batch_id):
+            raise AcceptanceBudgetRejected("acceptance batch is sealed by budget inheritance")
+        meta = self._batch_meta()
         if meta["batch_status"] != "open":
             raise AcceptanceBudgetRejected("acceptance batch is stopped")
         if meta["token_policy"] == STRICT_UNPROVEN:

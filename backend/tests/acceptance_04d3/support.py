@@ -12,10 +12,11 @@ from typing import Any
 
 import httpx
 from pydantic import SecretStr
+from scripts.acceptance_04d3 import ESTIMATED_AUTHORIZED
 from scripts.acceptance_04d3 import make_policy as make_policy
 from scripts.acceptance_04d3.context import ExecutionIdentity, current_identity
 from scripts.acceptance_04d3.diagnostics import ProviderDiagnostics
-from scripts.acceptance_04d3.ledger import AcceptanceLedger
+from scripts.acceptance_04d3.ledger import APPROVED_PARENT_BATCH_ID, AcceptanceLedger
 from scripts.acceptance_04d3.provider import AcceptanceBudgetedProvider
 from scripts.acceptance_04d3.transport import AuditedTransport
 
@@ -168,6 +169,70 @@ async def bound_identity(
         yield current_identity.get()  # type: ignore[misc]
     finally:
         current_identity.reset(token)
+
+
+def build_audited_parent(path: Path) -> Path:
+    """Create the synthetic audited 12-attempt parent used by hardening tests."""
+    ledger = AcceptanceLedger.initialize(
+        path,
+        make_policy(
+            batch_id=APPROVED_PARENT_BATCH_ID,
+            token_policy=ESTIMATED_AUTHORIZED,
+            authorized=True,
+        ),
+    )
+
+    def reserve(task_id: str, input_reserve: int, output_reserve: int):
+        return ledger.reserve(
+            task_id=task_id,
+            run_id=f"run-{uuid.uuid4()}",
+            purpose="provider_http_attempt",
+            request_fingerprint="f" * 64,
+            input_reserve=input_reserve,
+            output_reserve=output_reserve,
+        )
+
+    def failed(task_id: str) -> None:
+        reservation = reserve(task_id, 1556, 512)
+        ledger.mark_sent(reservation.attempt_id)
+        ledger.record_response(reservation.attempt_id, 401)
+        ledger.fail(reservation.attempt_id, error_class="AuthenticationError")
+
+    def confirmed(task_id: str, input_reserve: int, usage: tuple[int, int, int]) -> None:
+        reservation = reserve(task_id, input_reserve, 512)
+        ledger.mark_sent(reservation.attempt_id)
+        ledger.record_response(reservation.attempt_id, 200)
+        ledger.confirm(
+            reservation.attempt_id,
+            prompt_tokens=usage[0],
+            completion_tokens=usage[1],
+            total_tokens=usage[2],
+            usage_reported=True,
+        )
+
+    try:
+        failed("run01-q1")
+        failed("run02-q1")
+        confirmed("run03-q1", 1556, (621, 313, 934))
+        confirmed("run03-q1", 2680, (1458, 352, 1810))
+        confirmed("run03-q2", 1642, (643, 491, 1134))
+        confirmed("run03-q2", 3473, (2161, 366, 2527))
+        confirmed("run03-q3", 1617, (631, 501, 1132))
+        confirmed("run03-q3", 3669, (2312, 415, 2727))
+        confirmed("run04-q1", 1556, (621, 299, 920))
+        confirmed("run04-q1", 2596, (1460, 293, 1753))
+        confirmed("run05-q2", 1642, (643, 512, 1155))
+        uncertain = reserve("run06-q2", 1643, 4096)
+        ledger.mark_sent(uncertain.attempt_id)
+        ledger.fail(
+            uncertain.attempt_id,
+            error_class="ReadTimeout",
+            uncertain_reason="transport_error",
+        )
+        ledger.stop("provider_terminal_failure:retry_budget_exhausted")
+    finally:
+        ledger.close()
+    return path
 
 
 def write_json(path: Path, payload: dict[str, Any]) -> None:

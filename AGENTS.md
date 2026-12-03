@@ -161,8 +161,13 @@ git log --oneline -5
   处于 `stopped`：12 attempts（9 confirmed / 2 failed / 1 uncertain），剩余
   **18 次 / 36,033 Token**；不得自动 resume、清除 uncertain 或重跑 Q2/Q3。
   Q4/Q5 未执行；不得自动执行 Q1/Q2/Q3/Q4/Q5、自动重试或进入 04-D-4。Token 方案 C
-  已批准，硬上限仍为 `TOKEN_HARD_CAP_NOT_PROVEN`。后续：等待用户审查 Timeout 修复
-  报告，并单独决定账本处理与真实 Q2/Q3 验收授权。04-D 待办见
+  已批准，硬上限仍为 `TOKEN_HARD_CAP_NOT_PROVEN`。04-D-3-BUDGET-INHERITANCE 已完成
+  方案 C 的验收工具实现（PREPARED），并完成 04-D-3-BUDGET-INHERITANCE-HARDENING
+  （**REPAIR_PREPARED — WAITING FOR USER REVIEW**）：父批次固定为
+  `d3w-2026-12-01`，继承前计算并保存 Snapshot Hash，打开/预留/真实执行前重算校验；
+  父批次继承后持久封印；子批次预算字段不可变；真实执行只允许固定账本路径且禁止
+  `--init-ledger`；uncertain 仍按已消耗继承，不退款、不重试；真实账本未执行继承。
+  后续：等待用户审查加固报告，并单独决定账本继承与真实 Q2/Q3 验收授权。04-D 待办见
   `docs/PHASE_02_BATCH_04C3_REPORT.md` Z.2。
 - 04-D-1-W 已确认缺陷修复（CD-01 至 CD-08）：
   - CD-01：`runStream` 终态 REST 同步绑定 generation + task/run 身份，旧同步不得关闭新连接。
@@ -307,6 +312,54 @@ git log --oneline -5
     （`BD8A4DEFFA4EED93011F6ED3B037EAE07945B801CB38E08717A8FB362D468FFE`）。
   - 报告见 `docs/PHASE_02_BATCH_04D3_TIMEOUT_REPAIR_REPORT.md`；状态
     **REPAIR_PREPARED — WAITING FOR REAL EXECUTION AUTHORIZATION**；不得自动 resume、
+    清除 uncertain、重跑 Q2/Q3 或进入 04-D-4。
+- 04-D-3-BUDGET-INHERITANCE 方案 C 准备（2026-12-02，工作区未提交）：
+  - `AcceptanceLedger.inherit_remaining_budget()` 在同一 SQLite 账本内建立一次性
+    子批次；父批次必须 `stopped`，且精确匹配已审查事实：12 attempts
+    （9 confirmed / 2 failed / 1 uncertain）、confirmed 14,092 + failed 4,136 +
+    uncertain 5,739 = 23,967，剩余 **18 次 / 36,033 Token**。
+  - Uncertain 按已消耗继承（5,739 参与扣减），不退款、不删除、不重试；父批次
+    12 条 attempt 永久只读保留。
+  - 新表 `child_batches`（`parent_batch_id` UNIQUE）与 `inheritance_audit`
+    （parent/child 均 UNIQUE；UPDATE/DELETE 触发器拒绝）；审计记录父/子批次、
+    来源快照 SHA-256、继承 attempts/Tokens、uncertain 已消耗数、时间戳与
+    `budget-inheritance-v2` 策略版本。
+  - 继承在 `BEGIN IMMEDIATE` 单事务内完成校验、子批次插入与审计插入；并发/重启
+    后数据库唯一约束保证只有一个成功；失败全部回滚。
+  - `run_real` 可打开继承子批次，但要求审计记录与预算一致（任务上限 6 / 20,000、
+    `ESTIMATED_AUTHORIZED` 已授权）；preflight 新增批次/任务预算与
+    `parent_batch_id`。
+  - 新增 `tests/acceptance_04d3/test_budget_inheritance.py` T01–T12 共 **13 passed**；
+    验收专项 **124 passed**、后端全量 **787 passed**、Ruff **230 files**、mypy 123、
+    lock 102、Alembic `0003_runtime_domain`、`git diff --check` 通过；真实 Qwen
+    调用 **0**。
+  - 真实账本 SHA-256 `8CEDAB6408B8A36D856A729A0D43235ED1125635E3F6D23F0D64E7CC47F19EAA`
+    与 mtime 未变；Evidence 01–06 哈希未变；真实账本未执行继承。
+  - 报告见 `docs/PHASE_02_BATCH_04D3_BUDGET_INHERITANCE_REPORT.md`；状态
+    **PREPARED — WAITING FOR USER REVIEW**；不得自动继承、resume 父批次、清除
+    uncertain、重跑 Q2/Q3 或进入 04-D-4。
+- 04-D-3-BUDGET-INHERITANCE-HARDENING（2026-12-02，工作区未提交）：
+  - P2-1：`run_real` 只要 `ledger.is_inherited` 就无条件执行完整继承审计；子批次
+    打开时也由 `AcceptanceLedger._open_existing()` 校验，缺失/不匹配即 fail-closed。
+  - P2-2：父批次固定 `d3w-2026-12-01`；Snapshot 覆盖父 meta、预算、全部 Attempt
+    字段、分类、继承额度与 Output Reserve 4096；打开、reserve、真实执行前均重算
+    SHA-256 并比较。
+  - P2-3：继承审计行即持久封印；`reserve`、`resume_stopped`、`stop`、
+    `assert_real_execution_allowed` 均拒绝已继承父批次，不依赖 uncertain 是否存在。
+  - P2-4：移除 `expectations` 参数；只允许固定父批次，禁止 child-as-parent 与
+    child → grandchild 链式继承。
+  - P2-5：`child_batches` 增加预算/身份字段 UPDATE 触发器与 DELETE 触发器；继承
+    验证要求四个保护触发器存在；child、审计、父来源与预算三者一致。
+  - P2-6：`run_real` 真实模式只允许
+    `D:\TaskForgeAcceptance\04d3\d3w.sqlite`，禁止 `--init-ledger`，必须打开继承
+    子批次；loopback 测试夹具不受真实路径限制。
+  - P2-7：新增 `test_budget_inheritance_hardening.py` H01–H15（含 H08b）**16
+    passed**；继承 + hardening **29 passed**、验收全量 **140 passed**、后端全量
+    **803 passed**（此前一次 801 passed / 1 flaky，单独重跑通过，最终复跑通过）；
+    Ruff **231 files**、mypy 123、lock 102、Alembic `0003_runtime_domain`。
+  - 真实 Qwen 调用 **0**、真实账本读写 **0**、生产代码修改 **0**、Git 写操作 **0**。
+  - 报告见 `docs/PHASE_02_BATCH_04D3_BUDGET_INHERITANCE_HARDENING_REPORT.md`；状态
+    **REPAIR_PREPARED — WAITING FOR USER REVIEW**；不得自动继承、resume 父批次、
     清除 uncertain、重跑 Q2/Q3 或进入 04-D-4。
 - 04-D-1 归档前专项复核（2026-11-30）：**APPROVED，未 CLOSED**；CD-01 至 CD-08
   逐项复核通过，额外修复：
