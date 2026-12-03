@@ -125,7 +125,10 @@ test('real Runtime + FakeProvider executes calculator and the UI shows persisted
   await expect(page.locator('[data-task-detail]')).toContainText('已完成')
   await expect(page.locator('[data-step-status="completed"]').first()).toBeVisible()
   await expect(page.locator('[data-tool-call-id]').first()).toContainText('calculator')
-  await expect(page.locator('[data-tool-call-id]').first()).toContainText('5187')
+  const runtimeToolCard = page.locator('[data-tool-call-id]').first()
+  await expect(runtimeToolCard.locator('[data-json-body]')).toHaveCount(0)
+  await runtimeToolCard.locator('[data-json-toggle]', { hasText: '输出' }).last().click()
+  await expect(runtimeToolCard).toContainText('5187')
   await expect(page.locator('[data-token="total_tokens"]')).not.toHaveAttribute(
     'data-token-value',
     'unknown',

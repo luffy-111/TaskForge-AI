@@ -50,10 +50,10 @@ describe('StructuredFinalAnswer', () => {
       configurable: true,
       value: { writeText },
     })
-    const wrapper = mount(StructuredFinalAnswer, {
-      props: { answer: structured(), raw: STRUCTURED_RAW },
-    })
-    await wrapper.find('button').trigger('click')
+    const wrapper = mount(FinalAnswerCard, { props: { task: task(STRUCTURED_RAW) } })
+    const button = wrapper.findAll('button').find((item) => item.text().includes('复制原始回答'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
     expect(writeText).toHaveBeenCalledWith(STRUCTURED_RAW)
   })
 

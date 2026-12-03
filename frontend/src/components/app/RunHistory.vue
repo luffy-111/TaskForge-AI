@@ -32,7 +32,7 @@ const displayRuns = computed(() => sortRuns(props.runs).reverse())
 </script>
 
 <template>
-  <Card>
+  <Card data-run-history>
     <CardHeader class="flex flex-row items-center justify-between space-y-0 border-b bg-muted/30">
       <div class="space-y-1">
         <CardTitle class="flex items-center gap-2 text-sm">

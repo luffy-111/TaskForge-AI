@@ -48,7 +48,7 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/PlaceholderView.vue'),
         meta: {
           title: 'Agent 引擎',
-          description: '规划、工具调用与运行追踪的可视化将在后续批次交付。',
+          description: '该模块尚未开放；当前版本不提供规划、工具调用与运行追踪的可视化页面。',
         },
       },
       {

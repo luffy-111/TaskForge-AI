@@ -155,7 +155,7 @@ describe('HomeView', () => {
     expect(wrapper.text()).toContain('系统状态')
     expect(wrapper.text()).toContain('Agent Runtime')
     expect(wrapper.text()).toContain('未提供')
-    expect(wrapper.text()).toContain('本批次能力边界')
+    expect(wrapper.text()).toContain('当前版本能力边界')
     wrapper.unmount()
   })
 

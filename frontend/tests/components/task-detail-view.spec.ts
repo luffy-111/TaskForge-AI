@@ -182,6 +182,41 @@ function installHappyPath(): void {
   vi.mocked(approvalApi.list).mockResolvedValue(page([]))
 }
 
+function installFailedPath(
+  options: {
+    stepError?: string | null
+    resultError?: string | null
+  } = {},
+): void {
+  const failedRun: RunListItem = { ...run2, status: 'failed' }
+  vi.mocked(taskApi.get).mockResolvedValue({
+    ...task,
+    status: 'failed',
+    final_answer: null,
+  })
+  vi.mocked(runApi.listForTask).mockResolvedValue(page([run1, failedRun]))
+  vi.mocked(runApi.get).mockResolvedValue(runDetail(failedRun))
+  vi.mocked(runApi.listSteps).mockResolvedValue(
+    page([
+      {
+        ...step,
+        status: options.stepError ? 'failed' : 'completed',
+        error_message: options.stepError ?? null,
+      },
+    ]),
+  )
+  vi.mocked(runApi.listToolCalls).mockResolvedValue(page([call]))
+  vi.mocked(runApi.listToolResults).mockResolvedValue(
+    page([
+      {
+        ...result,
+        outcome: options.resultError ? 'failed' : 'succeeded',
+        error_message: options.resultError ?? null,
+      },
+    ]),
+  )
+}
+
 async function mountDetail(path = '/tasks/task-1') {
   const pinia = createPinia()
   setActivePinia(pinia)
@@ -249,6 +284,72 @@ describe('TaskDetailView', () => {
     const left = wrapper.get('[data-detail-left]')
     expect(left.classes()).toContain('xl:sticky')
     expect(left.classes()).toContain('xl:self-start')
+    wrapper.unmount()
+  })
+
+  it('orders mobile content with the final answer before execution evidence', async () => {
+    installHappyPath()
+    const { wrapper } = await mountDetail()
+    const layout = wrapper.get('[data-detail-layout]')
+    expect(layout.classes()).toContain('xl:grid-cols-[minmax(0,35fr)_minmax(0,65fr)]')
+    expect(layout.classes()).toContain('grid-cols-1')
+    const left = wrapper.get('[data-detail-left]')
+    expect(left.classes()).toContain('contents')
+    expect(left.classes()).toContain('xl:block')
+    expect(wrapper.get('[data-task-info]').classes()).toContain('order-1')
+    expect(wrapper.get('[data-final-answer-card]').classes()).toContain('order-2')
+    expect(wrapper.get('[data-sse-status]').classes()).toContain('order-3')
+    expect(wrapper.get('[data-execution-steps]').classes()).toContain('order-6')
+    expect(wrapper.get('[data-tool-calls-panel]').classes()).toContain('order-7')
+    wrapper.unmount()
+  })
+
+  it('summarizes the first confirmed failed step for a failed task', async () => {
+    installFailedPath({ stepError: '工具执行超时' })
+    const { wrapper } = await mountDetail()
+    const summary = wrapper.get('[data-failure-summary]')
+    expect(summary.text()).toContain('任务执行失败')
+    expect(summary.text()).toContain('执行步骤 · 计算表达式')
+    expect(summary.text()).toContain('工具执行超时')
+    expect(summary.text()).toContain('定位到执行步骤')
+    wrapper.unmount()
+  })
+
+  it('falls back to a persisted tool result error when steps have none', async () => {
+    installFailedPath({ resultError: '工具参数校验失败' })
+    const { wrapper } = await mountDetail()
+    const summary = wrapper.get('[data-failure-summary]')
+    expect(summary.text()).toContain('工具结果 · calculator（第 1 次尝试）')
+    expect(summary.text()).toContain('工具参数校验失败')
+    wrapper.unmount()
+  })
+
+  it('shows a neutral note when a failed task has no confirmable error', async () => {
+    installFailedPath()
+    const { wrapper } = await mountDetail()
+    const summary = wrapper.get('[data-failure-summary]')
+    expect(summary.text()).toContain('后端未返回可确认的失败原因')
+    expect(summary.find('[data-failure-message]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('collapses a long failure reason behind an expandable block', async () => {
+    installFailedPath({ stepError: `失败原因-${'详细信息'.repeat(60)}` })
+    const { wrapper } = await mountDetail()
+    const summary = wrapper.get('[data-failure-summary]')
+    expect(summary.find('details[data-failure-message]').exists()).toBe(true)
+    expect(summary.text()).toContain('展开完整失败原因')
+    wrapper.unmount()
+  })
+
+  it('does not treat a single failed step as a failed task', async () => {
+    installHappyPath()
+    vi.mocked(runApi.listSteps).mockResolvedValue(
+      page([{ ...step, status: 'failed', error_message: '局部步骤失败' }]),
+    )
+    const { wrapper } = await mountDetail()
+    expect(wrapper.find('[data-failure-summary]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已完成')
     wrapper.unmount()
   })
 

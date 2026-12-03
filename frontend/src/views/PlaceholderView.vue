@@ -9,9 +9,7 @@ import PageHeader from '@/components/app/PageHeader.vue'
 const route = useRoute()
 const title = computed(() => (typeof route.meta.title === 'string' ? route.meta.title : '功能预览'))
 const description = computed(() =>
-  typeof route.meta.description === 'string'
-    ? route.meta.description
-    : '该模块尚未在当前批次交付。',
+  typeof route.meta.description === 'string' ? route.meta.description : '该模块尚未开放。',
 )
 </script>
 

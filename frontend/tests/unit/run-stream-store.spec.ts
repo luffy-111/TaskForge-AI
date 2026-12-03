@@ -18,6 +18,7 @@ const sseMock = vi.hoisted(() => {
 const taskMock = vi.hoisted(() => ({
   task: { status: 'running' } as { status: string } | null,
   run: { status: 'running' } as { status: string } | null,
+  taskNotFound: false,
   setRealtimeMode: vi.fn(),
   syncLive: vi.fn().mockResolvedValue(undefined),
 }))
@@ -88,6 +89,7 @@ beforeEach(() => {
   installTransport()
   taskMock.task = { status: 'running' }
   taskMock.run = { status: 'running' }
+  taskMock.taskNotFound = false
   taskMock.setRealtimeMode.mockReset()
   taskMock.syncLive.mockReset()
   taskMock.syncLive.mockResolvedValue(undefined)
@@ -282,6 +284,59 @@ describe('run stream store', () => {
     expect(calls).toHaveLength(0)
     store.stop()
     await flushPromises()
+  })
+
+  it('treats an SSE-only 404 as a realtime channel fallback, not a missing task', async () => {
+    sseMock.consume.mockImplementationOnce(() =>
+      Promise.reject(new sseMock.SseHttpError(404, 'not found')),
+    )
+    const store = await start()
+    await flushPromises()
+    expect(store.status).toBe('unavailable')
+    expect(store.errorMessage).toContain('实时通道暂不可用')
+    expect(store.errorMessage).toContain('任务状态不受影响')
+    expect(store.errorMessage).not.toContain('执行记录不存在')
+    expect(taskMock.syncLive).toHaveBeenCalled()
+    expect(taskMock.setRealtimeMode).toHaveBeenLastCalledWith('task-1', 'fallback')
+    store.stop()
+    await flushPromises()
+  })
+
+  it('keeps the resource 404 meaning when REST confirms the task is inaccessible', async () => {
+    taskMock.syncLive.mockImplementation(async () => {
+      taskMock.taskNotFound = true
+      taskMock.task = null
+    })
+    sseMock.consume.mockImplementationOnce(() =>
+      Promise.reject(new sseMock.SseHttpError(404, 'not found')),
+    )
+    const store = await start()
+    await flushPromises()
+    await flushPromises()
+    expect(store.errorMessage).toContain('执行记录不存在或无权访问')
+    expect(store.errorMessage).not.toContain('任务状态不受影响')
+    store.stop()
+    await flushPromises()
+  })
+
+  it('keeps 500 as a retryable reconnect instead of mapping it to 404', async () => {
+    vi.useFakeTimers()
+    sseMock.consume.mockImplementationOnce(() =>
+      Promise.reject(new sseMock.SseHttpError(500, 'server error')),
+    )
+    const store = useRunStreamStore()
+    void store.start({
+      taskId: 'task-1',
+      runId: 'run-1',
+      taskStatus: 'running',
+      runStatus: 'running',
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(store.status).toBe('reconnecting')
+    expect(store.errorMessage).not.toContain('不存在')
+    expect(store.errorMessage).not.toContain('实时通道暂不可用')
+    store.stop()
+    vi.useRealTimers()
   })
 
   it('resets a rejected cursor once and reconnects from the beginning', async () => {

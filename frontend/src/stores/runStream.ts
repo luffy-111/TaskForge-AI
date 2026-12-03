@@ -366,6 +366,27 @@ export const useRunStreamStore = defineStore('runStream', () => {
     return active
   }
 
+  /**
+   * SSE 端点 404 只说明实时通道不可用，不等于任务资源不存在。
+   * 先以 REST 校准确认任务仍可访问，再使用回退提示；若 REST 本身返回 404，
+   * 由 Task Store 的权威 not-found 状态接管，不能把两种情况混为一谈。
+   */
+  async function confirmChannelFallback(
+    gen: number,
+    expectedTaskId: string | null,
+    expectedRunId: string | null,
+  ): Promise<void> {
+    await taskStore.syncLive()
+    if (gen !== generation || taskId.value !== expectedTaskId || runId.value !== expectedRunId) {
+      return
+    }
+    if (taskStore.taskNotFound || !taskStore.task) {
+      errorMessage.value = '执行记录不存在或无权访问。'
+      return
+    }
+    errorMessage.value = '实时通道暂不可用，已回退任务状态同步；任务状态不受影响。'
+  }
+
   async function refreshAccessToken(gen: number): Promise<boolean> {
     const token = await auth.refreshSession()
     if (gen !== generation) {
@@ -534,10 +555,15 @@ export const useRunStreamStore = defineStore('runStream', () => {
           }
           if (cause.status === 403 || cause.status === 404) {
             active = false
-            errorMessage.value =
-              cause.status === 403 ? '当前账户无权访问该执行流。' : '执行记录不存在或无权访问。'
             setStatus('unavailable')
             scheduleSync(true)
+            if (cause.status === 403) {
+              errorMessage.value = '当前账户无权访问该执行流。'
+              return
+            }
+            // 404 分工：SSE 通道缺失使用回退提示；REST 资源 404 仍由权威状态处理。
+            errorMessage.value = '实时通道暂不可用，已回退任务状态同步；任务状态不受影响。'
+            void confirmChannelFallback(gen, taskId.value, runId.value)
             return
           }
           if (cause.status === 400) {

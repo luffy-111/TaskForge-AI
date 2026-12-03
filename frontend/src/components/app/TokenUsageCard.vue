@@ -30,7 +30,7 @@ const available = computed(() => props.usage !== null)
 </script>
 
 <template>
-  <Card>
+  <Card data-token-card>
     <CardHeader class="flex flex-row items-center justify-between space-y-0 border-b bg-muted/30">
       <CardTitle class="flex items-center gap-2 text-sm">
         <Coins class="h-4 w-4 text-primary" aria-hidden="true" />

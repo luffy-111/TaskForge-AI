@@ -47,7 +47,7 @@ describe('SidebarNav', () => {
     for (const label of ['总览', '任务管理', 'Agent 引擎', '人工审批', '知识库', '执行日志']) {
       expect(text).toContain(label)
     }
-    expect(text).toContain('即将开放')
+    expect(text).toContain('尚未开放')
     expect(text).toContain('实时执行 · 人工审批')
     expect(text).not.toContain('04-C-3')
     const active = wrapper.findAll('a').find((link) => link.attributes('aria-current') === 'page')

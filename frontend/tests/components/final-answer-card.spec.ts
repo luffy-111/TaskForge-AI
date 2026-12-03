@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import FinalAnswerCard from '@/components/app/FinalAnswerCard.vue'
 import type { TaskDetail } from '@/types/api'
+import { STRUCTURED_RAW } from '../fixtures/structured-answer'
 
 function task(overrides: Partial<TaskDetail> = {}): TaskDetail {
   return {
@@ -43,8 +44,53 @@ describe('FinalAnswerCard', () => {
       value: { writeText },
     })
     const wrapper = mount(FinalAnswerCard, { props: { task: task() } })
-    await wrapper.find('button').trigger('click')
+    const button = wrapper.findAll('button').find((item) => item.text().includes('复制原始回答'))
+    expect(button).toBeTruthy()
+    await button!.trigger('click')
     expect(writeText).toHaveBeenCalledWith(task().final_answer)
+  })
+
+  it('copies readable task results separately from the raw answer', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const wrapper = mount(FinalAnswerCard, {
+      props: { task: task({ final_answer: STRUCTURED_RAW }) },
+    })
+    const buttons = wrapper.findAll('button')
+    const readable = buttons.find((item) => item.text().includes('复制任务结果'))
+    const raw = buttons.find((item) => item.text().includes('复制原始回答'))
+    expect(readable).toBeTruthy()
+    expect(raw).toBeTruthy()
+
+    await readable!.trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith(
+      'calculator 的真实持久化结果为 5187。\n\ncalculator 返回 5187，计算正确。',
+    )
+    await raw!.trigger('click')
+    expect(writeText).toHaveBeenLastCalledWith(STRUCTURED_RAW)
+  })
+
+  it('keeps Markdown structure when copying a plain Markdown result', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const wrapper = mount(FinalAnswerCard, { props: { task: task() } })
+    const readable = wrapper.findAll('button').find((item) => item.text().includes('复制任务结果'))
+    await readable!.trigger('click')
+    expect(writeText).toHaveBeenCalledWith(task().final_answer)
+  })
+
+  it('does not offer copy actions when there is no final answer', () => {
+    const wrapper = mount(FinalAnswerCard, {
+      props: { task: task({ final_answer: null }) },
+    })
+    expect(wrapper.find('[data-final-answer-actions]').exists()).toBe(false)
+    expect(wrapper.findAll('button')).toHaveLength(0)
   })
 
   it('does not fabricate an answer for failed, cancelled or unfinished tasks', () => {

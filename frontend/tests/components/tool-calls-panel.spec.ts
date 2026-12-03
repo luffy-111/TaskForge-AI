@@ -52,14 +52,30 @@ function mountPanel(calls: ToolCall[], results: ToolResult[], extra: Record<stri
   })
 }
 
+async function expandJson(wrapper: ReturnType<typeof mountPanel>, label: string) {
+  const toggle = wrapper
+    .findAll('[data-json-toggle]')
+    .find((button) => button.text().includes(label))
+  expect(toggle).toBeTruthy()
+  await toggle!.trigger('click')
+}
+
 describe('ToolCallsPanel', () => {
-  it('renders whitelisted input and output JSON for a successful call', () => {
+  it('renders whitelisted input and output JSON for a successful call', async () => {
     const wrapper = mountPanel([call('call-1')], [result('r1', 'call-1')])
     expect(wrapper.text()).toContain('calculator')
-    expect(wrapper.text()).toContain('"(128 * 36) + 579"')
-    expect(wrapper.text()).toContain('5187')
     expect(wrapper.text()).toContain('第 1 次尝试')
     expect(wrapper.text()).toContain('成功')
+    // Input and output start collapsed, showing only a structural summary.
+    expect(wrapper.findAll('[data-json-body]')).toHaveLength(0)
+    expect(wrapper.text()).toContain('输入')
+    expect(wrapper.text()).toContain('输出')
+    expect(wrapper.text()).toContain('1 个字段')
+    expect(wrapper.text()).toContain('行')
+    await expandJson(wrapper, '输入')
+    await expandJson(wrapper, '输出')
+    expect(wrapper.text()).toContain('"(128 * 36) + 579"')
+    expect(wrapper.text()).toContain('5187')
   })
 
   it('keeps every attempt for the same call and shows a failure', () => {
@@ -134,11 +150,13 @@ describe('ToolCallsPanel', () => {
     )
   })
 
-  it('renders long JSON inside a scrollable pre block', () => {
+  it('renders long JSON inside a scrollable pre block only after expansion', async () => {
     const wrapper = mountPanel(
       [call('call-1', { input: { text: 'x'.repeat(3000) } })],
       [result('r1', 'call-1')],
     )
+    expect(wrapper.find('[data-json-body]').exists()).toBe(false)
+    await expandJson(wrapper, '输入')
     const pre = wrapper.find('[data-json-body]')
     expect(pre.exists()).toBe(true)
     expect(pre.classes()).toContain('overflow-auto')

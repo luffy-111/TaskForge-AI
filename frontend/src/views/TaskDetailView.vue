@@ -44,7 +44,73 @@ const TERMINAL_RUN_STATUSES = new Set<RunStatus>(['completed', 'failed', 'cancel
 
 const cancelOpen = ref(false)
 const cancelError = ref<string | null>(null)
+const focusFailureRequest = ref(0)
 let disposed = false
+
+interface FailureSummary {
+  message: string
+  source: string
+  stepId: string | null
+  long: boolean
+}
+
+/**
+ * 失败摘要只使用已加载的权威记录：ExecutionStep.error_message 优先，
+ * 其次 ToolResult.error_message；Task / Run 没有独立的 failure_reason 字段。
+ * 仅在 Task 或 Run 已确认 failed 时展示，普通步骤失败不等同于任务失败。
+ */
+const failureInfo = computed<FailureSummary | null>(() => {
+  const taskFailed = store.task?.status === 'failed'
+  const runFailed = store.run?.status === 'failed'
+  if (!taskFailed && !runFailed) {
+    return null
+  }
+  const steps = store.steps
+    .slice()
+    .sort(
+      (left, right) =>
+        right.plan_version - left.plan_version ||
+        left.step_index - right.step_index ||
+        left.id.localeCompare(right.id),
+    )
+  const step =
+    steps.find((item) => item.status === 'failed' && item.error_message) ??
+    steps.find((item) => item.error_message)
+  if (step?.error_message) {
+    return {
+      message: step.error_message,
+      source: `执行步骤 · ${step.name}`,
+      stepId: step.id,
+      long: isLongMessage(step.error_message),
+    }
+  }
+  const results = store.toolResults
+    .slice()
+    .sort((left, right) => right.attempt_number - left.attempt_number)
+  const result =
+    results.find((item) => item.outcome === 'failed' && item.error_message) ??
+    results.find((item) => item.error_message)
+  if (result?.error_message) {
+    const call = store.toolCalls.find((item) => item.id === result.tool_call_id)
+    return {
+      message: result.error_message,
+      source: call
+        ? `工具结果 · ${call.tool_name}（第 ${result.attempt_number} 次尝试）`
+        : `工具结果（第 ${result.attempt_number} 次尝试）`,
+      stepId: null,
+      long: isLongMessage(result.error_message),
+    }
+  }
+  return { message: '', source: '', stepId: null, long: false }
+})
+
+function isLongMessage(message: string): boolean {
+  return message.length > 180 || message.split('\n').length > 3
+}
+
+function locateFailure(): void {
+  focusFailureRequest.value += 1
+}
 
 const taskId = computed(() => String(route.params.taskId ?? ''))
 const routeRunId = computed(() =>
@@ -274,9 +340,15 @@ watch(
     </EmptyState>
 
     <template v-else-if="store.task">
-      <div class="grid gap-4 xl:grid-cols-[minmax(0,35fr)_minmax(0,65fr)]">
-        <div data-detail-left class="space-y-4 xl:sticky xl:top-20 xl:self-start">
-          <Card>
+      <div
+        data-detail-layout
+        class="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,35fr)_minmax(0,65fr)]"
+      >
+        <div
+          data-detail-left
+          class="contents xl:sticky xl:top-20 xl:block xl:space-y-4 xl:self-start"
+        >
+          <Card class="order-1 min-w-0" data-task-info>
             <CardHeader
               class="flex flex-row items-start justify-between gap-3 space-y-0 border-b bg-muted/30"
             >
@@ -339,12 +411,13 @@ watch(
 
           <TaskApprovalCard
             v-if="store.waitingApproval && store.task"
+            class="order-1 min-w-0"
             :task-id="store.task.id"
             :approval-id="stream.pendingApprovalId"
             @decided="onApprovalDecided"
           />
 
-          <Card>
+          <Card class="order-9 min-w-0">
             <CardHeader class="border-b bg-muted/30">
               <CardTitle class="flex items-center gap-2 text-sm">
                 <FolderOpen class="h-4 w-4 text-muted-foreground" aria-hidden="true" />
@@ -355,12 +428,13 @@ watch(
               <p
                 class="rounded-lg border border-dashed px-3 py-3 text-[11px] leading-relaxed text-muted-foreground"
               >
-                暂未开放：当前后端没有附件查询或上传 API，本批次不展示任何虚构文件。
+                暂未开放：当前后端没有附件查询或上传 API，不展示任何虚构文件。
               </p>
             </CardContent>
           </Card>
 
           <RunHistory
+            class="order-8 min-w-0"
             :runs="store.runs"
             :selected-run-id="store.selectedRunId"
             :total="store.runsTotal"
@@ -372,10 +446,48 @@ watch(
           />
         </div>
 
-        <div class="space-y-4">
+        <div class="contents xl:block xl:space-y-4">
+          <div
+            v-if="failureInfo"
+            data-failure-summary
+            class="order-1 min-w-0 flex items-start gap-2.5 rounded-xl border border-destructive/25 bg-destructive/5 px-3 py-3"
+          >
+            <CircleAlert class="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <p class="text-xs font-semibold text-destructive">任务执行失败</p>
+              <template v-if="failureInfo.message">
+                <p v-if="failureInfo.source" class="text-[10px] text-muted-foreground">
+                  {{ failureInfo.source }}
+                </p>
+                <p
+                  v-if="!failureInfo.long"
+                  class="whitespace-pre-wrap break-words text-[11px] leading-relaxed text-destructive"
+                  data-failure-message
+                >
+                  {{ failureInfo.message }}
+                </p>
+                <details v-else class="text-[11px] text-destructive" data-failure-message>
+                  <summary class="cursor-pointer list-none">
+                    <span class="line-clamp-2">{{ failureInfo.message }}</span>
+                    <span class="mt-1 inline-block text-[10px] font-medium text-primary">
+                      展开完整失败原因
+                    </span>
+                  </summary>
+                  <pre
+                    class="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border border-destructive/20 bg-background/70 p-2 font-mono text-[10px] leading-relaxed"
+                    >{{ failureInfo.message }}</pre>
+                </details>
+                <Button variant="outline" size="sm" @click="locateFailure"> 定位到执行步骤 </Button>
+              </template>
+              <p v-else class="text-[11px] leading-relaxed text-muted-foreground">
+                后端未返回可确认的失败原因；以下执行步骤与工具结果来自权威持久化记录，请据此判断。
+              </p>
+            </div>
+          </div>
+
           <div
             v-if="store.taskError"
-            class="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+            class="order-0 min-w-0 flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
             role="status"
           >
             <CircleAlert class="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -383,6 +495,7 @@ watch(
           </div>
 
           <RealtimeStatus
+            class="order-3 min-w-0"
             :status="displayedRealtimeStatus"
             :error-message="stream.errorMessage"
             :retry-attempt="stream.retryAttempt"
@@ -396,15 +509,20 @@ watch(
 
           <p
             v-if="store.lastUpdated"
-            class="text-right text-[10px] text-muted-foreground"
+            class="order-3 min-w-0 text-right text-[10px] text-muted-foreground"
             data-last-updated
           >
             {{ lastSyncedText }}
           </p>
 
-          <RealtimeEvents v-if="stream.recentEvents.length > 0" :events="stream.recentEvents" />
+          <RealtimeEvents
+            v-if="stream.recentEvents.length > 0"
+            class="order-3 min-w-0"
+            :events="stream.recentEvents"
+          />
 
           <RunSummary
+            class="order-4 min-w-0"
             :run="store.run"
             :loading="store.runLoading"
             :error="store.runError"
@@ -412,24 +530,29 @@ watch(
           />
 
           <TokenUsageCard
+            class="order-5 min-w-0"
             :usage="store.run?.token_usage ?? null"
             :run-number="store.run?.run_number ?? null"
           />
 
-          <FinalAnswerCard :task="store.task" />
+          <FinalAnswerCard class="order-2 min-w-0" :task="store.task" />
 
           <ExecutionTimeline
+            class="order-6 min-w-0"
             :steps="store.steps"
             :total="store.stepsTotal"
             :run="store.run"
             :loading="store.stepsLoading"
             :error="store.stepsError"
             :has-more="store.stepsHasMore"
+            :focus-step-id="failureInfo?.stepId ?? null"
+            :focus-request="focusFailureRequest"
             @retry="onRefresh"
             @load-more="store.loadMoreSteps"
           />
 
           <ToolCallsPanel
+            class="order-7 min-w-0"
             :calls="store.toolCalls"
             :results="store.toolResults"
             :calls-total="store.callsTotal"

@@ -28,7 +28,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     to: '/agents',
     icon: Bot,
     available: false,
-    hint: '即将开放',
+    hint: '尚未开放',
   },
   {
     name: 'approvals',
@@ -43,7 +43,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     to: '/knowledge',
     icon: BookOpen,
     available: false,
-    hint: '即将开放',
+    hint: '尚未开放',
   },
   {
     name: 'logs',

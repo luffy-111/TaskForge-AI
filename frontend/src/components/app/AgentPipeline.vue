@@ -101,7 +101,7 @@ const banner = computed<ExecutionBanner | null>(() => {
       return {
         icon: XCircle,
         title: '执行失败',
-        description: '任务未成功完成；具体失败原因不在本批次详情中展示。',
+        description: '任务未成功完成；可在任务详情查看已持久化的失败原因与执行步骤。',
         toneClass:
           'border-destructive/25 bg-destructive/5 text-destructive dark:border-rose-400/25 dark:text-rose-300',
       }

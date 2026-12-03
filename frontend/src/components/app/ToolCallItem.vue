@@ -89,12 +89,7 @@ const pendingText = computed(() => {
         <span>重试次数 {{ call.retry_count }}</span>
       </div>
 
-      <JsonViewer
-        :value="call.input"
-        label="输入"
-        empty-text="后端未公开可展示的输入字段。"
-        :default-open="true"
-      />
+      <JsonViewer :value="call.input" label="输入" empty-text="后端未公开可展示的输入字段。" />
 
       <div
         v-if="results.length === 0"
@@ -137,7 +132,6 @@ const pendingText = computed(() => {
               :value="result.output"
               label="输出"
               empty-text="后端未公开可展示的输出字段。"
-              :default-open="true"
             />
           </div>
         </li>

@@ -48,7 +48,7 @@ const grouped = computed(() => groupToolResults(props.calls, props.results))
 </script>
 
 <template>
-  <Card>
+  <Card data-tool-calls-panel>
     <CardHeader
       class="flex flex-row items-start justify-between gap-3 space-y-0 border-b bg-muted/30"
     >
@@ -59,9 +59,9 @@ const grouped = computed(() => groupToolResults(props.calls, props.results))
         </CardTitle>
         <p
           class="text-xs text-muted-foreground"
-          title="输入与输出为后端白名单投影；按 tool_call_id + attempt_number 精确关联。"
+          title="输入与输出默认折叠；展开可查看完整 JSON。数据为后端白名单投影，按 tool_call_id + attempt_number 精确关联。"
         >
-          查看工具使用的参数和实际返回结果。
+          输入与输出默认折叠，展开后可查看完整 JSON；调用参数与结果为后端白名单投影。
         </p>
       </div>
       <Badge variant="outline">{{ callsTotal }} 次调用</Badge>

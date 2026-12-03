@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import {
   CheckCircle2,
   Circle,
@@ -27,8 +27,10 @@ const props = withDefaults(
     loading?: boolean
     error?: string | null
     hasMore?: boolean
+    focusStepId?: string | null
+    focusRequest?: number
   }>(),
-  { loading: false, error: null, hasMore: false },
+  { loading: false, error: null, hasMore: false, focusStepId: null, focusRequest: 0 },
 )
 
 const emit = defineEmits<{
@@ -69,20 +71,59 @@ const grouped = computed(() => {
 })
 
 const expanded = ref<Set<number>>(new Set())
+const initializedRunId = ref<string | null>(null)
 
 function latestVersion(): number | null {
   return grouped.value[0]?.version ?? null
 }
 
+/**
+ * 每个 Run 首次加载时展开最新计划，并展开包含运行中步骤的计划。
+ * 之后步骤增量更新不再改动展开状态，避免用户主动收起或滚动后被反复重置。
+ */
 watch(
-  () => grouped.value.map((group) => group.version).join(','),
+  [() => props.run?.id ?? '', () => grouped.value.map((group) => group.version).join(',')],
   () => {
-    const latest = latestVersion()
-    if (latest !== null && expanded.value.size === 0) {
-      expanded.value = new Set([latest])
+    if (grouped.value.length === 0) {
+      return
     }
+    const runKey = props.run?.id ?? ''
+    if (initializedRunId.value === runKey) {
+      return
+    }
+    initializedRunId.value = runKey
+    const next = new Set<number>()
+    const latest = latestVersion()
+    if (latest !== null) {
+      next.add(latest)
+    }
+    const runningPlan = props.steps.find((step) => step.status === 'running')?.plan_version
+    if (runningPlan !== undefined) {
+      next.add(runningPlan)
+    }
+    expanded.value = next
   },
   { immediate: true },
+)
+
+/** 仅在用户显式点击“定位到执行步骤”时展开并滚动，不随状态更新抢占焦点。 */
+watch(
+  () => props.focusRequest,
+  async (value, previous) => {
+    if (!value || value === previous || !props.focusStepId) {
+      return
+    }
+    const step = props.steps.find((item) => item.id === props.focusStepId)
+    if (step) {
+      const next = new Set(expanded.value)
+      next.add(step.plan_version)
+      expanded.value = next
+      await nextTick()
+    }
+    const target = document.querySelector(`[data-step-id="${props.focusStepId}"]`)
+    const fallback = document.querySelector('[data-execution-steps]')
+    ;(target ?? fallback)?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  },
 )
 
 function toggleVersion(version: number): void {
@@ -139,10 +180,20 @@ function iconClass(status: StepStatus): string {
 function duration(step: ExecutionStep): string {
   return durationBetween(step.started_at, step.completed_at)
 }
+
+function rowClass(step: ExecutionStep): string {
+  if (step.status === 'running') {
+    return 'bg-info/5 dark:bg-info/10'
+  }
+  if (step.status === 'failed') {
+    return 'bg-destructive/5 dark:bg-destructive/10'
+  }
+  return ''
+}
 </script>
 
 <template>
-  <Card>
+  <Card data-execution-steps id="execution-steps">
     <CardHeader
       class="flex flex-row items-start justify-between gap-3 space-y-0 border-b bg-muted/30"
     >
@@ -232,7 +283,7 @@ function duration(step: ExecutionStep): string {
             <li
               v-for="step in group.steps"
               :key="step.id"
-              class="relative flex gap-3 px-3 py-3"
+              :class="['relative flex gap-3 px-3 py-3', rowClass(step)]"
               :data-step-id="step.id"
               :data-step-status="step.status"
             >

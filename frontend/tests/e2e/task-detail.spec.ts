@@ -107,8 +107,12 @@ test('opens task detail from the dashboard and shows real run evidence', async (
     '150',
   )
   await expect(page.locator('[data-final-answer="present"]')).toContainText('5187')
-  await expect(page.locator('[data-tool-call-id]').first()).toContainText('calculator')
-  await expect(page.locator('[data-tool-call-id]').first()).toContainText('5187')
+  const toolCard = page.locator('[data-tool-call-id]').first()
+  await expect(toolCard).toContainText('calculator')
+  // Tool input/output are collapsed by default; the full JSON appears on demand.
+  await expect(toolCard.locator('[data-json-body]')).toHaveCount(0)
+  await toolCard.locator('[data-json-toggle]', { hasText: '输出' }).last().click()
+  await expect(toolCard).toContainText('5187')
 })
 
 test('opens task detail from the task list', async ({ page, request }) => {
@@ -175,6 +179,8 @@ test('shows multiple plan versions and every tool attempt', async ({ page, reque
   await expect(retried).toContainText('第 1 次尝试')
   await expect(retried).toContainText('第 2 次尝试')
   await expect(retried).toContainText('第 1 次尝试超时')
+  await expect(retried.locator('[data-json-body]')).toHaveCount(0)
+  await retried.locator('[data-json-toggle]', { hasText: '输出' }).last().click()
   await expect(retried).toContainText('5187')
 })
 

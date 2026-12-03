@@ -1,9 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { Check, CheckCircle2, ChevronDown, Copy, XCircle } from 'lucide-vue-next'
-import { toast } from 'vue-sonner'
+import { computed } from 'vue'
+import { CheckCircle2, ChevronDown, XCircle } from 'lucide-vue-next'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
 import StatusBadge from '@/components/app/StatusBadge.vue'
 import JsonViewer from '@/components/app/JsonViewer.vue'
 import {
@@ -19,8 +17,6 @@ const props = defineProps<{
   answer: StructuredFinalAnswer
   raw: string
 }>()
-
-const copied = ref(false)
 
 const summary = computed(() => props.answer.verification.summary)
 const answerBasis = computed(() => props.answer.verification.answerBasis)
@@ -62,19 +58,6 @@ function stepEntries(step: StructuredStep): [string, string][] {
 
 function resultEntries(result: StructuredToolResult): [string, string][] {
   return primitiveEntries(result.data) ?? []
-}
-
-async function copyRaw(): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(props.raw)
-    copied.value = true
-    toast.success('已复制原始完整回答。')
-    window.setTimeout(() => {
-      copied.value = false
-    }, 1500)
-  } catch {
-    toast.error('复制失败，请手动选择文本复制。')
-  }
 }
 </script>
 
@@ -258,14 +241,7 @@ async function copyRaw(): Promise<void> {
           aria-hidden="true"
         />
       </summary>
-      <div class="mt-2 space-y-2">
-        <div class="flex justify-end">
-          <Button variant="ghost" size="sm" @click="copyRaw">
-            <Check v-if="copied" class="h-3.5 w-3.5 text-success" aria-hidden="true" />
-            <Copy v-else class="h-3.5 w-3.5" aria-hidden="true" />
-            {{ copied ? '已复制' : '复制原始完整回答' }}
-          </Button>
-        </div>
+      <div class="mt-2">
         <pre
           class="max-h-96 overflow-auto rounded-lg border bg-muted/30 p-3 font-mono text-[10px] leading-relaxed"
           data-final-answer-json

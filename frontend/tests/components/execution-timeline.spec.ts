@@ -84,6 +84,58 @@ describe('ExecutionTimeline', () => {
     expect(wrapper.text()).toContain('不等同于执行失败')
   })
 
+  it('highlights a running step and expands the plan that contains it', () => {
+    const wrapper = mountTimeline([
+      step('done', { plan_version: 2 }),
+      step('running', { plan_version: 1, status: 'running', completed_at: null }),
+    ])
+    expect(wrapper.find('[data-step-id="running"]').classes()).toContain('bg-info/5')
+    expect(wrapper.find('[data-plan-version="1"] [data-step-id="running"]').exists()).toBe(true)
+  })
+
+  it('keeps a user-collapsed plan collapsed when new steps arrive', async () => {
+    const wrapper = mountTimeline([
+      step('new', { plan_version: 2 }),
+      step('old', { plan_version: 1 }),
+    ])
+    await wrapper.find('[data-plan-version="2"] button').trigger('click')
+    expect(wrapper.find('[data-step-id="new"]').exists()).toBe(false)
+
+    await wrapper.setProps({
+      steps: [
+        step('new', { plan_version: 2 }),
+        step('new-2', { plan_version: 2, step_index: 1 }),
+        step('old', { plan_version: 1 }),
+      ],
+    })
+    expect(wrapper.find('[data-step-id="new"]').exists()).toBe(false)
+    expect(wrapper.find('[data-plan-version="2"]').text()).toContain('展开')
+  })
+
+  it('expands and locates a historical step only on explicit request', async () => {
+    const wrapper = mount(ExecutionTimeline, {
+      props: {
+        steps: [
+          step('failed', {
+            plan_version: 1,
+            status: 'failed',
+            error_message: '工具执行超时',
+          }),
+          step('latest', { plan_version: 2 }),
+        ],
+        total: 2,
+        run,
+        focusStepId: 'failed',
+        focusRequest: 0,
+      },
+    })
+    expect(wrapper.find('[data-plan-version="1"] [data-step-id="failed"]').exists()).toBe(false)
+
+    await wrapper.setProps({ focusRequest: 1 })
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-plan-version="1"] [data-step-id="failed"]').exists()).toBe(true)
+  })
+
   it('shows a retryable error instead of an empty state', () => {
     const wrapper = mount(ExecutionTimeline, {
       props: { steps: [], total: 0, run, error: '执行步骤加载失败：服务内部错误' },
