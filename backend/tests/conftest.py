@@ -44,6 +44,20 @@ CHECKPOINT_DATA_TABLES = "checkpoints, checkpoint_blobs, checkpoint_writes"
 
 TEST_SECRET = "test-secret-key-0123456789abcdef0123456789abcdef"
 
+# Test isolation: importing app.main builds a default app from get_settings(),
+# which otherwise reads the developer's local .env. Pin the security-sensitive
+# values before any test module imports app.main so no real secret/environment
+# can influence the isolated test process.
+os.environ["ENVIRONMENT"] = "test"
+os.environ["JWT_SECRET_KEY"] = TEST_SECRET
+os.environ["TASKFORGE_QWEN_ENABLED"] = "false"
+os.environ["TASKFORGE_QWEN_API_KEY"] = ""
+
+# Make the whole test process independent of developer .env files. Tests that
+# verify file loading still pass an explicit ``_env_file=`` path, which takes
+# precedence over this class configuration.
+Settings.model_config["env_file"] = None
+
 
 @pytest.fixture(scope="session")
 def pg_uri() -> Iterator[str]:

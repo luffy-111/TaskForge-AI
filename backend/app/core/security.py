@@ -50,7 +50,14 @@ def create_access_token(settings: Settings, user_id: uuid.UUID, token_version: i
         "type": ACCESS_TOKEN_TYPE,
         "tv": token_version,
     }
-    return cast(str, jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm))
+    return cast(
+        str,
+        jwt.encode(
+            payload,
+            settings.jwt_secret_key.get_secret_value(),
+            algorithm=settings.jwt_algorithm,
+        ),
+    )
 
 
 def decode_access_token(settings: Settings, token: str) -> dict[str, Any]:
@@ -60,7 +67,9 @@ def decode_access_token(settings: Settings, token: str) -> dict[str, Any]:
     """
     try:
         payload: dict[str, Any] = jwt.decode(
-            token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
+            token,
+            settings.jwt_secret_key.get_secret_value(),
+            algorithms=[settings.jwt_algorithm],
         )
     except JWTError as exc:
         # python-jose raises ExpiredSignatureError (subclass of JWTError) for exp.

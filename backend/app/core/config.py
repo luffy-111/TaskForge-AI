@@ -2,13 +2,101 @@
 
 from __future__ import annotations
 
+import ipaddress
+from collections.abc import Mapping
 from functools import lru_cache
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import parse_qsl, unquote, urlparse, urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import make_url
+from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import ArgumentError
 
 _DEFAULT_SECRET = "change-me-please-use-a-long-random-secret"
+_DEFAULT_DATABASE_USER = "taskforge"
+_DEFAULT_DATABASE_PASSWORD = "taskforge"
+_MIN_SECRET_BYTES = 32
+_MIN_SECRET_DISTINCT_CHARS = 4
+_ALLOWED_ENVIRONMENTS = frozenset({"development", "test", "production"})
+_ENVIRONMENT_ALIASES = {
+    "dev": "development",
+    "development": "development",
+    "test": "test",
+    "prod": "production",
+    "production": "production",
+}
+_ALLOWED_JWT_ALGORITHMS = frozenset({"HS256", "HS384", "HS512"})
+_PLACEHOLDER_SECRETS = frozenset(
+    {
+        "change-me",
+        "changeme",
+        "change_me",
+        "default",
+        "example",
+        "password",
+        "placeholder",
+        "replace-me",
+        "replace_me",
+        "secret",
+        "test-secret-key",
+        "your-secret-key",
+        "your_secret_key",
+    }
+)
+_PLACEHOLDER_DATABASE_PASSWORDS = frozenset(
+    {
+        "change-me",
+        "changeme",
+        "change_me",
+        "default",
+        "example",
+        "password",
+        "postgres",
+        "replace-me",
+        "replace_me",
+        "secret",
+        "taskforge",
+    }
+)
+# URL query parameters that can override the effective PostgreSQL identity or
+# connection target. TLS/timeout parameters remain allowed. Names are compared
+# after percent-decoding and case folding.
+_DATABASE_QUERY_OVERRIDE_KEYS = frozenset(
+    {
+        "database",
+        "dbname",
+        "dsn",
+        "host",
+        "hostaddr",
+        "passfile",
+        "password",
+        "port",
+        "service",
+        "user",
+        "username",
+    }
+)
+
+
+class SecurityConfigurationError(RuntimeError):
+    """Raised when runtime security configuration is unsafe.
+
+    Messages deliberately describe the rule, never the offending value, so a
+    secret or database password cannot leak through logs or tracebacks.
+    """
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in _PLACEHOLDER_SECRETS:
+        return True
+    return any(
+        marker in normalized
+        for marker in ("change-me", "changeme", "replace-with", "replace-me", "your-secret")
+    )
 
 
 class Settings(BaseSettings):
@@ -26,12 +114,23 @@ class Settings(BaseSettings):
     app_name: str = "TaskForge AI"
     debug: bool = False
     log_level: str = "INFO"
+    # Default kept for construction compatibility, but validate_security()
+    # requires an explicitly supplied ENVIRONMENT before the app may start.
     environment: str = "development"
     host: str = "0.0.0.0"
     port: int = 8000
 
     # PostgreSQL
-    database_url: str = "postgresql+asyncpg://taskforge:taskforge@localhost:5432/taskforge"
+    # Stored as SecretStr so repr/str/serialization cannot expose the password.
+    # The ``database_url`` property below preserves the existing call sites
+    # (Database, Alembic, checkpoint, verification scripts) without duplicating
+    # secret access throughout the codebase.
+    database_url_secret: SecretStr = Field(
+        default=SecretStr("postgresql+asyncpg://taskforge:taskforge@localhost:5432/taskforge"),
+        validation_alias=AliasChoices("DATABASE_URL", "database_url"),
+        repr=False,
+        exclude=True,
+    )
     database_pool_size: int = 20
     database_max_overflow: int = 10
     database_echo: bool = False
@@ -45,7 +144,9 @@ class Settings(BaseSettings):
     redis_password: str = Field(default="", validation_alias="TASKFORGE_REDIS_PASSWORD")
 
     # JWT
-    jwt_secret_key: str = _DEFAULT_SECRET
+    # Empty by default: there is no usable public default. validate_security()
+    # rejects empty, default, placeholder and weak values.
+    jwt_secret_key: SecretStr = SecretStr("")
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
@@ -289,25 +390,311 @@ class Settings(BaseSettings):
             raise ValueError("sse_send_timeout_seconds must be <= sse_max_connection_seconds")
         return self
 
+    @field_validator("database_url_secret", mode="before")
+    @classmethod
+    def _coerce_database_url_secret(cls, value: object) -> object:
+        # SQLAlchemy URL.__str__ hides passwords by default; preserve the real
+        # connection string when callers pass a URL object explicitly.
+        if isinstance(value, URL):
+            return value.render_as_string(hide_password=False)
+        return value
+
+    @property
+    def database_url(self) -> str:
+        """Return the connection URL only for explicitly connection-bound code.
+
+        Settings repr/str/model_dump intentionally exclude this value; callers
+        that need a real URL (Database, Alembic, checkpoint, verification
+        scripts) continue to use this compatibility accessor.
+        """
+        return self.database_url_secret.get_secret_value()
+
+    @database_url.setter
+    def database_url(self, value: str) -> None:
+        # Preserve model_copy(update={"database_url": ...}) compatibility used by
+        # verification scripts without exposing the value in serialization.
+        self.database_url_secret = SecretStr(
+            value.render_as_string(hide_password=False) if isinstance(value, URL) else str(value)
+        )
+
+    def model_copy(
+        self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+    ) -> Settings:
+        """Keep legacy ``model_copy(update={"database_url": ...})`` working.
+
+        The secret field is named ``database_url_secret`` so Settings repr and
+        serialization never include it; scripts and tests historically used the
+        public ``database_url`` name in model_copy updates.
+        """
+        if update is not None and "database_url" in update:
+            normalized = dict(update)
+            value = normalized.pop("database_url")
+            if isinstance(value, URL):
+                value = value.render_as_string(hide_password=False)
+            normalized["database_url_secret"] = (
+                value if isinstance(value, SecretStr) else SecretStr(str(value))
+            )
+            update = normalized
+        return super().model_copy(update=update, deep=deep)
+
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
-    @field_validator("jwt_secret_key")
+    @property
+    def environment_explicit(self) -> bool:
+        """Whether ENVIRONMENT was supplied by the operator, not defaulted."""
+        return "environment" in self.model_fields_set
+
+    @field_validator("environment", mode="before")
     @classmethod
-    def _reject_default_secret_outside_dev(cls, value: str) -> str:
-        if value == _DEFAULT_SECRET and False:
-            # Placeholder for a future hard environment check; keeps import side-effect free.
-            raise ValueError("JWT_SECRET_KEY must be set")
-        return value
+    def _normalise_environment(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise SecurityConfigurationError(
+                "ENVIRONMENT must be explicitly set to development, test, or production"
+            )
+        normalized = _ENVIRONMENT_ALIASES.get(value.strip().lower())
+        if normalized is None:
+            raise SecurityConfigurationError(
+                "ENVIRONMENT must be one of: development, test, production"
+            )
+        return normalized
+
+    @field_validator("jwt_algorithm", mode="before")
+    @classmethod
+    def _normalise_jwt_algorithm(cls, value: object) -> str:
+        if not isinstance(value, str) or not value.strip():
+            raise SecurityConfigurationError("JWT_ALGORITHM must be an HMAC algorithm")
+        normalized = value.strip().upper()
+        if normalized not in _ALLOWED_JWT_ALGORITHMS:
+            raise SecurityConfigurationError("JWT_ALGORITHM must be one of: HS256, HS384, HS512")
+        return normalized
+
+    def validate_security(self) -> None:
+        """Fail closed unless the runtime security configuration is safe.
+
+        This is the single validation entry point used by application startup.
+        It is intentionally explicit (not a constructor side effect) so settings
+        can still be constructed for isolated unit tests that do not run the
+        application, while every real startup path must call it before serving.
+        """
+        if not self.environment_explicit:
+            raise SecurityConfigurationError(
+                "ENVIRONMENT must be explicitly configured before the application starts"
+            )
+        if self.environment not in _ALLOWED_ENVIRONMENTS:
+            raise SecurityConfigurationError(
+                "ENVIRONMENT must be one of: development, test, production"
+            )
+        self._validate_jwt_secret()
+        self._validate_cors_origins()
+        if self.environment == "production":
+            if self.debug:
+                raise SecurityConfigurationError("DEBUG must be false in production")
+            self._validate_production_database_credentials()
 
     def validate_for_production(self) -> None:
-        """Fail closed if production runs with an unsafe configuration."""
-        if self.environment in {"production", "prod"}:
-            if self.jwt_secret_key == _DEFAULT_SECRET or len(self.jwt_secret_key) < 32:
-                raise RuntimeError("JWT_SECRET_KEY must be a strong secret in production")
-            if self.database_url.startswith("postgresql+asyncpg://taskforge:taskforge@"):
-                raise RuntimeError("DATABASE_URL uses default credentials in production")
+        """Backward-compatible alias for validate_security()."""
+        self.validate_security()
+
+    def _validate_jwt_secret(self) -> None:
+        if self.jwt_algorithm not in _ALLOWED_JWT_ALGORITHMS:
+            raise SecurityConfigurationError("JWT_ALGORITHM must be one of: HS256, HS384, HS512")
+        secret = self.jwt_secret_key.get_secret_value()
+        if not secret or not secret.strip():
+            raise SecurityConfigurationError("JWT_SECRET_KEY must be explicitly configured")
+        if secret == _DEFAULT_SECRET or _looks_like_placeholder(secret):
+            raise SecurityConfigurationError(
+                "JWT_SECRET_KEY must not use a public default or placeholder value"
+            )
+        if len(secret.encode("utf-8")) < _MIN_SECRET_BYTES:
+            raise SecurityConfigurationError(
+                "JWT_SECRET_KEY must be at least 32 bytes when UTF-8 encoded"
+            )
+        if len(set(secret)) < _MIN_SECRET_DISTINCT_CHARS:
+            raise SecurityConfigurationError("JWT_SECRET_KEY is too weak (insufficient diversity)")
+
+    def _validate_cors_origins(self) -> None:
+        for origin in self.cors_origins_list:
+            self._validate_cors_origin(origin)
+
+    def _validate_cors_origin(self, origin: str) -> None:
+        if origin.lower() == "null" or "*" in origin:
+            raise SecurityConfigurationError("CORS_ORIGINS must not use wildcard or null origins")
+        if any(character.isspace() for character in origin):
+            raise SecurityConfigurationError("CORS_ORIGINS entries must not contain whitespace")
+        try:
+            parsed = urlsplit(origin)
+            _ = parsed.port  # validates the port and raises ValueError when malformed
+        except ValueError:
+            raise SecurityConfigurationError("CORS_ORIGINS contains a malformed origin") from None
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+            raise SecurityConfigurationError(
+                "CORS_ORIGINS entries must be absolute http(s) origins"
+            )
+        if parsed.username is not None or parsed.password is not None:
+            raise SecurityConfigurationError("CORS_ORIGINS entries must not embed credentials")
+        if parsed.path or parsed.query or parsed.fragment:
+            raise SecurityConfigurationError(
+                "CORS_ORIGINS entries must not include a path, query, or fragment"
+            )
+        host = parsed.hostname.lower()
+        if self.environment == "production":
+            if parsed.scheme != "https":
+                raise SecurityConfigurationError("Production CORS_ORIGINS entries must use https")
+            if self._is_unsafe_cors_host(host):
+                raise SecurityConfigurationError(
+                    "Production CORS_ORIGINS must not use localhost, loopback, "
+                    "or unspecified origins"
+                )
+
+    @staticmethod
+    def _is_unsafe_cors_host(host: str) -> bool:
+        # DNS names may legally end with a dot (absolute FQDN). Normalise it
+        # for the special-host check instead of rejecting all trailing dots.
+        normalized = host.strip().lower().rstrip(".")
+        if normalized == "localhost" or normalized.endswith(".localhost"):
+            return True
+        try:
+            address = ipaddress.ip_address(normalized)
+        except ValueError:
+            return False
+        if address.is_loopback or address.is_unspecified:
+            return True
+        if isinstance(address, ipaddress.IPv6Address):
+            mapped = address.ipv4_mapped
+            if mapped is not None and (mapped.is_loopback or mapped.is_unspecified):
+                return True
+        return False
+
+    def _validate_production_database_credentials(self) -> None:
+        raw_url = self.database_url
+        # SQLAlchemy treats a '?' after a literal '#' as a query while urlsplit
+        # treats it as a fragment. Database URLs have no valid fragment, so
+        # reject the ambiguity instead of attempting to rewrite the value.
+        if "#" in raw_url:
+            raise SecurityConfigurationError(
+                "DATABASE_URL must not contain a fragment in production"
+            )
+
+        try:
+            url = make_url(raw_url)
+        except (ArgumentError, TypeError, ValueError):
+            raise SecurityConfigurationError("DATABASE_URL is not a valid PostgreSQL URL") from None
+        if url.drivername not in {"postgresql+asyncpg", "postgresql", "postgres"} or not url.host:
+            raise SecurityConfigurationError(
+                "DATABASE_URL must be an absolute PostgreSQL URL in production"
+            )
+
+        sensitive_query_keys: set[str] = set()
+        seen_query_keys: set[str] = set()
+
+        def _normalise_query_key(raw_key: object) -> str:
+            key = unquote(str(raw_key)).strip().lower()
+            if (
+                not key
+                or "%" in key
+                or any(ord(character) < 0x20 or ord(character) == 0x7F for character in key)
+            ):
+                raise SecurityConfigurationError("DATABASE_URL contains an invalid query parameter")
+            return key
+
+        # SQLAlchemy is authoritative for the final Query mapping. Values can
+        # be a list when a key is repeated.
+        for raw_key, value in url.query.items():
+            key = _normalise_query_key(raw_key)
+            if key in seen_query_keys:
+                raise SecurityConfigurationError(
+                    "DATABASE_URL must not repeat credential or connection-target query parameters"
+                )
+            seen_query_keys.add(key)
+            if isinstance(value, tuple | list):
+                raise SecurityConfigurationError(
+                    "DATABASE_URL must not repeat credential or connection-target query parameters"
+                )
+            if not isinstance(value, str):
+                raise SecurityConfigurationError("DATABASE_URL contains an invalid query parameter")
+            if key in _DATABASE_QUERY_OVERRIDE_KEYS:
+                sensitive_query_keys.add(key)
+                if not value.strip():
+                    raise SecurityConfigurationError(
+                        "DATABASE_URL must not use empty credential or "
+                        "connection-target query parameters"
+                    )
+
+        # SQLAlchemy drops blank query values while parsing. Re-scan the raw
+        # query (now known to contain no literal '#') so an empty credential or
+        # target override cannot hide behind that normalization.
+        try:
+            raw_query = urlsplit(raw_url).query
+        except ValueError:
+            raise SecurityConfigurationError("DATABASE_URL is not a valid PostgreSQL URL") from None
+        raw_seen_keys: set[str] = set()
+        for raw_key, raw_value in parse_qsl(raw_query, keep_blank_values=True):
+            key = _normalise_query_key(raw_key)
+            if key in raw_seen_keys:
+                raise SecurityConfigurationError(
+                    "DATABASE_URL must not repeat credential or connection-target query parameters"
+                )
+            raw_seen_keys.add(key)
+            if key in _DATABASE_QUERY_OVERRIDE_KEYS:
+                sensitive_query_keys.add(key)
+                if not raw_value.strip():
+                    raise SecurityConfigurationError(
+                        "DATABASE_URL must not use empty credential or "
+                        "connection-target query parameters"
+                    )
+
+        # Validation must cover the credentials SQLAlchemy/asyncpg will actually
+        # use, not only the URL userinfo.
+        try:
+            _args, connect_args = PGDialect_asyncpg().create_connect_args(url)  # type: ignore[no-untyped-call]
+        except (ArgumentError, TypeError, ValueError):
+            raise SecurityConfigurationError("DATABASE_URL is not a valid PostgreSQL URL") from None
+        effective_user = connect_args.get("user")
+        effective_password = connect_args.get("password")
+        if not isinstance(effective_user, str) or isinstance(effective_password, tuple | list):
+            raise SecurityConfigurationError(
+                "DATABASE_URL must resolve to exactly one database username and password"
+            )
+        if effective_password is None:
+            # an explicitly empty URL password is omitted by the dialect
+            effective_password = ""
+        if not isinstance(effective_password, str):
+            raise SecurityConfigurationError(
+                "DATABASE_URL must resolve to exactly one database username and password"
+            )
+        self._validate_production_database_identity(effective_user, effective_password)
+
+        if sensitive_query_keys:
+            raise SecurityConfigurationError(
+                "DATABASE_URL must not override credentials or connection target "
+                "via query parameters"
+            )
+
+    @staticmethod
+    def _validate_production_database_identity(username: str, password: str) -> None:
+        if not username.strip():
+            raise SecurityConfigurationError(
+                "DATABASE_URL must include a database username in production"
+            )
+        if username.strip().lower() == _DEFAULT_DATABASE_USER:
+            raise SecurityConfigurationError(
+                "DATABASE_URL must not use the public default username in production"
+            )
+        if not password:
+            raise SecurityConfigurationError(
+                "DATABASE_URL must use a non-empty password in production"
+            )
+        normalized_password = password.strip().lower()
+        if (
+            normalized_password == _DEFAULT_DATABASE_PASSWORD
+            or normalized_password in _PLACEHOLDER_DATABASE_PASSWORDS
+            or _looks_like_placeholder(password)
+        ):
+            raise SecurityConfigurationError(
+                "DATABASE_URL must not use a default or placeholder password in production"
+            )
 
 
 @lru_cache(maxsize=1)

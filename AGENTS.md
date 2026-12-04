@@ -403,4 +403,45 @@ git log --oneline -5
   `test_approval_tool` + FakeProvider。若需要真实 Qwen 审批，优先在隔离装配中替换
   Provider（测试装配变更）；若要新增生产审批工具，属于后端生产代码变更，必须单独批准。
 - 独立未关闭安全事件：历史 Qwen API Key 会话暴露事件继续未关闭，不得宣称已轮换或已关闭。
+- Phase 03-A 安全配置 Fail-Closed（2026-12-04，工作区未提交）：修复 JWT 默认密钥校验
+  失效；`ENVIRONMENT` 必须显式配置（development/test/production，`prod` 归一化为
+  production）；JWT Secret 改为 `SecretStr` 并拒绝空值、仓库默认值、占位符、少于 32
+  UTF-8 字节或字符多样性不足的值；production 拒绝默认数据库用户名、默认/占位/空密码，
+  CORS 仅允许显式 HTTPS 且禁止 localhost/loopback/unspecified、通配符、凭据、路径、
+  查询与片段；lifespan 在打开任何数据库/Redis/Checkpoint 资源前调用
+  `validate_security()`。报告见 `docs/PHASE_03_A_CONFIG_HARDENING_REPORT.md`。
+- Phase 03-A-R1 独立复核问题修复（2026-12-04，工作区未提交）：修复生产数据库凭据
+  Query 覆盖绕过——校验改用 SQLAlchemy/asyncpg 最终连接参数，并拒绝
+  `user`/`username`/`password`/`passfile`/`host`/`hostaddr`/`port`/`database`/
+  `dbname`/`dsn`/`service` Query 覆盖（含编码键名、大小写、空值与重复参数）；CORS
+  主机校验增加尾点规范化、IPv4/IPv6 loopback、unspecified 与 IPv4-mapped IPv6；
+  测试进程通过 `Settings.model_config["env_file"] = None` 隔离本地 `.env`，显式
+  `_env_file=` 仍可用。门禁：专项 **80 + 7 passed**、后端全量 **878 passed**
+  （624.47s）、Ruff 232 files、mypy 123、lock 102、`git diff --check` 通过。
+  原始 03-A 与 R1 状态均为 **未 CLOSED**，当前
+  **REPAIR_COMPLETE — READY_FOR_INDEPENDENT_REVIEW**，等待用户验收与独立归档。
+  现有本地 `.env` 若仍使用默认 JWT Secret 或省略 `ENVIRONMENT`，启动将按设计失败，
+  需显式配置后再运行。
+- Phase 03-A-R2-FIX（2026-12-04，工作区未提交）：修复 SQLAlchemy Fragment Query
+  解析差异——生产环境拒绝 DATABASE_URL 字面量 `#`，用 `make_url()` 的 `query` 检查
+  全部键（含编码/大小写/空值/重复/列表），并使用 asyncpg dialect 最终参数校验
+  user/password；补充 `#?host/port/database/user/password` 回归与真实 Dialect 断言。
+  `Settings.database_url` 改为 `database_url_secret: SecretStr`（repr/str/model_dump
+  不含密码），保留 `database_url` 兼容属性与 `model_copy` 兼容；新增脱敏测试。
+  专项 **99 passed**、全量 **890 passed**（611.84s）、Ruff 232 files、mypy 123、lock 102、
+  `git diff --check` 通过。子进程 `.env` 隔离复核结论为 P3，未扩大修改范围。
+  当前 **REPAIR_COMPLETE — READY_FOR_INDEPENDENT_REVIEW（未 CLOSED）**。
+- Phase 03-A-R3 独立复核与最终归档（2026-12-04）：R3 专项 **99 passed**；历史全量
+  **890 passed**（611.84s）未重跑；Ruff / Format / mypy / lock / `git diff --check`
+  通过。独立验证 Fragment Query（`#?host/port/database/user/password`）均被拒绝，
+  SQLAlchemy 2.0.58 / asyncpg 0.30.0 Dialect 最终参数与启动前失败顺序一致；
+  `database_url_secret` 的 repr/str/model_dump/model_dump_json 不含密码，
+  `Settings(database_url=...)`、环境别名、兼容属性、`model_copy`、SQLAlchemy URL
+  对象及 Database 初始化均通过；JWT、环境、CORS、启动校验无回归。
+  阶段状态：**03-A-R1 = CLOSED、03-A-R2-FIX = CLOSED、03-A-R3 = PASS、
+  03-A 工程验收 = CLOSED（以本轮归档提交成功为前提）、03-B = READY_TO_START**。
+  外部凭据安全事件独立保留：R3 兼容性探测曾意外触发默认 dotenv 加载，终端出现环境
+  URL；URL 是否包含真实凭据及凭据轮换状态尚待用户确认；不得重新读取/搜索/输出该
+  URL，不得宣称凭据事件已关闭。遗留 P3：子进程 dotenv 隔离、管理员 CLI/
+  `--lifespan off`、兼容属性与序列化取舍、README/SECURITY.md 文档债。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

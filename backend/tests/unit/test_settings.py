@@ -1,47 +1,552 @@
-"""Unit tests for Settings."""
+"""Unit tests for Settings and runtime security configuration."""
 
 from __future__ import annotations
 
-import pytest
+from pathlib import Path
 
-from app.core.config import _DEFAULT_SECRET, Settings
+import pytest
+from sqlalchemy import make_url
+from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+
+from app.core.config import (
+    _DEFAULT_SECRET,
+    SecurityConfigurationError,
+    Settings,
+    get_settings,
+)
+
+STRONG_SECRET = "unit-test-secret-0123456789abcdef0123456789abcdef"
+STRONG_DATABASE_URL = "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge"
+PRODUCTION_CORS = "https://app.example.com"
+
+
+def _settings(**overrides: object) -> Settings:
+    base: dict[str, object] = {
+        "_env_file": None,
+        "environment": "test",
+        "jwt_secret_key": STRONG_SECRET,
+    }
+    base.update(overrides)
+    return Settings(**base)  # type: ignore[arg-type]
+
+
+def _production(**overrides: object) -> Settings:
+    base: dict[str, object] = {
+        "environment": "production",
+        "jwt_secret_key": STRONG_SECRET,
+        "database_url": STRONG_DATABASE_URL,
+        "cors_origins": PRODUCTION_CORS,
+    }
+    base.update(overrides)
+    return _settings(**base)
 
 
 def test_defaults_and_cors_parsing() -> None:
-    settings = Settings(_env_file=None, cors_origins="http://a, http://b")
+    settings = _settings(cors_origins="http://a, http://b")
     assert settings.cors_origins_list == ["http://a", "http://b"]
     assert settings.access_token_expire_minutes == 15
     assert settings.refresh_token_expire_days == 7
 
 
 def test_production_rejects_default_secret() -> None:
-    settings = Settings(_env_file=None, environment="production", jwt_secret_key=_DEFAULT_SECRET)
-    with pytest.raises(RuntimeError):
+    settings = _production(jwt_secret_key=_DEFAULT_SECRET)
+    with pytest.raises(SecurityConfigurationError):
         settings.validate_for_production()
 
 
 def test_production_rejects_short_secret() -> None:
-    settings = Settings(_env_file=None, environment="production", jwt_secret_key="short")
-    with pytest.raises(RuntimeError):
+    settings = _production(jwt_secret_key="short")
+    with pytest.raises(SecurityConfigurationError):
         settings.validate_for_production()
 
 
 def test_production_rejects_default_credentials() -> None:
-    settings = Settings(
-        _env_file=None,
-        environment="production",
-        jwt_secret_key="x" * 64,
-        database_url="postgresql+asyncpg://taskforge:taskforge@db:5432/taskforge",
+    settings = _production(
+        database_url="postgresql+asyncpg://taskforge:taskforge@db:5432/taskforge"
     )
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SecurityConfigurationError):
         settings.validate_for_production()
 
 
 def test_production_accepts_safe_config() -> None:
+    settings = _production()
+    settings.validate_for_production()
+
+
+# --------------------------------------------------------------------- JWT
+
+
+def test_missing_secret_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+    settings = Settings(_env_file=None, environment="test")
+    with pytest.raises(SecurityConfigurationError, match="JWT_SECRET_KEY"):
+        settings.validate_security()
+
+
+def test_empty_secret_is_rejected() -> None:
+    settings = _settings(jwt_secret_key="")
+    with pytest.raises(SecurityConfigurationError, match="JWT_SECRET_KEY"):
+        settings.validate_security()
+
+
+def test_repository_default_secret_is_rejected_in_every_environment() -> None:
+    for environment in ("development", "test", "production"):
+        settings = _settings(environment=environment, jwt_secret_key=_DEFAULT_SECRET)
+        with pytest.raises(SecurityConfigurationError, match="public default"):
+            settings.validate_security()
+
+
+def test_placeholder_secret_is_rejected() -> None:
+    for placeholder in ("change-me", "changeme", "replace-with-strong-secret", "your-secret-key"):
+        settings = _settings(jwt_secret_key=placeholder)
+        with pytest.raises(SecurityConfigurationError, match="placeholder"):
+            settings.validate_security()
+
+
+def test_secret_shorter_than_32_bytes_is_rejected() -> None:
+    settings = _settings(jwt_secret_key="0123456789abcdef0123456789abcde")  # 31 ASCII bytes
+    with pytest.raises(SecurityConfigurationError, match="32 bytes"):
+        settings.validate_security()
+
+
+def test_low_diversity_secret_is_rejected() -> None:
+    settings = _settings(jwt_secret_key="x" * 64)
+    with pytest.raises(SecurityConfigurationError, match="too weak"):
+        settings.validate_security()
+
+
+def test_32_byte_ascii_secret_is_accepted() -> None:
+    settings = _settings(jwt_secret_key="0123456789abcdef0123456789abcdef")
+    settings.validate_security()
+
+
+def test_multi_byte_utf8_secret_is_measured_in_bytes() -> None:
+    # 24 characters, 72 UTF-8 bytes, enough distinct characters.
+    settings = _settings(jwt_secret_key="密钥安全测试密钥安全测试密钥安全测试密钥安全测试")
+    settings.validate_security()
+
+
+def test_secret_str_does_not_expose_the_value() -> None:
+    settings = _settings()
+    assert STRONG_SECRET not in repr(settings.jwt_secret_key)
+    assert STRONG_SECRET not in str(settings.jwt_secret_key)
+    assert settings.jwt_secret_key.get_secret_value() == STRONG_SECRET
+
+
+def test_non_hmac_jwt_algorithm_is_rejected() -> None:
+    with pytest.raises(SecurityConfigurationError, match="JWT_ALGORITHM"):
+        _settings(jwt_algorithm="none")
+
+
+# --------------------------------------------------------------- ENVIRONMENT
+
+
+def test_missing_environment_is_rejected_at_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    settings = Settings(_env_file=None, jwt_secret_key=STRONG_SECRET)
+    assert settings.environment == "development"
+    assert settings.environment_explicit is False
+    with pytest.raises(SecurityConfigurationError, match="ENVIRONMENT"):
+        settings.validate_security()
+
+
+def test_prod_alias_is_normalised_to_production() -> None:
+    settings = _settings(environment="prod")
+    assert settings.environment == "production"
+    assert settings.environment_explicit is True
+
+
+def test_development_alias_is_normalised() -> None:
+    settings = _settings(environment=" DEV ")
+    assert settings.environment == "development"
+
+
+def test_unknown_environment_is_rejected() -> None:
+    with pytest.raises(SecurityConfigurationError, match="ENVIRONMENT"):
+        _settings(environment="staging")
+
+
+def test_development_and_test_environments_are_accepted() -> None:
+    for environment in ("development", "test"):
+        settings = _settings(environment=environment)
+        settings.validate_security()
+
+
+# ------------------------------------------------------- DATABASE CREDENTIALS
+
+
+def test_production_rejects_default_database_username() -> None:
+    settings = _production(
+        database_url="postgresql+asyncpg://taskforge:strong-password-123@db:5432/taskforge"
+    )
+    with pytest.raises(SecurityConfigurationError, match="default username"):
+        settings.validate_security()
+
+
+def test_production_rejects_default_database_password() -> None:
+    settings = _production(database_url="postgresql+asyncpg://app:taskforge@db:5432/taskforge")
+    with pytest.raises(SecurityConfigurationError, match="default or placeholder password"):
+        settings.validate_security()
+
+
+def test_production_rejects_empty_database_password() -> None:
+    settings = _production(database_url="postgresql+asyncpg://app:@db:5432/taskforge")
+    with pytest.raises(SecurityConfigurationError, match="non-empty password"):
+        settings.validate_security()
+
+
+def test_production_rejects_placeholder_database_password() -> None:
+    for password in ("change-me", "password", "replace-with-strong-random-password"):
+        settings = _production(
+            database_url=f"postgresql+asyncpg://app:{password}@db:5432/taskforge"
+        )
+        with pytest.raises(SecurityConfigurationError, match="default or placeholder password"):
+            settings.validate_security()
+
+
+def test_production_rejects_malformed_database_url_without_echoing_it() -> None:
+    settings = _production(database_url="postgresql+asyncpg://app:secret@/taskforge")
+    with pytest.raises(SecurityConfigurationError) as excinfo:
+        settings.validate_security()
+    assert "secret" not in str(excinfo.value)
+
+
+def test_production_password_is_never_echoed_in_errors() -> None:
+    password = "another-valuable-password"
+    settings = _production(
+        database_url=f"postgresql+asyncpg://taskforge:{password}@db:5432/taskforge"
+    )
+    with pytest.raises(SecurityConfigurationError) as excinfo:
+        settings.validate_security()
+    assert password not in str(excinfo.value)
+    assert "taskforge:taskforge" not in str(excinfo.value)
+
+
+def test_test_environment_may_use_isolated_default_credentials() -> None:
+    settings = _settings(database_url="postgresql+asyncpg://taskforge:taskforge@localhost/db")
+    settings.validate_security()
+
+
+def test_development_is_not_subject_to_production_database_restrictions() -> None:
+    settings = _settings(
+        environment="development",
+        database_url=(
+            "postgresql+asyncpg://taskforge:taskforge@localhost/db?user=taskforge&password=taskforge"
+        ),
+    )
+    settings.validate_security()
+
+
+# ------------------------------------------- DATABASE EFFECTIVE CONNECT ARGS
+
+
+def test_production_rejects_query_user_override_even_with_strong_userinfo() -> None:
+    settings = _production(
+        database_url=(
+            "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge" "?user=taskforge"
+        )
+    )
+    # The effective asyncpg username is the query value, not "app".
+    with pytest.raises(SecurityConfigurationError, match="default username"):
+        settings.validate_security()
+
+
+def test_production_rejects_query_password_override_even_with_strong_userinfo() -> None:
+    settings = _production(
+        database_url=(
+            "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge" "?password=taskforge"
+        )
+    )
+    with pytest.raises(SecurityConfigurationError, match="default or placeholder password"):
+        settings.validate_security()
+
+
+def test_production_rejects_percent_encoded_query_password_value() -> None:
+    settings = _production(
+        database_url=(
+            "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge" "?password=t%61skforge"
+        )
+    )
+    with pytest.raises(SecurityConfigurationError, match="default or placeholder password"):
+        settings.validate_security()
+
+
+def test_production_rejects_blank_query_credential_values() -> None:
+    for query in ("user=", "password=", "username="):
+        settings = _production(
+            database_url=("postgresql+asyncpg://app:strong-password-123@db:5432/taskforge?" + query)
+        )
+        with pytest.raises(SecurityConfigurationError, match="query parameters"):
+            settings.validate_security()
+
+
+def test_production_rejects_percent_encoded_query_key_names() -> None:
+    for query in (
+        "user%6Eame=other-app",
+        "%75ser=other-app",
+        "%70assword=another-strong-password",
+    ):
+        settings = _production(
+            database_url=("postgresql+asyncpg://app:strong-password-123@db:5432/taskforge?" + query)
+        )
+        with pytest.raises(SecurityConfigurationError, match="query parameters"):
+            settings.validate_security()
+
+
+def test_production_rejects_query_key_case_variants() -> None:
+    for query in ("USER=taskforge", "PASSWORD=taskforge", "UserName=taskforge"):
+        settings = _production(
+            database_url=("postgresql+asyncpg://app:strong-password-123@db:5432/taskforge?" + query)
+        )
+        with pytest.raises(SecurityConfigurationError, match="query parameters"):
+            settings.validate_security()
+
+
+def test_production_rejects_duplicate_query_credential_keys() -> None:
+    for query in ("user=a&user=b", "PASSWORD=a&password=b"):
+        settings = _production(
+            database_url=("postgresql+asyncpg://app:strong-password-123@db:5432/taskforge?" + query)
+        )
+        with pytest.raises(SecurityConfigurationError, match="repeat"):
+            settings.validate_security()
+
+
+def test_production_rejects_query_target_overrides() -> None:
+    for query in ("host=evil", "port=6543", "database=other", "dbname=other"):
+        settings = _production(
+            database_url=("postgresql+asyncpg://app:strong-password-123@db:5432/taskforge?" + query)
+        )
+        with pytest.raises(SecurityConfigurationError, match="query parameters"):
+            settings.validate_security()
+
+
+@pytest.mark.parametrize(
+    ("fragment", "effective_key", "effective_value"),
+    [
+        ("host=evil&database=taskforge", "host", "evil"),
+        ("port=6543", "port", 6543),
+        ("database=other", "database", "other"),
+        ("user=taskforge", "user", "taskforge"),
+        ("password=taskforge", "password", "taskforge"),
+    ],
+)
+def test_fragment_override_is_parsed_by_dialect_but_rejected(
+    fragment: str, effective_key: str, effective_value: object
+) -> None:
+    raw = "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge" f"#?{fragment}"
+    # Prove the bypass vector is real at the SQLAlchemy/asyncpg layer.
+    _, connect_args = PGDialect_asyncpg().create_connect_args(make_url(raw))
+    assert connect_args[effective_key] == effective_value
+
+    settings = _production(database_url=raw)
+    with pytest.raises(SecurityConfigurationError, match="fragment"):
+        settings.validate_security()
+
+
+def test_fragment_with_normal_query_is_rejected() -> None:
+    settings = _production(
+        database_url=(
+            "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge"
+            "?ssl=require#?host=evil"
+        )
+    )
+    with pytest.raises(SecurityConfigurationError, match="fragment"):
+        settings.validate_security()
+
+
+def test_production_rejects_strong_query_credential_values_by_policy() -> None:
+    settings = _production(
+        database_url=(
+            "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge"
+            "?user=other-app&password=another-strong-password"
+        )
+    )
+    with pytest.raises(SecurityConfigurationError, match="query parameters"):
+        settings.validate_security()
+
+
+def test_production_allows_non_credential_postgres_query_options() -> None:
+    settings = _production(
+        database_url=(
+            "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge"
+            "?ssl=require&connect_timeout=10"
+        )
+    )
+    settings.validate_security()
+
+
+# --------------------------------------------------- DATABASE PASSWORD MASKING
+
+TEST_DATABASE_URL = "postgresql+asyncpg://test_user:unique_test_password_123@localhost:5432/test_db"
+
+
+def test_database_url_is_masked_in_repr_str_and_serialization() -> None:
+    settings = _settings(database_url=TEST_DATABASE_URL)
+
+    assert "unique_test_password_123" not in repr(settings)
+    assert "unique_test_password_123" not in str(settings)
+    assert "unique_test_password_123" not in repr(settings.model_dump())
+    assert "unique_test_password_123" not in settings.model_dump_json()
+    assert "database_url_secret" not in settings.model_dump()
+    assert "database_url_secret" not in settings.model_dump_json()
+
+
+def test_database_url_property_and_model_copy_remain_usable() -> None:
+    settings = _settings(database_url=TEST_DATABASE_URL)
+    assert settings.database_url == TEST_DATABASE_URL
+
+    replacement = "postgresql+asyncpg://other_user:another_password_456@localhost:5432/other"
+    copied = settings.model_copy(update={"database_url": replacement})
+    assert copied.database_url == replacement
+    assert "another_password_456" not in repr(copied)
+    assert "another_password_456" not in copied.model_dump_json()
+
+
+def test_database_url_model_copy_accepts_sqlalchemy_url() -> None:
+    url = make_url(TEST_DATABASE_URL)
+    settings = _settings(database_url=url)
+    assert settings.database_url == TEST_DATABASE_URL
+
+    copied = settings.model_copy(update={"database_url": url.set(database="other_db")})
+    assert copied.database_url.endswith("/other_db")
+    assert "unique_test_password_123" in copied.database_url
+    assert "unique_test_password_123" not in repr(copied)
+
+
+def test_database_url_environment_alias_still_loads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     settings = Settings(
         _env_file=None,
-        environment="production",
-        jwt_secret_key="x" * 64,
-        database_url="postgresql+asyncpg://app:strongpw@db:5432/taskforge",
+        environment="test",
+        jwt_secret_key=STRONG_SECRET,
     )
-    settings.validate_for_production()
+    assert settings.database_url == TEST_DATABASE_URL
+
+
+# ------------------------------------------------------------------- CORS
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "*",
+        "https://*.example.com",
+        "http://app.example.com",
+        "https://localhost:443",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://localhost.",
+        "https://127.0.0.1.",
+        "https://0.0.0.0",
+        "https://[::]",
+        "https://[::ffff:127.0.0.1]",
+        "https://[::ffff:0.0.0.0]",
+        "https://LOCALHOST.",
+        "https://sub.localhost.",
+        "https://user:password@app.example.com",
+        "https://app.example.com/path",
+        "https://app.example.com/",
+        "https://app.example.com?query=1",
+        "https://app.example.com#fragment",
+        "not-an-origin",
+        "https://",
+        "null",
+    ],
+)
+def test_production_rejects_unsafe_cors_origins(origin: str) -> None:
+    settings = _production(cors_origins=origin)
+    with pytest.raises(SecurityConfigurationError):
+        settings.validate_security()
+
+
+def test_production_accepts_explicit_https_origin() -> None:
+    settings = _production(cors_origins="https://app.example.com")
+    settings.validate_security()
+
+
+def test_production_accepts_public_fqdn_and_public_ipv6_origins() -> None:
+    for origin in (
+        "https://app.example.com.",
+        "https://api.example.com",
+        "https://[2001:db8::1]",
+    ):
+        settings = _production(cors_origins=origin)
+        settings.validate_security()
+
+
+def test_production_allows_empty_cors_for_same_origin_deployment() -> None:
+    settings = _production(cors_origins="")
+    settings.validate_security()
+
+
+def test_production_rejects_one_invalid_origin_among_valid_ones() -> None:
+    settings = _production(cors_origins="https://app.example.com,http://insecure.example.com")
+    with pytest.raises(SecurityConfigurationError):
+        settings.validate_security()
+
+
+def test_development_allows_http_and_localhost_origins() -> None:
+    settings = _settings(
+        environment="development",
+        cors_origins="http://localhost:5173,http://localhost:3000",
+    )
+    settings.validate_security()
+
+
+def test_test_environment_allows_isolated_http_origin() -> None:
+    settings = _settings(environment="test", cors_origins="http://testserver")
+    settings.validate_security()
+
+
+def test_wildcard_cors_is_rejected_in_every_environment() -> None:
+    for environment in ("development", "test", "production"):
+        settings = _settings(environment=environment, cors_origins="*")
+        with pytest.raises(SecurityConfigurationError, match="wildcard"):
+            settings.validate_security()
+
+
+def test_production_rejects_debug_mode() -> None:
+    settings = _production(debug=True)
+    with pytest.raises(SecurityConfigurationError, match="DEBUG"):
+        settings.validate_security()
+
+
+# --------------------------------------------------- TEST ENVIRONMENT ISOLATION
+
+
+def test_ambient_dotenv_is_ignored_by_the_test_process(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=ambient-dotenv\n", encoding="utf-8")
+    monkeypatch.delenv("APP_NAME", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert Settings().app_name == "TaskForge AI"
+
+
+def test_explicit_env_file_still_loads(
+    tmp_path: Path,
+) -> None:
+    env_file = tmp_path / "explicit.env"
+    env_file.write_text("APP_NAME=explicit-dotenv\n", encoding="utf-8")
+    assert Settings(_env_file=env_file).app_name == "explicit-dotenv"
+
+
+def test_get_settings_does_not_read_ambient_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=ambient-dotenv\n", encoding="utf-8")
+    monkeypatch.delenv("APP_NAME", raising=False)
+    monkeypatch.chdir(tmp_path)
+    get_settings.cache_clear()
+    try:
+        assert get_settings().app_name == "TaskForge AI"
+    finally:
+        get_settings.cache_clear()

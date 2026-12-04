@@ -129,7 +129,13 @@ def _craft_token(
         "type": "access",
         "tv": token_version,
     }
-    return str(jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm))
+    return str(
+        jwt.encode(
+            payload,
+            settings.jwt_secret_key.get_secret_value(),
+            algorithm=settings.jwt_algorithm,
+        )
+    )
 
 
 async def test_stream_requires_bearer_token(client: AsyncClient) -> None:

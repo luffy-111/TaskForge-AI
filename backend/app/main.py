@@ -93,7 +93,20 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app_settings.validate_for_production()
+        # Fail closed before any resource is opened or any request can be served.
+        app_settings.validate_security()
+        if app_settings.environment != "production":
+            # Development/test intentionally allow localhost, HTTP and isolated
+            # default credentials; make that relaxation explicit in the logs.
+            logger.warning(
+                "non_production_security_profile",
+                extra={
+                    "extra_fields": {
+                        "environment": app_settings.environment,
+                        "relaxations": "localhost/http/database-defaults allowed",
+                    }
+                },
+            )
         app.state.settings = app_settings
         app.state.db = Database(app_settings)
         app.state.redis = RedisClient(app_settings)

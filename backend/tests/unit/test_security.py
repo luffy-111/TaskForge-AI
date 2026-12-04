@@ -65,7 +65,11 @@ def test_tampered_token_rejected() -> None:
 def test_wrong_token_type_rejected() -> None:
     settings = _settings()
     payload = {"sub": str(uuid.uuid4()), "type": "refresh", "tv": 0}
-    token = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    token = jwt.encode(
+        payload,
+        settings.jwt_secret_key.get_secret_value(),
+        algorithm=settings.jwt_algorithm,
+    )
     with pytest.raises(InvalidTokenError):
         decode_access_token(settings, token)
 
