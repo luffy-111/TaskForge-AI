@@ -18,8 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.agent.errors import CoordinatorStoppedError, RuntimeNotConfiguredError
 from app.agent.instance import get_instance_id
 from app.agent.manager import ExecutionHandler, ExecutionManager, ShutdownReport
+from app.agent.scheduling import FairScheduler, claim_fair_pending
 from app.core.config import Settings
-from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository
+from app.repositories.execution_run import MAX_PENDING_CANDIDATE_USERS, ClaimedRun
 from app.services.run import RunStateService
 
 if TYPE_CHECKING:
@@ -73,6 +74,7 @@ class ExecutionCoordinator:
         self._shutdown_started = False
         self._shutdown_report: CoordinatorShutdownReport | None = None
         self._stop_lock = asyncio.Lock()
+        self._scheduler = FairScheduler()
         run_state = RunStateService(session_factory)
         self._manager = ExecutionManager(
             session_factory=session_factory,
@@ -90,10 +92,18 @@ class ExecutionCoordinator:
                 "ExecutionCoordinator cannot attach recovery after shutdown"
             )
         self._recovery = recovery
+        attach_scheduler = getattr(recovery, "attach_scheduler", None)
+        if attach_scheduler is not None:
+            attach_scheduler(self._scheduler)
 
     @property
     def manager(self) -> ExecutionManager:
         return self._manager
+
+    @property
+    def scheduler(self) -> FairScheduler:
+        """Process-local fair rotation shared with RecoveryService."""
+        return self._scheduler
 
     @property
     def stopping(self) -> bool:
@@ -277,17 +287,18 @@ class ExecutionCoordinator:
                 self._semaphore.release()
 
     async def _claim_one(self) -> ClaimedRun | None:
-        async with self._session_factory() as session:
-            try:
-                claimed = await ExecutionRunRepository(session).claim_next_pending(
-                    owner=self.instance_id,
-                    ttl_seconds=self.settings.lease_ttl_seconds,
-                    max_user_concurrent=self.settings.max_user_concurrent,
-                )
-                await session.commit()
-                return claimed
-            except Exception:
-                # COMMIT 结果不明确时可能已在服务端提交；不在本进程盲目重放同一
-                # claim，保留带租约的 pending Run，由 TTL 过期后的恢复流程接管。
-                await session.rollback()
-                raise
+        # Fair selection and the final PostgreSQL claim both live in the shared
+        # helper. The rotation advances only after a successful COMMIT.
+        return await claim_fair_pending(
+            session_factory=self._session_factory,
+            scheduler=self._scheduler,
+            owner=self.instance_id,
+            ttl_seconds=self.settings.lease_ttl_seconds,
+            max_user_concurrent=self.settings.max_user_concurrent,
+            candidate_limit=max(
+                MAX_PENDING_CANDIDATE_USERS,
+                self.settings.max_global_pending_tasks
+                + self.settings.max_concurrent_tasks
+                + self.settings.max_user_concurrent,
+            ),
+        )

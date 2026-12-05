@@ -978,7 +978,7 @@ ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 
 **实现要点**：
 
-- 锁顺序固定为“全局准入锁 → 用户行锁 → 业务校验与写入”；现有 Dispatcher `claim_next_pending` 只取用户行锁、不取全局准入锁，因此不存在“用户锁后全局锁”的反向路径。持锁期间不调用 Redis、Qwen 或任何网络 I/O。
+- 锁顺序固定为“全局准入锁 → 用户行锁 → 业务校验与写入”；现有 Dispatcher 公平领取 `claim_pending_candidate` 只取用户行锁、不取全局准入锁，因此不存在“用户锁后全局锁”的反向路径；原 `claim_next_pending` 仅保留为非生产 FIFO 兼容入口。持锁期间不调用 Redis、Qwen 或任何网络 I/O。
 - `pg_advisory_xact_lock(namespace, key)` 使用代码内稳定常量，不使用 Python `hash()`；锁在事务提交/回滚时自动释放，不使用 session 级 advisory lock。
 - 默认 2 秒的 `lock_timeout`（`TASK_ADMISSION_LOCK_TIMEOUT_SECONDS`）仅覆盖**全局
   advisory lock 获取**与**用户行锁获取**两次等待；两次获取完成后恢复为 `0`。它不是整个
@@ -991,6 +991,13 @@ ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 - 配置校验：两个 Pending 上限必须为正整数且 `max_user_pending_tasks <= max_global_pending_tasks`；production 不能通过非法配置关闭或放宽准入。
 - 会话创建同样在用户行锁内完成“计数 + 创建”，同一用户并发创建不会突破 100 条上限；不同用户互不竞争。
 - 上述 Pending 上限是准入限制而非绝对不变量：已存在数据、Dispatcher 领取与 Recovery 不依赖该上限；系统不承诺数据库永远不存在超过当前配置的 Pending 行。
+
+### 7.2.2 调度公平与禁用账号（Batch 03-B-C）
+
+- 正常 Pending Claim 在 PostgreSQL 中按用户筛选候选，再按进程内用户级轮转选择；同一用户内保持既有 `priority, created_at, id` 顺序。轮转只影响调度机会，不承诺执行时间、CPU 或 Token 公平，也不提供任意任务的最大绝对等待时间。
+- 已禁用（`status='disabled'`）或软删除用户不会成为新的 Pending Claim 候选；在最终用户行锁内再次校验，避免禁用与候选查询竞争。Running、Waiting Approval 与 Recovery 接管中的既有任务保持原有语义。
+- 本批次不删除、不强制取消禁用用户的历史 Task/Run，也不伪造终态。这些历史 Pending 仍按 Batch 03-B-B 口径占用全局 Pending 容量；剩余容量治理属于账号生命周期后续阶段，不得通过修改 Pending COUNT 掩盖。
+- 公平轮转状态仅存在于单进程内，随进程重启重置；不提供多实例分布式公平性。候选查询与最终领取使用同一 PostgreSQL 用户锁/Run 锁/fence 复检，候选缓存不构成领取授权。
 
 ### 7.3 请求大小限制
 

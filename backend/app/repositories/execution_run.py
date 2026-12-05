@@ -22,6 +22,13 @@ def _now() -> datetime:
 
 ACTIVE_RUN_STATUSES = ("pending", "running", "waiting_approval")
 TERMINAL_RUN_STATUSES = ("completed", "failed", "cancelled")
+ACTIVE_TASK_STATUSES = ("pending", "running", "waiting_approval")
+
+# One candidate row per eligible user is materialised in PostgreSQL. The normal
+# bound is the Batch 03-B-B global Pending admission limit (default 100); this
+# defensive cap keeps a historical over-limit dataset from producing an
+# unbounded Python list while still covering every user admitted under contract.
+MAX_PENDING_CANDIDATE_USERS = 256
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,15 @@ class ClaimedRun:
     task_id: uuid.UUID
     user_id: uuid.UUID
     fence: LeaseFence
+
+
+@dataclass(frozen=True)
+class PendingCandidate:
+    """One user's best eligible pending Run for scheduling selection."""
+
+    run_id: uuid.UUID
+    task_id: uuid.UUID
+    user_id: uuid.UUID
 
 
 def _lease_expiry(ttl_seconds: int) -> Any:
@@ -259,19 +275,24 @@ class ExecutionRunRepository:
         """Active execution count used by admission checks (no cross-process claim)."""
         return await self._count_active_for_user(user_id)
 
-    async def claim_next_pending(
+    async def list_pending_candidates(
         self,
         *,
-        owner: str,
-        ttl_seconds: int,
         max_user_concurrent: int,
-    ) -> ClaimedRun | None:
-        """Admit and claim one pending Run under a PostgreSQL user row lock.
+        limit: int = MAX_PENDING_CANDIDATE_USERS,
+    ) -> list[PendingCandidate]:
+        """Return the best eligible pending Run per eligible user.
 
-        The user row lock serializes admission for one user across processes.
-        The candidate query excludes users already at their active limit, so a
-        saturated user does not block claims for other users. The lease is
-        acquired in the same transaction as admission; callers must commit.
+        Eligibility mirrors the original claim predicate (Run pending, Task
+        active, no live lease, user below its executing limit) and additionally
+        excludes disabled or soft-deleted users from new normal scheduling.
+        Rows are ordered by the frozen intra-user contract (priority, created_at,
+        Run id); the fairness selector uses this order to seed a new rotation.
+
+        The query is executed in PostgreSQL and returns at most ``limit`` rows
+        (default ``MAX_PENDING_CANDIDATE_USERS``); the Dispatcher/Recovery derive
+        the limit from the configured global Pending admission bound plus active
+        slot bounds, so the normal candidate set covers every admitted user.
         """
         active_alias = aliased(ExecutionRun)
         task_alias = aliased(Task)
@@ -282,7 +303,7 @@ class ExecutionRunRepository:
             .where(
                 task_alias.user_id == Task.user_id,
                 task_alias.deleted_at.is_(None),
-                task_alias.status.in_(("pending", "running", "waiting_approval")),
+                task_alias.status.in_(ACTIVE_TASK_STATUSES),
                 or_(
                     active_alias.status.in_(("running", "waiting_approval")),
                     and_(
@@ -296,15 +317,24 @@ class ExecutionRunRepository:
             .correlate(Task)
             .scalar_subquery()
         )
-        candidate = (
-            select(ExecutionRun.id, ExecutionRun.task_id, Task.user_id)
+        best_per_user = (
+            select(
+                ExecutionRun.id.label("run_id"),
+                ExecutionRun.task_id.label("task_id"),
+                Task.user_id.label("user_id"),
+                Task.priority.label("priority"),
+                ExecutionRun.created_at.label("created_at"),
+            )
             .join(Task, Task.id == ExecutionRun.task_id)
+            .join(User, User.id == Task.user_id)
             .where(
                 ExecutionRun.status == "pending",
-                Task.status.in_(("pending", "running", "waiting_approval")),
+                Task.status.in_(ACTIVE_TASK_STATUSES),
                 Task.deleted_at.is_(None),
-                # pending Run 可能已带有有效租约（已领取但尚未开始）。它属于
-                # 活动执行，绝不能再次成为候选，否则会遮蔽其他可领取的 Run。
+                User.deleted_at.is_(None),
+                User.status != "disabled",
+                # A pending Run with a live lease is already claimed and must not
+                # be offered again; it still counts toward the user's capacity.
                 or_(
                     ExecutionRun.execution_owner.is_(None),
                     ExecutionRun.lease_expires_at.is_(None),
@@ -312,26 +342,92 @@ class ExecutionRunRepository:
                 ),
                 active_count < max_user_concurrent,
             )
-            .order_by(Task.priority.asc(), ExecutionRun.created_at.asc())
-            .limit(1)
+            .distinct(Task.user_id)
+            .order_by(
+                Task.user_id.asc(),
+                Task.priority.asc(),
+                ExecutionRun.created_at.asc(),
+                ExecutionRun.id.asc(),
+            )
+            .subquery()
         )
-        row = (await self.session.execute(candidate)).first()
-        if row is None:
-            return None
-        run_id, task_id, user_id = row
+        rows = (
+            await self.session.execute(
+                select(
+                    best_per_user.c.run_id,
+                    best_per_user.c.task_id,
+                    best_per_user.c.user_id,
+                )
+                .order_by(
+                    best_per_user.c.priority.asc(),
+                    best_per_user.c.created_at.asc(),
+                    best_per_user.c.run_id.asc(),
+                )
+                .limit(max(1, limit))
+            )
+        ).all()
+        return [
+            PendingCandidate(run_id=row.run_id, task_id=row.task_id, user_id=row.user_id)
+            for row in rows
+        ]
 
-        # 加锁顺序：users -> execution_runs。任务创建也先锁同一用户行，
-        # 从而避免创建与领取之间的死锁。
+    async def claim_pending_candidate(
+        self,
+        candidate: PendingCandidate,
+        *,
+        owner: str,
+        ttl_seconds: int,
+        max_user_concurrent: int,
+    ) -> ClaimedRun | None:
+        """Atomically re-check eligibility and lease one selected candidate.
+
+        Selection is only a hint. The user row lock, disabled/deleted user
+        re-check, executing-count re-check, Run status and live-lease checks are
+        all performed again after locking. A ``None`` result means the candidate
+        is no longer eligible and the caller may retry another user without
+        treating it as a successful scheduling opportunity.
+        """
+        # Lock order is users -> execution_runs, shared with task creation and
+        # Conversation creation. Disabled users are filtered both here and in
+        # the candidate query; a disable racing the query cannot claim work.
         locked_user = (
-            await self.session.execute(select(User.id).where(User.id == user_id).with_for_update())
+            await self.session.execute(
+                select(User.id)
+                .where(
+                    User.id == candidate.user_id,
+                    User.deleted_at.is_(None),
+                    User.status != "disabled",
+                )
+                .with_for_update()
+            )
         ).scalar_one_or_none()
         if locked_user is None:
             return None
-        if await self._count_active_for_user(user_id) >= max_user_concurrent:
+        if await self._count_active_for_user(candidate.user_id) >= max_user_concurrent:
             return None
 
-        # 候选行可能已被其他事务修改；锁行后用数据库时间重新判定。
-        locked_row = await _lock_run_state(self.session, run_id)
+        # Preserve the Task consistency part of the pending predicate. The Run
+        # row lock below remains the final authority; cancellation/recovery
+        # update Task and Run atomically.
+        task_row = (
+            await self.session.execute(
+                select(Task.status, Task.deleted_at).where(
+                    Task.id == candidate.task_id,
+                    Task.user_id == candidate.user_id,
+                )
+            )
+        ).first()
+        if (
+            task_row is None
+            or task_row.deleted_at is not None
+            or task_row.status not in ACTIVE_TASK_STATUSES
+        ):
+            return None
+
+        # The candidate row may have been claimed, cancelled, or had its lease
+        # renewed after the selection query. Re-evaluate under the Run row lock
+        # using database time.
+        locked_row = await _lock_run_state(self.session, candidate.run_id)
         if locked_row is None:
             return None
         current_owner, _current_generation, status, expires_at = locked_row
@@ -343,7 +439,7 @@ class ExecutionRunRepository:
 
         result = await self.session.execute(
             update(ExecutionRun)
-            .where(ExecutionRun.id == run_id)
+            .where(ExecutionRun.id == candidate.run_id)
             .values(
                 execution_owner=owner,
                 lease_expires_at=_lease_expiry(ttl_seconds),
@@ -358,10 +454,34 @@ class ExecutionRunRepository:
         if claimed is None:
             return None
         return ClaimedRun(
-            run_id=run_id,
+            run_id=candidate.run_id,
             task_id=claimed.task_id,
-            user_id=user_id,
+            user_id=candidate.user_id,
             fence=LeaseFence(owner=owner, generation=claimed.lease_generation),
+        )
+
+    async def claim_next_pending(
+        self,
+        *,
+        owner: str,
+        ttl_seconds: int,
+        max_user_concurrent: int,
+    ) -> ClaimedRun | None:
+        """Legacy priority-ordered single claim used by direct callers/tests.
+
+        Production Dispatcher and Recovery use ``claim_fair_pending`` so that
+        user-level rotation is shared. This compatibility entry point still
+        re-checks the same eligibility and lock invariants, but always selects
+        the first priority-ordered candidate.
+        """
+        candidates = await self.list_pending_candidates(max_user_concurrent=max_user_concurrent)
+        if not candidates:
+            return None
+        return await self.claim_pending_candidate(
+            candidates[0],
+            owner=owner,
+            ttl_seconds=ttl_seconds,
+            max_user_concurrent=max_user_concurrent,
         )
 
     async def get_active_by_task(self, task_id: uuid.UUID) -> ExecutionRun | None:

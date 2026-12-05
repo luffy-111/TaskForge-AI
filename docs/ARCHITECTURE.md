@@ -760,6 +760,7 @@ class TokenTracker:
   准入由 PostgreSQL 用户行锁 + 活动 Run/Task 计数完成，不由 Semaphore 决定。
 - 每个执行必须先在数据库**获取执行所有权（租约）**后才能运行，内存状态不作为所有权依据。
 - 提交策略（Batch 03 校准）：Dispatcher 在 Semaphore 槽位可用后领取 pending Run；不因本地槽位暂满而拒绝已持久化的 Run。Semaphore 只约束本进程，不是数据库所有权。
+- 公平选择（Batch 03-B-C）：Dispatcher 与 Recovery 共用一个进程内用户级轮转环；每轮在 PostgreSQL 中选出每个合格用户的最佳 Pending Run，再按环顺序选择用户。成功 COMMIT 后该用户移到环尾；失败候选不推进公平状态。环只保留当前合格用户，进程重启后允许重置，不提供跨进程/跨实例公平性。
 
 ```python
 class ExecutionManager:
@@ -909,7 +910,25 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 **并发控制实现**：
 - 本进程执行槽位：asyncio.Semaphore（仅本进程，不是跨进程/全局并发控制）
 - 用户并发：PostgreSQL 用户行锁 + 活动 Run/Task 计数原子准入（Batch 03）；Redis 只做缓存/健康检查，不参与执行权判定
-- Pending 准入（Batch 03-B-B）：`pg_advisory_xact_lock` 全局准入锁串行化“容量检查 + Task/Run/Message 写入”，随后获取用户行锁；锁序为全局准入锁 → 用户行锁，Dispatcher 的 `claim_next_pending` 只取用户行锁，不存在反向锁序。事务级 `lock_timeout` 超时（SQLSTATE 55P03）返回 `503/50301`。
+- Pending 准入（Batch 03-B-B）：`pg_advisory_xact_lock` 全局准入锁串行化“容量检查 + Task/Run/Message 写入”，随后获取用户行锁；锁序为全局准入锁 → 用户行锁，Dispatcher 的公平领取 `claim_pending_candidate` 只取用户行锁，不存在反向锁序；原 `claim_next_pending` 仅保留为非生产 FIFO 兼容入口。事务级 `lock_timeout` 超时（SQLSTATE 55P03）返回 `503/50301`。
+- 公平调度（Batch 03-B-C）：
+  - 候选查询在 PostgreSQL 中以 `DISTINCT ON (Task.user_id)` 选出每个合格用户的最佳 Pending Run；
+    合格条件包括 Run pending、Task 活跃且未删除、无有效租约、用户未禁用/未删除、
+    用户活动执行数低于 `max_user_concurrent`。查询上限为
+    `max(256, max_global_pending_tasks + max_concurrent_tasks + max_user_concurrent)`。
+  - 用户内部顺序保持 `Task.priority ASC, ExecutionRun.created_at ASC, ExecutionRun.id ASC`；
+    用户之间按进程内轮转环选择。环初始顺序取候选的 priority/created_at 顺序，成功领取后
+    用户移到环尾；无合格候选的用户离开环，新合格用户从环尾进入。环大小不超过当前候选
+    用户数，不使用 Python `hash()`。
+  - 候选选择只是提示：最终领取仍必须获得用户行锁，复检用户禁用状态、活动执行数、
+    Task 活跃状态、Run pending 状态与有效租约，并使用既有 fence/generation 更新租约；
+    同一 Run 不可能被两个合法领取者同时成功。
+  - Dispatcher 仍先获得本进程 Semaphore 槽位；一次领取最多进行有界次数的跨用户重选，
+    不因单个候选竞争失败而停止整轮；没有合格候选时才释放槽位并按既有间隔轮询。
+  - Recovery 的正常 Pending Claim 复用同一公平领取入口与轮转状态；过期租约接管、
+    Running/Waiting Approval 恢复和终态修复不进入公平轮转，也不被公平性延迟。
+  - 禁用/软删除用户不会被新 Pending Claim 领取；其历史 Task/Run 保留，Batch B Pending
+    容量统计不变，因此仍可能占用全局 Pending 名额（账号生命周期治理的遗留项）。
 - 任务超时：asyncio.wait_for
 - 工具超时：httpx timeout + asyncio.wait_for
 
@@ -1020,7 +1039,7 @@ async def execute_with_timeout(
 
 | Run 状态 | 恢复动作 |
 |---|---|
-| PENDING | 先做孤儿协调：Task 已删除/终态时收敛 Run；其余通过 Dispatcher 的原子 `claim_next_pending` 重新调度。 |
+| PENDING | 先做孤儿协调：Task 已删除/终态时收敛 Run；其余通过 Dispatcher 的公平领取入口重新调度，并与 Dispatcher 共用进程内用户轮转状态；不做独立 FIFO 旁路。 |
 | RUNNING | 仅在租约已过期或没有 owner 时原子接管；租约未过期说明仍有活跃执行者，跳过。接管后从 Checkpoint 恢复；无法恢复时标记 FAILED。 |
 | WAITING_APPROVAL | 审批 pending 且未过期：跳过等待；已批准/已拒绝/已过期：携带决策快照恢复；审批缺失或不一致：FAILED 并记录原因。 |
 

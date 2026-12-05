@@ -563,4 +563,40 @@ git log --oneline -5
     = CLOSED（以本轮归档提交成功为前提）、03-B-C = READY_TO_START**。剩余 P2/P3
     见报告 N 节；READ COMMITTED 为后续生产部署门禁，前 3 项 P2 归入 03-B-D 资源与
     数据库等待边界治理，全局容量压测归入 03-B-E。
+- Phase 03-B Batch C 多用户公平调度（2026-12-05，工作区未提交）：
+  - 新增 `backend/app/agent/scheduling.py`：进程内用户级轮转环 `FairScheduler` +
+    `claim_fair_pending`，Dispatcher 与 Recovery 共享同一状态；环仅保留当前合格用户，
+    成功 COMMIT 后移到环尾，失败候选不推进，重启允许重置。
+  - `ExecutionRunRepository.list_pending_candidates` 用 PostgreSQL
+    `DISTINCT ON (Task.user_id)` 选出每用户最佳 Pending Run；合格条件包含 Run pending、
+    Task 活跃、无有效租约、用户非禁用/非软删除、用户活动执行数低于上限；上限为
+    `max(256, max_global_pending_tasks + max_concurrent_tasks + max_user_concurrent)`。
+  - 用户内保持 `priority, created_at, id` 顺序；跨用户按轮转选择。`claim_pending_candidate`
+    仍先锁用户行、复检禁用/容量/Task/Run/租约，再按 owner+generation fence 领取；
+    锁序 users → execution_runs 不变。
+  - 每次公平领取最多 8 次有界跨用户重选；饱和/取消/竞争失败/禁用候选不阻塞其他用户；
+    无候选时释放槽位按既有间隔轮询；全局槽位 5、用户执行上限 3 不变。
+  - Recovery 正常 Pending Claim 改用共享公平入口；过期租约接管、Running/Waiting
+    Approval 恢复与终态修复不进入公平轮转。
+  - 禁用/软删除用户不被新 Pending Claim 领取；历史 Task/Run 保留，Pending 容量仍按
+    Batch B 口径计算，剩余容量问题保留给账号生命周期治理。
+  - 新增单元测试 8 项、真实 PostgreSQL 调度测试 13 项、FakeProvider/受控 Handler
+    Runtime 测试 8 项（合计 **29 passed**）；后端全量 **1148 passed / 20 skipped**
+    （687.22s，exit 0；20 项 skipped 为 A2 真实 Redis opt-in 套件，不得表述为本轮
+    PASS）；Ruff / Format **262 files**、mypy **134 source files**、lock
+    **102 packages**、`git diff --check` 通过；前端未修改，沿用历史 Vitest
+    **34 files / 271 passed** 与 build 证据。未修改 Schema/Migration、依赖、A1/A2、
+    Batch B 契约、Agent Graph/Planner/Verifier、Provider 预算、Checkpoint/Lease 核心、
+    历史证据或前端 UI；未调用真实 Qwen，未读取真实 `.env`，未执行 Git 写操作。
+  - 报告见 `docs/PHASE_03_B_BATCH_C_REPORT.md`；实施阶段状态为
+    **IMPLEMENTATION_COMPLETE — READY_FOR_INDEPENDENT_REVIEW（复核前）**。
+  - 最终归档（2026-12-05）：Batch C-R 独立复核 **PASS**（Batch C 专项 **29 passed** /
+    29.99s；Coordinator + Approval/Recovery/Finalization + Batch B 聚焦 **76 passed** /
+    52.19s；Graph Handler Runtime 关闭/取消 **6 passed** / 15.53s；Ruff / Format
+    **262 files** / mypy **134 source files** / lock **102 packages** /
+    `git diff --check` 通过；P0 = 0、P1 = 0、无阻断归档的 P2）。**Batch C
+    Implementation = CLOSED、Batch C-R = PASS、Batch C 工程验收 = CLOSED（以本轮
+    归档提交成功为前提）、03-B-D = READY_TO_START**。C-R 未重跑 1148 项全量；
+    前端历史 Vitest **34 files / 271 passed** 与 build 证据保留。剩余 P2/P3 见报告
+    P 节；未执行 Git Push，未进入 03-B-D。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

@@ -23,11 +23,16 @@ from typing import Any, Protocol
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agent.scheduling import FairScheduler, claim_fair_pending
 from app.core.config import Settings
 from app.models.approval import Approval
 from app.models.execution_run import ExecutionRun
 from app.models.task import Task
-from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository
+from app.repositories.execution_run import (
+    MAX_PENDING_CANDIDATE_USERS,
+    ClaimedRun,
+    ExecutionRunRepository,
+)
 from app.repositories.task_event import TaskEventRepository
 from app.services.approval import ApprovalService
 
@@ -61,14 +66,22 @@ class RecoveryService:
         instance_id: str,
         approvals: ApprovalService,
         admission: RecoveryAdmission,
+        scheduler: FairScheduler | None = None,
     ) -> None:
         self._settings = settings
         self._session_factory = session_factory
         self._instance_id = instance_id
         self._approvals = approvals
         self._admission = admission
+        self._scheduler = scheduler or FairScheduler()
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+
+    def attach_scheduler(self, scheduler: FairScheduler) -> None:
+        """Share the Dispatcher's process-local rotation for pending claims."""
+        if self._task is not None:
+            raise RuntimeError("cannot replace the scheduler after Recovery started")
+        self._scheduler = scheduler
 
     async def start(self) -> None:
         if self._task is not None:
@@ -283,14 +296,21 @@ class RecoveryService:
                     self._admission.release_execution_slot()
 
     async def _claim_pending(self) -> ClaimedRun | None:
-        async with self._session_factory() as session:
-            claimed = await ExecutionRunRepository(session).claim_next_pending(
-                owner=self._instance_id,
-                ttl_seconds=self._settings.lease_ttl_seconds,
-                max_user_concurrent=self._settings.max_user_concurrent,
-            )
-            await session.commit()
-            return claimed
+        # Same fair selector and final PostgreSQL re-check as the Dispatcher;
+        # Recovery must not bypass rotation with a separate FIFO claim.
+        return await claim_fair_pending(
+            session_factory=self._session_factory,
+            scheduler=self._scheduler,
+            owner=self._instance_id,
+            ttl_seconds=self._settings.lease_ttl_seconds,
+            max_user_concurrent=self._settings.max_user_concurrent,
+            candidate_limit=max(
+                MAX_PENDING_CANDIDATE_USERS,
+                self._settings.max_global_pending_tasks
+                + self._settings.max_concurrent_tasks
+                + self._settings.max_user_concurrent,
+            ),
+        )
 
     async def _takeover(
         self,
