@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import make_url
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 
@@ -71,6 +72,45 @@ def test_production_rejects_default_credentials() -> None:
 def test_production_accepts_safe_config() -> None:
     settings = _production()
     settings.validate_for_production()
+
+
+def test_production_rejects_disabled_body_limit() -> None:
+    settings = _production(body_limit_enabled=False)
+    with pytest.raises(SecurityConfigurationError, match="BODY_LIMIT_ENABLED"):
+        settings.validate_for_production()
+
+
+def test_prod_alias_rejects_disabled_body_limit() -> None:
+    settings = _production(environment="prod", body_limit_enabled=False)
+    with pytest.raises(SecurityConfigurationError, match="BODY_LIMIT_ENABLED"):
+        settings.validate_for_production()
+
+
+def test_development_and_test_may_explicitly_disable_body_limit() -> None:
+    for environment in ("development", "test"):
+        settings = _settings(environment=environment, body_limit_enabled=False)
+        settings.validate_security()
+
+
+def test_default_body_limit_is_enabled() -> None:
+    assert _settings().body_limit_enabled is True
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf"), float("-inf"), "abc"])
+def test_body_read_timeouts_must_be_finite_positive(value: object) -> None:
+    for field in (
+        "body_read_idle_timeout_seconds",
+        "body_read_total_timeout_seconds",
+    ):
+        with pytest.raises(ValidationError):
+            _settings(**{field: value})
+
+
+def test_body_timeout_validation_does_not_echo_other_settings() -> None:
+    secret = STRONG_SECRET
+    with pytest.raises(ValidationError) as excinfo:
+        _settings(body_read_idle_timeout_seconds=float("inf"))
+    assert secret not in str(excinfo.value)
 
 
 # --------------------------------------------------------------------- JWT

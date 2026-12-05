@@ -185,6 +185,37 @@ class Settings(BaseSettings):
         default=30.0, gt=0, validation_alias="TASKFORGE_SHUTDOWN_TIMEOUT_SECONDS"
     )
 
+    # Batch 03-B-A1 HTTP request body protection. Limits are enforced by the
+    # pure ASGI BodyLimitMiddleware before FastAPI reads the body.
+    body_limit_enabled: bool = Field(default=True, validation_alias="BODY_LIMIT_ENABLED")
+    body_limit_auth_bytes: int = Field(
+        default=16 * 1024, ge=1, validation_alias="BODY_LIMIT_AUTH_BYTES"
+    )
+    body_limit_default_bytes: int = Field(
+        default=64 * 1024, ge=1, validation_alias="BODY_LIMIT_DEFAULT_BYTES"
+    )
+    body_limit_task_create_bytes: int = Field(
+        default=1024 * 1024, ge=1, validation_alias="BODY_LIMIT_TASK_CREATE_BYTES"
+    )
+    body_limit_conversation_bytes: int = Field(
+        default=8 * 1024, ge=1, validation_alias="BODY_LIMIT_CONVERSATION_BYTES"
+    )
+    body_limit_approval_bytes: int = Field(
+        default=8 * 1024, ge=1, validation_alias="BODY_LIMIT_APPROVAL_BYTES"
+    )
+    body_read_idle_timeout_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="BODY_READ_IDLE_TIMEOUT_SECONDS",
+    )
+    body_read_total_timeout_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="BODY_READ_TOTAL_TIMEOUT_SECONDS",
+    )
+
     # Batch 03-B 有界执行保护。完整持久化预算体系由 03-C 提供；这里只给出
     # 服务端冻结的硬上限，模型输出不得修改。
     step_timeout_seconds: float = Field(
@@ -381,6 +412,14 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _validate_body_limit_settings(self) -> Settings:
+        if self.body_read_total_timeout_seconds < self.body_read_idle_timeout_seconds:
+            raise ValueError(
+                "body_read_total_timeout_seconds must be >= body_read_idle_timeout_seconds"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_sse_settings(self) -> Settings:
         if self.sse_heartbeat_interval_seconds < self.sse_poll_interval_seconds:
             raise ValueError("sse_heartbeat_interval_seconds must be >= sse_poll_interval_seconds")
@@ -491,6 +530,8 @@ class Settings(BaseSettings):
         if self.environment == "production":
             if self.debug:
                 raise SecurityConfigurationError("DEBUG must be false in production")
+            if not self.body_limit_enabled:
+                raise SecurityConfigurationError("BODY_LIMIT_ENABLED must be true in production")
             self._validate_production_database_credentials()
 
     def validate_for_production(self) -> None:

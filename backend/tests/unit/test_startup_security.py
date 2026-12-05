@@ -60,6 +60,40 @@ async def test_invalid_production_cors_fails_startup() -> None:
         await _start(settings)
 
 
+async def test_production_disabled_body_limit_fails_before_any_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed: list[str] = []
+
+    def _record_database(*_args: object, **_kwargs: object) -> None:
+        constructed.append("database")
+
+    monkeypatch.setattr("app.main.Database", _record_database)
+    settings = _production(body_limit_enabled=False)
+
+    with pytest.raises(SecurityConfigurationError, match="BODY_LIMIT_ENABLED"):
+        await _start(settings)
+
+    assert constructed == []
+
+
+async def test_prod_alias_disabled_body_limit_fails_before_any_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed: list[str] = []
+
+    def _record_database(*_args: object, **_kwargs: object) -> None:
+        constructed.append("database")
+
+    monkeypatch.setattr("app.main.Database", _record_database)
+    settings = _production(environment="prod", body_limit_enabled=False)
+
+    with pytest.raises(SecurityConfigurationError, match="BODY_LIMIT_ENABLED"):
+        await _start(settings)
+
+    assert constructed == []
+
+
 async def test_production_cors_loopback_alias_fails_startup() -> None:
     for origin in (
         "https://localhost.",

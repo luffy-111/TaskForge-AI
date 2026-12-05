@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi.errors import RateLimitExceeded
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agent.checkpoint import CheckpointManager
 from app.agent.coordinator import ExecutionCoordinator
@@ -22,6 +23,11 @@ from app.agent.recovery import RecoveryService
 from app.agent.runtime_factory import RuntimeComponents, build_runtime_components
 from app.api.health import router as health_router
 from app.api.router import api_router
+from app.core.body_limit import (
+    BodyLimitExceeded,
+    BodyLimitMiddleware,
+    BodyLimitTimeout,
+)
 from app.core.config import Settings, get_settings
 from app.core.database import Database
 from app.core.exceptions import AppError
@@ -224,6 +230,10 @@ def create_app(
     limiter.enabled = app_settings.rate_limit_enabled
     app.state.limiter = limiter
 
+    # BodyLimit is added before CORS so CORS remains the outer user middleware.
+    # Starlette inserts each new middleware at position 0, so the resulting
+    # stack is ServerError -> CORS -> BodyLimit -> Exception -> Router.
+    app.add_middleware(BodyLimitMiddleware, settings=app_settings)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=app_settings.cors_origins_list,
@@ -262,6 +272,57 @@ def create_app(
         return JSONResponse(
             status_code=422,
             content=failure(42201, "Validation failed", {"errors": details}),
+        )
+
+    def _body_limit_response(
+        request: Request, *, status_code: int, code: int, message: str
+    ) -> JSONResponse:
+        headers: dict[str, str] = {}
+        if request.scope.get("http_version", "1.1") in {"1.0", "1.1"}:
+            headers["Connection"] = "close"
+        return JSONResponse(
+            status_code=status_code,
+            content=failure(code, message),
+            headers=headers,
+        )
+
+    @app.exception_handler(BodyLimitExceeded)
+    async def _body_limit_exceeded_handler(
+        request: Request, exc: BodyLimitExceeded
+    ) -> JSONResponse:
+        return _body_limit_response(
+            request,
+            status_code=413,
+            code=41301,
+            message="Request body too large",
+        )
+
+    @app.exception_handler(BodyLimitTimeout)
+    async def _body_limit_timeout_handler(request: Request, exc: BodyLimitTimeout) -> JSONResponse:
+        return _body_limit_response(
+            request,
+            status_code=408,
+            code=40001,
+            message="Request body read timeout",
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        # FastAPI converts JSON decoder failures (including RecursionError from
+        # deeply nested input and UnicodeDecodeError from invalid UTF-8) into a
+        # generic HTTPException(400, "There was an error parsing the body").
+        # Keep the public error envelope instead of leaking Starlette's shape.
+        if exc.status_code == 400 and exc.detail == "There was an error parsing the body":
+            return JSONResponse(
+                status_code=400,
+                content=failure(40001, "Malformed request body"),
+            )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=exc.headers,
         )
 
     @app.exception_handler(Exception)

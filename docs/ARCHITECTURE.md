@@ -68,6 +68,7 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
   - SSE 端点管理
   - 统一异常处理与错误码返回
   - 请求限流与 CORS
+  - 请求体大小与读取超时保护
 
 #### Application Layer（应用层）
 
@@ -124,8 +125,10 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
 |---|---|
 | 模块路径 | `backend/app/main.py` |
 | 核心职责 | 应用生命周期管理、中间件注册、路由挂载、异常处理 |
-| 关键组件 | FastAPI App 实例、CORS 中间件、认证中间件、限流中间件 |
+| 关键组件 | FastAPI App 实例、CORS 中间件、`BodyLimitMiddleware`、认证依赖、限流依赖 |
 | 生命周期事件 | startup（数据库连接、恢复检查）、shutdown（资源清理） |
+
+**请求体保护**：`backend/app/core/body_limit.py` 的 `BodyLimitMiddleware` 是纯 ASGI 中间件，在 FastAPI 路由读取请求体之前按方法 + 路径执行 16 KiB / 64 KiB / 1 MiB / 8 KiB 分级限制，按实际读取字节数计数分块请求，并施加 10 秒空闲 / 60 秒总读取超时。超限与超时异常继承框架 `HTTPException`，经针对性 handler 返回 413/41301 与 408/40001；它不缓冲请求体、不改变 SSE 流式响应。路径匹配遵循 Starlette 的 `root_path` 语义；production 启动校验禁止关闭该保护。中间件顺序为 `ServerError -> CORS -> BodyLimit -> Exception -> Router`。
 
 ### 2.2 Application Services
 

@@ -909,7 +909,7 @@ app.add_middleware(
 
 ### 7.2 Rate Limiting
 
-**限流策略**：
+当前实现为 slowapi + 进程内存储，仅在单进程内按客户端地址计数；它不是跨进程或跨实例的分布式限流。
 
 | 接口类型 | 限制 | 维度 |
 |---|---|---|
@@ -924,38 +924,54 @@ app.add_middleware(
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
-limiter = Limiter(key_func=get_remote_address)
-
-@app.post("/api/v1/auth/login")
-@limiter.limit("5/minute")
-async def login(request: Request, ...):
-    ...
-
-@app.post("/api/v1/tasks")
-@limiter.limit("60/minute", key_func=get_user_id)
-async def create_task(request: Request, ...):
-    ...
+limiter = Limiter(key_func=get_remote_address, headers_enabled=False)
 ```
+
+**边界**：Batch 03-B-A2 规划的 Redis 分布式限流尚未实现；不得将当前进程内限流描述为全局并发或全局限流语义。
 
 ### 7.3 请求大小限制
 
+Batch 03-B-A1 起，`BodyLimitMiddleware` 是纯 ASGI 中间件，位于 CORS 之后、FastAPI `ExceptionMiddleware` 之前，在路由读取请求体之前生效：
+
+```text
+ServerErrorMiddleware -> CORSMiddleware -> BodyLimitMiddleware -> ExceptionMiddleware -> Router
+```
+
+**默认限制**：
+
+| 请求类型 | 上限 |
+|---|---|
+| 认证接口 | 16 KiB |
+| 普通 JSON 请求与未知路由 | 64 KiB |
+| 任务创建 | 1 MiB |
+| 会话创建 | 8 KiB |
+| 审批决策 | 8 KiB |
+
+**实现要点**：
+
+- 不调用 `request.body()`、不缓冲或拼接请求体；只包装 `receive` 并累计实际字节数，所有 ASGI 消息原样传递。
+- `Content-Length` 明确超限时直接拒绝；分块传输按实际读取字节计数。
+- 请求体读取空闲超时 10 秒、总超时 60 秒；两个配置都必须是有限正数，且总超时不得小于空闲超时。
+- 拒绝重复/非法 `Content-Length`、`Transfer-Encoding` 与 `Content-Length` 并存、非 `chunked` 传输编码、非 `identity` 内容编码；当前不支持 gzip/br/deflate 请求体压缩。
+- 请求体超限在真实 FastAPI 路由中返回 `413` / `41301`；读取超时返回 `408` / `40001`；非法头部/编码和解码失败返回 `400` / `40001`；普通 Pydantic 校验返回 `422` / `42201`。不在响应中泄露具体限额。
+- 超限与超时异常继承框架 `HTTPException`，由针对性 handler 返回统一信封；不依赖异常消息字符串猜测，不修改第三方依赖。
+- HTTP/1.x 超限/超时响应带 `Connection: close`；HTTP/2 不发送该头部。
+- 已开始发送响应后不再伪造第二个响应；连接由服务器终止。
+- 深层嵌套 JSON 与非法 UTF-8 JSON 不会变成 `500`；业务代码自身抛出的 `RecursionError` / `UnicodeDecodeError` 仍按服务端错误处理。
+- `root_path` 按 Starlette Router 的路径语义剥离，仅接受合法路径段前缀；客户端请求头不能改变 `root_path`，也不重复 URL 解码。
+- production 不允许关闭 `BODY_LIMIT_ENABLED`；启动安全校验在创建数据库/Redis/Checkpoint 资源前 fail-closed。development/test 可显式关闭以便调试。
+- 对不读取请求体的 GET、未知路由与 CORS 预检，服务端只能可靠执行 `Content-Length` 声明检查；实际分块字节仅在业务路由读取请求体时累计。当前没有反向代理/网关层的完整 wire 级保护。
+- 该机制是请求体容量保护，不是请求频率限流，也不改变 `asyncio.Semaphore`、用户级准入或跨进程并发语义。
+
+`TaskCreate.config` 在 Pydantic 层另有约束：客户端 `config` 序列化后 64 KiB、深度 8、节点 1000、单对象键 200、单数组 100、单字符串 16384 字符、仅有限数字。`attachment_ids` 在验证后合并进持久化配置且当前不限制数量，因此最终持久化配置不保证一定不超过 64 KiB。
+
 ```python
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestEntityTooLarge
-
-app = FastAPI()
-
-@app.middleware("http")
-async def limit_request_size(request: Request, call_next):
-    """限制请求体大小"""
-    content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > MAX_REQUEST_SIZE:
-        raise RequestEntityTooLarge()
-    return await call_next(request)
-
-# 文件上传单独限制
-MAX_REQUEST_SIZE = 1 * 1024 * 1024  # 1MB
-MAX_FILE_SIZE = 50 * 1024 * 1024    # 50MB
+MAX_CONFIG_BYTES = 64 * 1024
+MAX_CONFIG_DEPTH = 8
+MAX_CONFIG_NODES = 1000
+MAX_CONFIG_OBJECT_KEYS = 200
+MAX_CONFIG_ARRAY_LENGTH = 100
+MAX_CONFIG_STRING_LENGTH = 16384
 ```
 
 ### 7.4 日志脱敏

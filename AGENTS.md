@@ -444,4 +444,49 @@ git log --oneline -5
   URL；URL 是否包含真实凭据及凭据轮换状态尚待用户确认；不得重新读取/搜索/输出该
   URL，不得宣称凭据事件已关闭。遗留 P3：子进程 dotenv 隔离、管理员 CLI/
   `--lifespan off`、兼容属性与序列化取舍、README/SECURITY.md 文档债。
+- Phase 03-B Batch A1 HTTP 请求体保护（2026-12-05，工作区未提交）：新增纯 ASGI
+  `backend/app/core/body_limit.py` 的 `BodyLimitMiddleware`，在 FastAPI 读取请求体前按
+  方法 + 路径执行默认限制：认证 16 KiB、普通请求/未知路由 64 KiB、任务创建 1 MiB、
+  会话创建 8 KiB、审批决策 8 KiB；`Content-Length` 快速拒绝，分块传输按实际字节累计；
+  读取空闲超时 10 秒、总超时 60 秒；重复/非法 `Content-Length`、TE+CL、非 chunked
+  传输编码、非 identity 内容编码返回 400/40001；超限返回 413/41301；HTTP/1.x 带
+  `Connection: close`，HTTP/2 不发送。`TaskCreate.config` 新增 64 KiB 序列化大小、
+  深度 8、节点 1000、对象键 200、数组 100、字符串 16384、拒绝 NaN/Infinity 校验；
+  深层嵌套与非法 UTF-8 JSON 返回 400/40001 而不是 500。中间件顺序为
+  `ServerError -> CORS -> BodyLimit -> Exception -> Router`，不缓冲/拼接请求体，
+  SSE 与流式响应不变。新增单元 **34**、ASGI 集成 **5**、Uvicorn 实际 HTTP framing
+  **3**、API 集成 **15** 测试；后端全量 **947 passed**（632.41s）；Ruff、mypy
+  **124 files**、`uv lock --check` 102、`git diff --check` 通过。当前
+  **IMPLEMENTATION_COMPLETE — WAITING FOR USER REVIEW（未 CLOSED）**；A2 Redis
+  分布式限流未实现，slowapi 仍为进程内限流；未修改认证/JWT/数据库 Schema/Runtime/
+  Worker/调度/依赖；04-D-4 未启动。
+- Phase 03-B Batch A1-R-FIX（2026-12-05，工作区未提交）：修复 A1-R 的 P1-01 与
+  P2-01 至 P2-04。`BodyLimitExceeded` / `BodyLimitTimeout` 改为继承 Starlette
+  `HTTPException`，利用 FastAPI 对 `HTTPException` 的重抛机制，由针对性 handler
+  返回真实 FastAPI 路由的 **413/41301** 与 **408/40001**，并保留 HTTP/1.x
+  `Connection: close`、HTTP/2 不发该头。`root_path` 按 Starlette
+  `get_route_path` 语义剥离合法路径段前缀，Auth/Task/Conversation/Approval 限额
+  不再错配。移除全局 `RecursionError` / `UnicodeDecodeError` handler：深层 JSON、
+  非法 UTF-8 仍由 FastAPI 解析边界返回 400/40001，业务层同名异常回到 500/50001。
+  请求体超时配置改为有限正数（拒绝 0/负数/NaN/Infinity），production 下
+  `BODY_LIMIT_ENABLED=false` 在启动安全校验阶段 fail-closed；development/test 仍可
+  显式关闭。补充 `.env.example` 的 `BODY_LIMIT_*` / `BODY_READ_*`，更新 API/
+  SECURITY/ARCHITECTURE 文档，明确 413/408/400/422、root_path、保护范围与
+  TaskCreate.config 64 KiB 仅针对客户端 config 字段。新增真实 `create_app()`
+  分块/超时/断连/SSE `Content-Length: 0` 回归及配置启动测试；专项 **230 passed**
+  （74.46s，含既有 A1 回归）；后端全量 **986 passed**（651.14s）。当前
+  **REPAIR_COMPLETE — READY_FOR_INDEPENDENT REVIEW（未 CLOSED）**；A2 未实现，
+  04-D-4 未启动。
+- Phase 03-B Batch A1 最终归档（2026-12-05）：A1-R2 独立复核 **PASS**；A1-R-FIX
+  **CLOSED**；A1 工程验收 **CLOSED**（以本轮归档提交成功为前提）；
+  03-B-A2 **READY_TO_START**。最终验收证据：A1 初版全量 **947 passed**；A1-R-FIX
+  专项 **230 passed**、全量 **986 passed**（5 warnings，exit 0）；A1-R2 独立专项
+  **188 passed**（3 warnings）；Ruff / Format **238 files** / mypy **124 source
+  files** / `uv lock` **102 packages** / `git diff --check` 通过；P0/P1 = 0，
+  无阻断归档的 P2。剩余边界：1) 子进程默认 dotenv 加载尚未实现完全隔离，不得
+  宣称所有子进程均未读取真实配置文件；2) 测试实际 PostgreSQL、JWT、Qwen 配置由
+  测试环境变量覆盖；3) 反向代理和网关级完整 wire 保护尚未实现；4)
+  `TaskCreate.config` 64 KiB 限制不覆盖合并后的 `attachment_ids`；5) HTTP/2 仅
+  ASGI 层验证；6) `pgserver` GBK 解码线程告警未修复；7) `--lifespan off` 的启动
+  安全边界仍然存在；8) Phase 03-A 的独立凭据安全事件未关闭，不得覆盖其历史记录。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。
