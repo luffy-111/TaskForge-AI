@@ -15,6 +15,7 @@ from app.core.config import Settings
 from app.core.exceptions import AuthenticationError, InvalidTokenError, PermissionDeniedError
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.ratelimit.deps import enforce_user_rate_limit
 from app.repositories.user import UserRepository
 from app.services.sse import SSEConnectionManager, SSEPrincipal
 
@@ -79,7 +80,9 @@ async def get_current_user(
         raise InvalidTokenError() from exc
 
     user = await UserRepository(db).get_by_id(user_id)
-    return _validate_user(user, token_version)
+    validated = _validate_user(user, token_version)
+    await enforce_user_rate_limit(request, validated.id)
+    return validated
 
 
 async def get_sse_principal(
@@ -119,4 +122,5 @@ async def get_sse_principal(
             token_version=token_version,
             token_expires_at=datetime.fromtimestamp(expires_at, UTC),
         )
+    await enforce_user_rate_limit(request, principal.user_id)
     return principal

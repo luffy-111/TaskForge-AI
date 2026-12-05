@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import os
 from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any
@@ -110,6 +111,17 @@ class Settings(BaseSettings):
         populate_by_name=True,
     )
 
+    def __init__(self, **values: Any) -> None:
+        # Test-only escape hatch. Subprocesses inherit environment variables but
+        # not Python class configuration, so tests need an explicit way to stop
+        # Alembic/Checkpoint/Redis child processes from loading a developer .env.
+        # Explicit ``_env_file=`` arguments still take precedence.
+        if "_env_file" not in values and os.getenv(
+            "TASKFORGE_DISABLE_DOTENV", ""
+        ).strip().lower() in {"1", "true", "yes"}:
+            values["_env_file"] = None
+        super().__init__(**values)
+
     # Application
     app_name: str = "TaskForge AI"
     debug: bool = False
@@ -136,7 +148,16 @@ class Settings(BaseSettings):
     database_echo: bool = False
 
     # Redis
-    redis_url: str = "redis://localhost:6379/0"
+    # Stored as SecretStr so Settings repr/str/serialization cannot expose a
+    # password embedded in REDIS_URL. The ``redis_url`` property preserves the
+    # existing constructor, model_copy and client call sites; real connection
+    # code always receives the unmasked value.
+    redis_url_secret: SecretStr = Field(
+        default=SecretStr("redis://localhost:6379/0"),
+        validation_alias=AliasChoices("REDIS_URL", "redis_url"),
+        repr=False,
+        exclude=True,
+    )
     # Namespaced on purpose: the shared host/VM environment already defines a
     # global REDIS_PASSWORD for other projects. Reading the generic name would
     # silently authenticate TaskForge against the wrong instance. Only
@@ -156,6 +177,73 @@ class Settings(BaseSettings):
     login_max_failures: int = 5
     login_lockout_minutes: int = 15
     rate_limit_enabled: bool = True
+
+    # Batch 03-B-A2 asynchronous Redis rate limiting. Limits are per minute;
+    # windows are 60 seconds for both fixed and sliding policies.
+    rate_limit_login_per_minute: int = Field(
+        default=5, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_LOGIN_PER_MINUTE"
+    )
+    rate_limit_register_per_minute: int = Field(
+        default=5, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_REGISTER_PER_MINUTE"
+    )
+    rate_limit_refresh_per_minute: int = Field(
+        default=30, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_REFRESH_PER_MINUTE"
+    )
+    rate_limit_ip_default_per_minute: int = Field(
+        default=300, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_IP_DEFAULT_PER_MINUTE"
+    )
+    rate_limit_user_default_per_minute: int = Field(
+        default=60, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_USER_DEFAULT_PER_MINUTE"
+    )
+    rate_limit_task_create_per_minute: int = Field(
+        default=10, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_TASK_CREATE_PER_MINUTE"
+    )
+    rate_limit_conversation_create_per_minute: int = Field(
+        default=10, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_CONVERSATION_CREATE_PER_MINUTE"
+    )
+    rate_limit_approval_decision_per_minute: int = Field(
+        default=30,
+        ge=1,
+        le=1_000_000,
+        validation_alias="RATE_LIMIT_APPROVAL_DECISION_PER_MINUTE",
+    )
+    rate_limit_run_query_per_minute: int = Field(
+        default=120, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_RUN_QUERY_PER_MINUTE"
+    )
+    rate_limit_sse_connect_per_minute: int = Field(
+        default=10, ge=1, le=1_000_000, validation_alias="RATE_LIMIT_SSE_CONNECT_PER_MINUTE"
+    )
+    rate_limit_redis_io_timeout_seconds: float = Field(
+        default=0.1,
+        gt=0,
+        le=5,
+        allow_inf_nan=False,
+        validation_alias="RATE_LIMIT_REDIS_IO_TIMEOUT_SECONDS",
+    )
+    rate_limit_redis_pool_size: int = Field(
+        default=10, ge=1, le=100, validation_alias="RATE_LIMIT_REDIS_POOL_SIZE"
+    )
+    rate_limit_key_prefix: str = Field(default="tf:rl", validation_alias="RATE_LIMIT_KEY_PREFIX")
+    rate_limit_circuit_failure_threshold: int = Field(
+        default=5, ge=1, le=100, validation_alias="RATE_LIMIT_CIRCUIT_FAILURE_THRESHOLD"
+    )
+    rate_limit_circuit_open_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=300,
+        allow_inf_nan=False,
+        validation_alias="RATE_LIMIT_CIRCUIT_OPEN_SECONDS",
+    )
+    rate_limit_circuit_half_open_max_calls: int = Field(
+        default=1, ge=1, le=10, validation_alias="RATE_LIMIT_CIRCUIT_HALF_OPEN_MAX_CALLS"
+    )
+    rate_limit_failure_log_interval_seconds: float = Field(
+        default=10.0,
+        gt=0,
+        le=3600,
+        allow_inf_nan=False,
+        validation_alias="RATE_LIMIT_FAILURE_LOG_INTERVAL_SECONDS",
+    )
 
     # CORS
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
@@ -419,6 +507,15 @@ class Settings(BaseSettings):
             )
         return self
 
+    @field_validator("rate_limit_key_prefix")
+    @classmethod
+    def _validate_rate_limit_key_prefix(cls, value: str) -> str:
+        if not value or len(value) > 64:
+            raise ValueError("rate_limit_key_prefix must be 1-64 characters")
+        if not all(character.isalnum() or character in ":_-" for character in value):
+            raise ValueError("rate_limit_key_prefix contains unsupported characters")
+        return value
+
     @model_validator(mode="after")
     def _validate_sse_settings(self) -> Settings:
         if self.sse_heartbeat_interval_seconds < self.sse_poll_interval_seconds:
@@ -456,23 +553,40 @@ class Settings(BaseSettings):
             value.render_as_string(hide_password=False) if isinstance(value, URL) else str(value)
         )
 
+    @property
+    def redis_url(self) -> str:
+        """Return the real Redis URL only to connection-bound code."""
+        return self.redis_url_secret.get_secret_value()
+
+    @redis_url.setter
+    def redis_url(self, value: str) -> None:
+        self.redis_url_secret = SecretStr(str(value))
+
     def model_copy(
         self, *, update: Mapping[str, Any] | None = None, deep: bool = False
     ) -> Settings:
-        """Keep legacy ``model_copy(update={"database_url": ...})`` working.
+        """Keep legacy ``database_url``/``redis_url`` model_copy updates working.
 
-        The secret field is named ``database_url_secret`` so Settings repr and
-        serialization never include it; scripts and tests historically used the
-        public ``database_url`` name in model_copy updates.
+        The secret fields are named ``*_secret`` so Settings repr and
+        serialization never include them; scripts and tests historically used
+        the public names in model_copy updates.
         """
-        if update is not None and "database_url" in update:
+        if update is not None and ("database_url" in update or "redis_url" in update):
             normalized = dict(update)
-            value = normalized.pop("database_url")
-            if isinstance(value, URL):
-                value = value.render_as_string(hide_password=False)
-            normalized["database_url_secret"] = (
-                value if isinstance(value, SecretStr) else SecretStr(str(value))
-            )
+            if "database_url" in normalized:
+                value = normalized.pop("database_url")
+                if isinstance(value, URL):
+                    value = value.render_as_string(hide_password=False)
+                normalized["database_url_secret"] = (
+                    value if isinstance(value, SecretStr) else SecretStr(str(value))
+                )
+            if "redis_url" in normalized:
+                redis_value = normalized.pop("redis_url")
+                normalized["redis_url_secret"] = (
+                    redis_value
+                    if isinstance(redis_value, SecretStr)
+                    else SecretStr(str(redis_value))
+                )
             update = normalized
         return super().model_copy(update=update, deep=deep)
 
@@ -532,6 +646,8 @@ class Settings(BaseSettings):
                 raise SecurityConfigurationError("DEBUG must be false in production")
             if not self.body_limit_enabled:
                 raise SecurityConfigurationError("BODY_LIMIT_ENABLED must be true in production")
+            if not self.rate_limit_enabled:
+                raise SecurityConfigurationError("RATE_LIMIT_ENABLED must be true in production")
             self._validate_production_database_credentials()
 
     def validate_for_production(self) -> None:

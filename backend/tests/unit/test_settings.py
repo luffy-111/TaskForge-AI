@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -111,6 +114,95 @@ def test_body_timeout_validation_does_not_echo_other_settings() -> None:
     with pytest.raises(ValidationError) as excinfo:
         _settings(body_read_idle_timeout_seconds=float("inf"))
     assert secret not in str(excinfo.value)
+
+
+def test_production_rejects_disabled_rate_limit() -> None:
+    with pytest.raises(SecurityConfigurationError, match="RATE_LIMIT_ENABLED"):
+        _production(rate_limit_enabled=False).validate_for_production()
+
+
+def test_prod_alias_rejects_disabled_rate_limit() -> None:
+    with pytest.raises(SecurityConfigurationError, match="RATE_LIMIT_ENABLED"):
+        _production(environment="prod", rate_limit_enabled=False).validate_for_production()
+
+
+def test_development_and_test_may_disable_rate_limit() -> None:
+    for environment in ("development", "test"):
+        _settings(environment=environment, rate_limit_enabled=False).validate_security()
+
+
+def test_rate_limit_defaults_are_frozen() -> None:
+    settings = _settings()
+    assert settings.rate_limit_enabled is True
+    assert settings.rate_limit_login_per_minute == 5
+    assert settings.rate_limit_register_per_minute == 5
+    assert settings.rate_limit_refresh_per_minute == 30
+    assert settings.rate_limit_ip_default_per_minute == 300
+    assert settings.rate_limit_user_default_per_minute == 60
+    assert settings.rate_limit_task_create_per_minute == 10
+    assert settings.rate_limit_conversation_create_per_minute == 10
+    assert settings.rate_limit_approval_decision_per_minute == 30
+    assert settings.rate_limit_run_query_per_minute == 120
+    assert settings.rate_limit_sse_connect_per_minute == 10
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("rate_limit_redis_io_timeout_seconds", 0),
+        ("rate_limit_redis_io_timeout_seconds", float("inf")),
+        ("rate_limit_redis_pool_size", 0),
+        ("rate_limit_redis_pool_size", 101),
+        ("rate_limit_key_prefix", ""),
+        ("rate_limit_key_prefix", "bad prefix"),
+        ("rate_limit_key_prefix", "x" * 65),
+        ("rate_limit_circuit_failure_threshold", 0),
+        ("rate_limit_circuit_open_seconds", float("nan")),
+        ("rate_limit_circuit_half_open_max_calls", 0),
+    ],
+)
+def test_rate_limit_config_validation(field: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+def test_redis_url_secret_hides_password_from_repr_and_dumps() -> None:
+    fake = "redis://:fake-redis-password-abc@127.0.0.1:6399/0"
+    settings = _settings(redis_url=fake)
+    assert settings.redis_url == fake
+    assert "fake-redis-password-abc" not in repr(settings)
+    assert "fake-redis-password-abc" not in str(settings)
+    assert "fake-redis-password-abc" not in settings.model_dump_json()
+    dumped = settings.model_dump()
+    assert "redis_url" not in dumped
+    assert "redis_url_secret" not in dumped
+    assert all("fake-redis-password-abc" not in str(value) for value in dumped.values())
+
+
+def test_redis_url_secret_env_alias_and_model_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from_env = "redis://:fake-env-password@127.0.0.1:6398/0"
+    monkeypatch.setenv("REDIS_URL", from_env)
+    settings = Settings(_env_file=None, environment="test", jwt_secret_key=STRONG_SECRET)
+    assert settings.redis_url == from_env
+    assert "fake-env-password" not in repr(settings)
+
+    copied = settings.model_copy(
+        update={"redis_url": "redis://:fake-copy-password@127.0.0.1:6397/1"}
+    )
+    assert copied.redis_url == "redis://:fake-copy-password@127.0.0.1:6397/1"
+    assert "fake-copy-password" not in repr(copied)
+    assert "fake-copy-password" not in copied.model_dump_json()
+
+
+def test_redis_client_receives_unmasked_url() -> None:
+    from app.core.redis import RedisClient
+
+    settings = _settings(redis_url="redis://:fake-conn-password@127.0.0.1:6399/0")
+    client = RedisClient(settings)
+    kwargs = client._client.connection_pool.connection_kwargs  # noqa: SLF001
+    assert kwargs["host"] == "127.0.0.1"
+    assert kwargs["port"] == 6399
+    assert kwargs["password"] == "fake-conn-password"
 
 
 # --------------------------------------------------------------------- JWT
@@ -584,9 +676,44 @@ def test_get_settings_does_not_read_ambient_dotenv(
     env_file = tmp_path / ".env"
     env_file.write_text("APP_NAME=ambient-dotenv\n", encoding="utf-8")
     monkeypatch.delenv("APP_NAME", raising=False)
-    monkeypatch.chdir(tmp_path)
     get_settings.cache_clear()
     try:
         assert get_settings().app_name == "TaskForge AI"
     finally:
         get_settings.cache_clear()
+
+
+def test_subprocess_disable_dotenv_ignores_sentinel_file(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=sentinel-dotenv\n", encoding="utf-8")
+    backend_dir = Path(__file__).resolve().parents[2]
+    code = "from app.core.config import Settings; print(Settings().app_name)"
+    base_env = os.environ.copy()
+    base_env["PYTHONPATH"] = str(backend_dir)
+    base_env["ENVIRONMENT"] = "test"
+
+    disabled_env = base_env | {"TASKFORGE_DISABLE_DOTENV": "1"}
+    disabled = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=disabled_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert disabled.returncode == 0
+    assert "sentinel-dotenv" not in disabled.stdout
+
+    loaded_env = {
+        key: value for key, value in base_env.items() if key != "TASKFORGE_DISABLE_DOTENV"
+    }
+    loaded = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path,
+        env=loaded_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert loaded.returncode == 0
+    assert "sentinel-dotenv" in loaded.stdout

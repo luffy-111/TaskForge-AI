@@ -13,7 +13,6 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agent.checkpoint import CheckpointManager
@@ -30,11 +29,13 @@ from app.core.body_limit import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import Database
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, RateLimitedError
 from app.core.logging import configure_logging
-from app.core.ratelimit import limiter
 from app.core.redis import RedisClient
 from app.core.responses import failure
+from app.ratelimit.headers import rate_limit_headers
+from app.ratelimit.middleware import IPRateLimitMiddleware
+from app.ratelimit.service import build_rate_limit_service
 from app.services.approval import ApprovalService
 from app.services.finalization import FinalizationService
 from app.services.sse import SSEConnectionManager
@@ -114,6 +115,7 @@ def create_app(
                 },
             )
         app.state.settings = app_settings
+        app.state.rate_limit = None
         app.state.db = Database(app_settings)
         app.state.redis = RedisClient(app_settings)
         app.state.checkpoints = CheckpointManager(app_settings)
@@ -124,6 +126,7 @@ def create_app(
         app.state.coordinator = None
         app.state.runtime_components = None
         try:
+            app.state.rate_limit = build_rate_limit_service(app_settings)
             await app.state.checkpoints.start()
             if app_settings.runtime_enabled:
                 components = runtime_components
@@ -214,8 +217,12 @@ def create_app(
             if components is not None:
                 await components.aclose()
             await app.state.checkpoints.close()
-            await app.state.redis.close()
-            await app.state.db.dispose()
+            try:
+                if app.state.rate_limit is not None:
+                    await app.state.rate_limit.close()
+            finally:
+                await app.state.redis.close()
+                await app.state.db.dispose()
             logger.info("application_stopped")
 
     app = FastAPI(
@@ -227,12 +234,11 @@ def create_app(
         lifespan=lifespan,
     )
 
-    limiter.enabled = app_settings.rate_limit_enabled
-    app.state.limiter = limiter
-
-    # BodyLimit is added before CORS so CORS remains the outer user middleware.
-    # Starlette inserts each new middleware at position 0, so the resulting
-    # stack is ServerError -> CORS -> BodyLimit -> Exception -> Router.
+    # Starlette inserts each new middleware at position 0. Adding IP first,
+    # then BodyLimit, then CORS yields:
+    # ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router.
+    # IP rejection therefore happens before FastAPI reads the request body.
+    app.add_middleware(IPRateLimitMiddleware, settings=app_settings)
     app.add_middleware(BodyLimitMiddleware, settings=app_settings)
     app.add_middleware(
         CORSMiddleware,
@@ -240,23 +246,30 @@ def create_app(
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "Last-Event-ID"],
+        expose_headers=[
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Retry-After",
+        ],
         max_age=3600,
     )
 
     # ---- exception handlers -------------------------------------------------
     @app.exception_handler(AppError)
     async def _app_error_handler(request: Request, exc: AppError) -> JSONResponse:
+        headers: dict[str, str] = {}
+        if isinstance(exc, RateLimitedError):
+            decision = getattr(request.state, "rate_limit_decision", None)
+            headers = (
+                rate_limit_headers(decision, include_retry_after=True)
+                if decision is not None
+                else {"Retry-After": "60"}
+            )
         return JSONResponse(
             status_code=exc.status_code,
             content=failure(exc.code, exc.message, exc.details),
-        )
-
-    @app.exception_handler(RateLimitExceeded)
-    async def _rate_limit_handler(request: Request, exc: RateLimitExceeded) -> JSONResponse:
-        return JSONResponse(
-            status_code=429,
-            content=failure(42901, "Too many requests"),
-            headers={"Retry-After": "60"},
+            headers=headers,
         )
 
     @app.exception_handler(RequestValidationError)

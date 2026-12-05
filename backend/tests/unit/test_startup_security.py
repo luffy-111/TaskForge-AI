@@ -94,6 +94,23 @@ async def test_prod_alias_disabled_body_limit_fails_before_any_resource(
     assert constructed == []
 
 
+async def test_production_disabled_rate_limit_fails_before_any_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed: list[str] = []
+
+    def _record_database(*_args: object, **_kwargs: object) -> None:
+        constructed.append("database")
+
+    monkeypatch.setattr("app.main.Database", _record_database)
+    settings = _production(rate_limit_enabled=False)
+
+    with pytest.raises(SecurityConfigurationError, match="RATE_LIMIT_ENABLED"):
+        await _start(settings)
+
+    assert constructed == []
+
+
 async def test_production_cors_loopback_alias_fails_startup() -> None:
     for origin in (
         "https://localhost.",

@@ -1384,12 +1384,32 @@ Content-Length: 10240
 
 ### 9.1 Rate Limiting
 
-| 接口类型 | 限制 |
-|---|---|
-| 认证接口 | 5 次/分钟/IP |
-| 常规 API | 60 次/分钟/用户 |
-| 文件上传（规划中，未实现） | 10 次/分钟/用户 |
-| SSE 连接 | 5 个并发连接/用户 |
+Batch 03-B-A2 起使用应用内异步限流服务 + Redis Lua，不使用 slowapi 同步 Redis 存储。旧 `app/core/ratelimit.py` 模块已移除，`app.ratelimit` 包是唯一限流实现。认证端点先执行 IP 限流，认证后执行用户级限流；专用业务策略替代普通用户策略，不会同时消耗普通额度。
+
+| 接口类型 | 策略 | 配额 | 维度 | Redis 故障 |
+|---|---|---|---|---|
+| Login | Fixed Window | 5 次/分钟 | IP | Fail-Closed |
+| Register | Fixed Window | 5 次/分钟 | IP | Fail-Closed |
+| Refresh | Fixed Window | 30 次/分钟 | IP | Fail-Closed |
+| 普通 IP 粗限流 | Fixed Window | 300 次/分钟 | IP | Fail-Open |
+| Task Create | Sliding Window Counter | 10 次/分钟 | 用户 | Fail-Closed |
+| Conversation Create | Sliding Window Counter | 10 次/分钟 | 用户 | Fail-Closed |
+| Approval Decision | Sliding Window Counter | 30 次/分钟 | 用户 | Fail-Closed |
+| Run Query | Sliding Window Counter | 120 次/分钟 | 用户 | Fail-Open |
+| SSE Connect | Fixed Window | 10 次/分钟 | 用户 | Fail-Open |
+| 其他已认证 API | Sliding Window Counter | 60 次/分钟 | 用户 | Fail-Open |
+
+- Task Cancel、Logout 使用普通用户策略，Redis 故障时 Fail-Open，认证/权限/状态机仍正常执行。
+- SSE 并发连接仍为每用户 5 条；建立频率与并发连接是两个独立限制。
+- 健康检查不接入限流 Redis；CORS 合法预检不消耗业务配额。
+- 限流拒绝：`429` / `42901`，返回真实计算的 `Retry-After`（向上取整且至少 1 秒），并返回 `X-RateLimit-Limit`、`X-RateLimit-Remaining`、`X-RateLimit-Reset`。
+- Fail-Closed 的 Redis 故障：`503` / `50301`，不得返回伪造的 429。
+- Fail-Open 只跳过限流计数，不绕过认证、权限、任务状态机或其他资源保护；此时不伪造 Redis 剩余额度响应头。
+- IP 使用 ASGI `scope["client"]`，规范化 IPv4/IPv6/IPv4-mapped IPv6；不无条件信任 `X-Forwarded-For`。无有效 client 时使用固定降级身份。
+- 计数器 key 不包含 JWT、Refresh Token、密码、请求体或原始用户标识；用户/IP 使用稳定哈希。
+- Fixed Window 允许窗口交界突发；Sliding Window Counter 是近似计数器，不是精确滑动窗口日志。
+- Redis 不可用时不会回退到本地内存计数器；本地计数器不能表述为分布式配额。
+- production 不允许关闭 `RATE_LIMIT_ENABLED`；启动安全校验 fail-closed。development/test 可显式关闭。
 
 > 文件上传限流与文件接口一样属于规划能力，当前没有可调用端点。
 
@@ -1429,7 +1449,7 @@ Batch 03-B-A1 起，服务在 FastAPI 读取请求体之前执行纯 ASGI 请求
 - 请求体保护不缓冲、不拼接请求体，不改变 SSE 等流式响应；GET/HEAD/OPTIONS 无请求体的读取不受影响。
 - 若服务通过 `root_path` 部署，限额按 Starlette Router 的实际路由路径匹配，`root_path` 前缀不会改变端点限额；非法或不匹配的字符串前缀不会被剥离。
 - production 环境不允许设置 `BODY_LIMIT_ENABLED=false`，启动安全校验会 fail-closed；development/test 可显式关闭。
-- 请求体限制是容量保护，不是请求频率限流；分布式限流尚未实现（见 SECURITY.md 7.2）。
+- 请求体限制是容量保护，不是请求频率限流；频率限流见 9.1。
 - 对不读取请求体的 GET、未知路由和 CORS 预检，服务端只能可靠执行 `Content-Length` 声明检查；实际分块字节仅在业务路由读取请求体时累计。当前没有反向代理/网关层的完整 wire 级保护。
 
 | 类型 | 限制 |

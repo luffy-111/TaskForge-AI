@@ -52,6 +52,7 @@ os.environ["ENVIRONMENT"] = "test"
 os.environ["JWT_SECRET_KEY"] = TEST_SECRET
 os.environ["TASKFORGE_QWEN_ENABLED"] = "false"
 os.environ["TASKFORGE_QWEN_API_KEY"] = ""
+os.environ["TASKFORGE_DISABLE_DOTENV"] = "1"
 
 # Make the whole test process independent of developer .env files. Tests that
 # verify file loading still pass an explicit ``_env_file=`` path, which takes

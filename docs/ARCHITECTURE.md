@@ -112,8 +112,8 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
   - 文件存储（本地文件系统 + 抽象接口）
   - 模型调用（Provider Adapter）
 
-> 当前实现仅包含 PostgreSQL、Redis（仅 readiness）与 Qwen Provider。Milvus、本地文件
-> 存储/Artifact 与长期记忆是冻结的目标能力，尚未接入；不得在项目状态中描述为已交付。
+> 当前实现包含 PostgreSQL、Redis（readiness + 分布式请求限流）与 Qwen Provider。Milvus、
+> 本地文件存储/Artifact 与长期记忆是冻结的目标能力，尚未接入；不得在项目状态中描述为已交付。
 
 ---
 
@@ -125,10 +125,12 @@ TaskForge AI 采用六层架构设计，各层职责明确，依赖方向自上�
 |---|---|
 | 模块路径 | `backend/app/main.py` |
 | 核心职责 | 应用生命周期管理、中间件注册、路由挂载、异常处理 |
-| 关键组件 | FastAPI App 实例、CORS 中间件、`BodyLimitMiddleware`、认证依赖、限流依赖 |
-| 生命周期事件 | startup（数据库连接、恢复检查）、shutdown（资源清理） |
+| 关键组件 | FastAPI App 实例、CORS 中间件、`BodyLimitMiddleware`、`IPRateLimitMiddleware`、认证依赖、用户级限流依赖 |
+| 生命周期事件 | startup（安全校验、限流服务、数据库连接、恢复检查）、shutdown（限流/SSE/Runtime/DB 资源清理） |
 
-**请求体保护**：`backend/app/core/body_limit.py` 的 `BodyLimitMiddleware` 是纯 ASGI 中间件，在 FastAPI 路由读取请求体之前按方法 + 路径执行 16 KiB / 64 KiB / 1 MiB / 8 KiB 分级限制，按实际读取字节数计数分块请求，并施加 10 秒空闲 / 60 秒总读取超时。超限与超时异常继承框架 `HTTPException`，经针对性 handler 返回 413/41301 与 408/40001；它不缓冲请求体、不改变 SSE 流式响应。路径匹配遵循 Starlette 的 `root_path` 语义；production 启动校验禁止关闭该保护。中间件顺序为 `ServerError -> CORS -> BodyLimit -> Exception -> Router`。
+**请求体保护**：`backend/app/core/body_limit.py` 的 `BodyLimitMiddleware` 是纯 ASGI 中间件，在 FastAPI 路由读取请求体之前按方法 + 路径执行 16 KiB / 64 KiB / 1 MiB / 8 KiB 分级限制，按实际读取字节数计数分块请求，并施加 10 秒空闲 / 60 秒总读取超时。超限与超时异常继承框架 `HTTPException`，经针对性 handler 返回 413/41301 与 408/40001；它不缓冲请求体、不改变 SSE 流式响应。路径匹配遵循 Starlette 的 `root_path` 语义；production 启动校验禁止关闭该保护。
+
+**分布式限流**：`backend/app/ratelimit/` 提供异步 `RateLimitService`、策略注册表、独立 `redis.asyncio` 连接池、Redis Lua Fixed/Sliding Window 与 IP 前置中间件。Sliding 计数 Key 使用基于 Redis `TIME` 的绝对过期，覆盖下一窗口的加权参与期；熔断使用 generation + 尝试票据处理取消与迟到结果。中间件顺序为 `ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router`；IP 限流先于请求体读取和认证数据库查询，用户级限流在认证后、业务 Service 前执行。它不修改执行所有权、租约、Dispatcher 公平调度或 SSE 事件语义。
 
 ### 2.2 Application Services
 
@@ -1353,5 +1355,5 @@ Milvus、JWT+Refresh、进程内执行、单主 Agent、Checkpointer 等冻结�
 
 - 单实例、单 Uvicorn Worker；进程内 Semaphore 只限制本进程槽位。
 - 数据库租约 + `lease_generation` 是执行所有权；不是跨进程信号量。
-- SSE 无跨实例广播；Redis 当前只用于 readiness，不参与事件分发。
+- SSE 无跨实例广播；Redis 用于 readiness 与请求限流，不参与事件分发或执行所有权判定。
 - Milvus、长期记忆、文件/Artifact 存储尚未接入。

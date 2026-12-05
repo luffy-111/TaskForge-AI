@@ -489,4 +489,39 @@ git log --oneline -5
   `TaskCreate.config` 64 KiB 限制不覆盖合并后的 `attachment_ids`；5) HTTP/2 仅
   ASGI 层验证；6) `pgserver` GBK 解码线程告警未修复；7) `--lifespan off` 的启动
   安全边界仍然存在；8) Phase 03-A 的独立凭据安全事件未关闭，不得覆盖其历史记录。
+- Phase 03-B Batch A2 Redis 分布式限流（2026-12-05，工作区未提交）：新增
+  `backend/app/ratelimit/` 异步限流包（策略、身份规范化、独立 Redis 连接池、Lua
+  Fixed/Sliding Window、熔断、IP 前置中间件、用户依赖、响应头）。旧
+  `app/core/ratelimit.py`、slowapi 装饰器与 `app.state.limiter` 已移除（slowapi
+  依赖仍保留在依赖清单），认证端点迁移到新 IP 限流器，不存在双限流器；中间件顺序为
+  `ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router`。用户级
+  限流在认证后执行；Task Create/Conversation Create/Approval Decision Fail-Closed，
+  Run Query/SSE Connect/Task Cancel/Logout Fail-Open；生产环境禁止关闭
+  `RATE_LIMIT_ENABLED`。新增子进程 dotenv 隔离入口
+  `TASKFORGE_DISABLE_DOTENV` 与哨兵测试。A2-IT 在用户提供的隔离 Redis 7.4.11
+  （容器 `taskforge-a2-redis-test`，label `purpose=taskforge-a2-acceptance`，
+  Windows `127.0.0.1:16384`）执行真实集成。独立复核 A2-R 发现并保留两项 P1：
+  Sliding Window Key TTL 仅 `window+grace`，上一窗口在下一窗口第 5 秒提前过期，
+  可提前获得完整配额；半开探测被取消时 `CancelledError` 绕开成功/失败路径，
+  永久占用唯一探测资格。A2-R-FIX 已修复：Sliding 使用 Redis `TIME` 计算的
+  `PEXPIREAT` 绝对过期（当前 Key 覆盖下一窗口 + grace），Fixed 保持窗口 + grace；
+  熔断引入 generation + `_AttemptTicket`，旧 generation 迟到结果被忽略，半开取消
+  确定性地重新进入有界 Open 并释放槽位；异常分类仅将 Redis 连接/超时/响应错误、
+  内建超时与 `OSError` 视为基础设施故障，脚本/结构异常单独计数，`AttributeError`
+  等程序缺陷不被 Fail-Open 掩盖；`redis_url` 改为 `SecretStr`（`REDIS_URL`、
+  构造、`model_copy` 兼容，repr/model_dump 不含密码）；失败/恢复测试使用唯一
+  prefix fixture，测试后无残留 Key。真实 Redis：**20 passed**（0 skipped），
+  含 Sliding 参与期限、60s 生产窗口期限、半开取消后真实恢复。门禁：
+  后端统一全量 **1111 passed / 0 skipped**（719.04s，真实 Redis 同进程执行）、
+  A2 专项 **210 passed**、A1 + tests/api **155 passed**；
+  Ruff / Format **255 files**、mypy **132 source files**、lock **102 packages**、
+  `git diff --check` 通过；前端沿用同工作树 Vitest **34 files / 271 passed** 与
+  build 证据。A2-R2 独立复核：真实 Redis **20 passed**、聚焦专项 **151 passed**，
+  TTL 按 Redis TIME 精确验证允许 6 次且 `remaining` 与公式一致；结论 PASS。
+  证据边界：两客户端为同进程独立连接池；故障恢复用 loopback TCP 代理，未停止/
+  重启 Redis 容器；半开取消测试的取消点位于确定性 gate；测试后 DBSIZE=0。
+  报告见 `docs/PHASE_03_B_BATCH_A2_REPORT.md`；阶段状态：
+  **A2-IT = CLOSED、A2-R-FIX = CLOSED、A2-R2 = PASS、A2 工程验收 = CLOSED**
+  （以归档提交成功为前提），**03-B-B = READY_TO_START**。临时 Redis 容器由用户
+  在归档后手动清理。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

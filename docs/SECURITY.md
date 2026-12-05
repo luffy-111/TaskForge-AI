@@ -909,25 +909,62 @@ app.add_middleware(
 
 ### 7.2 Rate Limiting
 
-当前实现为 slowapi + 进程内存储，仅在单进程内按客户端地址计数；它不是跨进程或跨实例的分布式限流。
+Batch 03-B-A2 使用应用内异步 `RateLimitService` + `redis.asyncio` + Redis Lua Script。slowapi 依赖仍保留在依赖清单中（本批次不删除依赖），但旧 `app/core/ratelimit.py` 模块、装饰器与 `app.state.limiter` 已移除，`app.ratelimit` 包是唯一限流实现，不存在双限流器同时扣减。
 
-| 接口类型 | 限制 | 维度 |
-|---|---|---|
-| 登录/注册 | 5 次/分钟 | IP |
-| 常规 API | 60 次/分钟 | 用户 |
-| 文件上传 | 10 次/分钟 | 用户 |
-| SSE 连接 | 5 个并发 | 用户 |
+**中间件顺序**：
 
-**实现**：
-
-```python
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-
-limiter = Limiter(key_func=get_remote_address, headers_enabled=False)
+```text
+ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 ```
 
-**边界**：Batch 03-B-A2 规划的 Redis 分布式限流尚未实现；不得将当前进程内限流描述为全局并发或全局限流语义。
+- IP 限流在 FastAPI 读取请求体、执行 Argon2 或认证数据库查询之前执行。
+- 用户级限流在 `get_current_user` / `get_sse_principal` 完成认证后、业务 Service 之前执行。
+- 签名用户身份只使用认证依赖返回的 `user.id`；不读取客户端提交的 `user_id`、未校验 JWT `sub` 或自定义身份 Header。
+- IP 只使用 ASGI `scope["client"]`，规范化 IPv4/IPv6/IPv4-mapped IPv6；不手动信任 `X-Forwarded-For`，无地址时使用固定 `unknown` 身份。
+- SSE 只在建立连接时扣减一次；心跳与事件轮询不扣减；现有每用户 5 条并发限制保留。
+
+**限流矩阵**：
+
+| 策略 | 算法 | 配额 | 维度 | Redis 故障 |
+|---|---|---:|---|---|
+| Login / Register | Fixed Window | 5/min | IP | Fail-Closed |
+| Refresh | Fixed Window | 30/min | IP | Fail-Closed |
+| 普通 IP | Fixed Window | 300/min | IP | Fail-Open |
+| 普通用户 API | Sliding Window Counter | 60/min | 用户 | Fail-Open |
+| Task Create | Sliding Window Counter | 10/min | 用户 | Fail-Closed |
+| Conversation Create | Sliding Window Counter | 10/min | 用户 | Fail-Closed |
+| Approval Decision | Sliding Window Counter | 30/min | 用户 | Fail-Closed |
+| Run Query | Sliding Window Counter | 120/min | 用户 | Fail-Open |
+| SSE Connect | Fixed Window | 10/min | 用户 | Fail-Open |
+
+专用策略替代普通用户策略；例如 Task Create 只消耗 10/min 额度，不会先被 60/min 普通额度截断。Task Cancel / Logout 使用普通策略并 Fail-Open，确保 Redis 故障时仍能执行重要控制操作。
+
+**原子性与窗口**：
+
+- Lua 内执行 Redis `TIME`、窗口轮转、读取/更新计数、TTL 和决策，返回 `allowed/limit/remaining/reset_at_ms/retry_after_ms`。
+- 使用 Redis 时间作为窗口权威时间，不使用应用实例本地时钟。
+- Fixed Window 允许窗口边界突发；Sliding Window Counter 是近似计数器，不表述为精确滑动窗口日志。
+- Sliding Retry-After 根据加权计数下一次可能通过的时间估算，不只假设下一窗口边界一定通过。
+- 支持 `SCRIPT LOAD` / `EVALSHA`；只在 `NOSCRIPT` 时重新加载一次后执行，不对结果未知的写入无条件重试。
+- Key 命名空间为 `tf:rl:{environment}:v1:{policy}:{dimension}:{subject_hash}`；不写入 JWT、Refresh Token、密码、请求体或原始 subject，不使用 KEYS/SCAN 做正常限流，不执行 FLUSHDB/FLUSHALL。
+- 所有计数 key 有有限 TTL；Sliding 当前 Key 的绝对过期覆盖下一窗口的参与期，上一窗口不会在加权期内提前消失；未知路径归入固定默认策略。
+
+**失败、熔断与错误契约**：
+
+- Redis I/O 默认 100ms，连接不重试放大；单次决策有有界时间预算。
+- 失败连续达到阈值后熔断；半开探测并发受限，成功后自动恢复。
+- 熔断使用 `generation` + 尝试票据：旧 generation 的迟到成功/失败不改变当前状态；半开探测取消会释放资格并重新进入有界 Open，状态转换不在锁内等待网络 I/O。
+- 仅 Redis 连接/超时/响应错误、内建超时与 `OSError` 进入既定 Fail-Open/Fail-Closed；脚本结构异常单独计数；`TypeError`/`AttributeError` 等程序缺陷不被伪装为降级；取消始终传播。
+- Fail-Closed 返回 `503/50301`，不返回伪造的 429。
+- Fail-Open 只跳过计数，不绕过认证、权限、任务状态机或其他资源保护；不返回伪造的配额头。
+- 限流拒绝返回 `429/42901`；`42902` 仍是任务并发限制，二者不互相替换。
+- 所有 429 返回真实 `Retry-After`（至少 1 秒）与 `X-RateLimit-*`；CORS 暴露这些响应头。
+- 故障日志限频、聚合，不打印 subject、Redis URL 或凭据；进程级计数记录失败、拒绝、降级。
+- 不实现本地内存限流回退；不得将本地计数描述为分布式配额。
+- production 不允许关闭 `RATE_LIMIT_ENABLED`；启动安全校验在创建资源前 fail-closed。development/test 可显式关闭。
+- `redis_url` 以 `SecretStr` 保存，`REDIS_URL` 环境变量与既有构造/`model_copy` 用法保持兼容；repr/model_dump 不输出密码，实际客户端使用真实值。
+
+**边界**：当前未实现反向代理/网关层的限流；Redis 为单实例/单逻辑库命名空间，不是多区域配额；真实 Redis 集成测试需要独立 loopback 测试实例，默认测试不会连接开发 Redis。
 
 ### 7.3 请求大小限制
 

@@ -1,10 +1,4 @@
-"""Authentication endpoints (API.md ch.2).
-
-NOTE: This module intentionally does NOT use `from __future__ import annotations`.
-slowapi wraps the endpoints, and FastAPI resolves string annotations against the
-wrapper's globals; string annotations would make the Pydantic body model
-unresolvable and it would be treated as a query parameter.
-"""
+"""Authentication endpoints (API.md ch.2)."""
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -12,7 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, get_settings
 from app.core.config import Settings
-from app.core.ratelimit import limiter
 from app.core.responses import success
 from app.models.user import User
 from app.schemas.auth import (
@@ -38,7 +31,6 @@ def _client_meta(request: Request) -> dict[str, str | None]:
 
 
 @router.post("/register", status_code=201)
-@limiter.limit("5/minute")
 async def register(
     request: Request,
     payload: RegisterRequest,
@@ -54,7 +46,6 @@ async def register(
 
 
 @router.post("/login", status_code=200)
-@limiter.limit("5/minute")
 async def login(
     request: Request,
     payload: LoginRequest,
@@ -73,7 +64,6 @@ async def login(
 
 
 @router.post("/refresh", status_code=200)
-@limiter.limit("30/minute")
 async def refresh(
     request: Request,
     payload: RefreshRequest,
