@@ -75,7 +75,7 @@ def _body(closed: asyncio.Event) -> Any:
 
 class _Lease:
     def __init__(self) -> None:
-        self.manager = SSEConnectionManager(max_connections_per_user=5)
+        self.manager = SSEConnectionManager(max_connections_per_user=5, max_global_connections=1000)
         self.user = uuid.uuid4()
         assert self.manager.acquire(self.user) is AcquireResult.OK
         self.lease = self.manager.lease(self.user)

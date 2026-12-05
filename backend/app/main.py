@@ -13,6 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.agent.checkpoint import CheckpointManager
@@ -29,6 +30,7 @@ from app.core.body_limit import (
 )
 from app.core.config import Settings, get_settings
 from app.core.database import Database
+from app.core.db_errors import database_error_label, is_transient_database_error
 from app.core.exceptions import AppError, RateLimitedError
 from app.core.logging import configure_logging
 from app.core.redis import RedisClient
@@ -120,7 +122,8 @@ def create_app(
         app.state.redis = RedisClient(app_settings)
         app.state.checkpoints = CheckpointManager(app_settings)
         app.state.sse = SSEConnectionManager(
-            max_connections_per_user=app_settings.sse_max_connections_per_user
+            max_connections_per_user=app_settings.sse_max_connections_per_user,
+            max_global_connections=app_settings.sse_max_global_connections,
         )
         sse_signal_restore = _install_sse_shutdown_signal_hook(app.state.sse)
         app.state.coordinator = None
@@ -336,6 +339,40 @@ def create_app(
             status_code=exc.status_code,
             content={"detail": exc.detail},
             headers=exc.headers,
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    async def _database_error_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+        # Pool checkout, lock/statement waits and connection loss are resource
+        # failures, not business capacity rejections. Integrity/programming
+        # errors keep the internal-error boundary and are never disguised as 503.
+        if is_transient_database_error(exc):
+            logger.warning(
+                "database_temporarily_unavailable",
+                extra={"extra_fields": {"category": database_error_label(exc)}},
+            )
+            return JSONResponse(
+                status_code=503,
+                content=failure(50301, "Service temporarily unavailable"),
+            )
+        logger.error(
+            "database_error",
+            extra={"extra_fields": {"category": database_error_label(exc)}},
+        )
+        return JSONResponse(status_code=500, content=failure(50001, "Internal server error"))
+
+    @app.exception_handler(ConnectionError)
+    async def _connection_error_handler(request: Request, exc: ConnectionError) -> JSONResponse:
+        # asyncpg may raise socket-level ConnectionError directly before
+        # SQLAlchemy can wrap it. A refused/reset database socket is a transient
+        # infrastructure failure, not an application 500.
+        logger.warning(
+            "database_connection_unavailable",
+            extra={"extra_fields": {"category": database_error_label(exc)}},
+        )
+        return JSONResponse(
+            status_code=503,
+            content=failure(50301, "Service temporarily unavailable"),
         )
 
     @app.exception_handler(Exception)

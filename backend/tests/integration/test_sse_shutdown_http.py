@@ -59,7 +59,7 @@ def _free_port() -> int:
 
 
 async def _measure_shutdown_over_http() -> tuple[list[str], list[str], int]:
-    manager = SSEConnectionManager(max_connections_per_user=2)
+    manager = SSEConnectionManager(max_connections_per_user=2, max_global_connections=1000)
     user_id = uuid.uuid4()
     access = StreamAccess(
         task_id=uuid.uuid4(),

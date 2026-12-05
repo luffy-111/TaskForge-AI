@@ -599,4 +599,77 @@ git log --oneline -5
     归档提交成功为前提）、03-B-D = READY_TO_START**。C-R 未重跑 1148 项全量；
     前端历史 Vitest **34 files / 271 passed** 与 build 证据保留。剩余 P2/P3 见报告
     P 节；未执行 Git Push，未进入 03-B-D。
+- Phase 03-B Batch D 运行时资源隔离（2026-12-05，工作区未提交）：
+  - D1：业务 Engine 显式 READ COMMITTED；池 20+10、获取 3s；连接默认
+    `statement_timeout=5s` / `lock_timeout=2s`；准入整体业务预算 8s，事务局部
+    应用剩余预算，获取锁后不再把 `lock_timeout` 归零。连接池/锁/语句/连接故障
+    分类为 503/50301，完整性/程序错误不被伪装。
+  - D2：Checkpoint 池默认 1/6/3s；`CheckpointBusyError` 不再继承
+    `CheckpointFenceError`；PoolTimeout/锁等待 → Busy，owner/generation/lease/
+    status/thread → Fence。Runtime 将 Busy 作为 `RuntimeResourceBusyError` 停止当前
+    尝试，不写终态、不重跑图/工具/模型，保留租约等待 Recovery；真实 Fence 仍为
+    `LeaseLostError`。
+  - D3：新增 `TASKFORGE_SSE_MAX_GLOBAL_CONNECTIONS=30`；每用户 5 与全局 30 在同一
+    临界区联合准入，全局拒绝 503/50301、用户上限 429/42901，均在 HTTP 200 前；
+    一次性 lease 幂等释放，SSE 每次查询使用短 Session，不占用 Runtime 槽位。
+  - 新增真实测试：D1 12 项、D2 11 项、D3 SSE 单元/API/真实 Uvicorn 以及 Settings；
+    修复前全量 `uv run --locked pytest -q` **1194 passed / 20 skipped / 2 warnings**
+    （722.54s，exit 0）；Ruff / Format **266 files**、mypy **135 source files**、
+    lock **102 packages**、`git diff --check` 通过。20 项 skipped 为 A2 真实 Redis
+    opt-in，未计为 passed。
+  - 状态 **CLOSED（随 Batch D 最终归档，2026-12-06）**；
+    未修改 Schema/Migration、依赖、A1/A2/B/C 核心契约、Agent Graph、Provider 预算、
+    Checkpoint Fencing、Lease 核心、历史证据或前端；未调用真实 Qwen，未读取真实
+    `.env`，未执行 Git 写操作，未进入 03-B-E。
+- Phase 03-B Batch D-R-FIX（2026-12-05，工作区未提交）：
+  - P1-01：Checkpoint psycopg 池的每个连接通过 `configure` 应用会话级 PostgreSQL
+    `statement_timeout` / `lock_timeout`；`aget_tuple` / `aget` / `alist` / delta 读取、
+    `check()` 的真实表读取与 `setup()` 的 advisory lock 等待均受服务端超时约束；
+    `close()` 使用有界池关闭。fenced 写路径继续使用事务局部更严格超时；真实
+    `ACCESS EXCLUSIVE` 锁竞争下读/管理路径按 1 秒级 `lock_timeout` 返回
+    `CheckpointBusyError`，释放锁后恢复；连接池可继续使用。
+  - P1-02：数据库异常分类不再仅凭 `OperationalError` / `InterfaceError` 类型或隐式
+    `__context__` 判定瞬时资源故障；仅接受 pool timeout、明确 SQLSTATE、
+    SQLAlchemy `connection_invalidated` 和 asyncpg socket `ConnectionError`。
+    `ValueError(context=OperationalError)`、非资源型 `OperationalError` 按普通
+    业务失败处理；真实连接拒绝/终止仍返回有界 503。D-R2-FIX 进一步把 SQLSTATE
+    收紧为可信驱动异常来源，见下条。
+  - P2-01：`checkpoint_lock_timeout_seconds`（1–60）与
+    `checkpoint_statement_timeout_seconds`（1–300）增加构造期上限；GUC 配置错误
+    不伪装为 Busy。
+  - 新增 checkpoint 资源专项 **9 passed**、异常分类专项 **23 passed**、Runtime
+    非资源/上下文终态测试和真实 socket 拒绝 API 503/普通错误 500 测试；聚焦回归
+    **378 passed**（另有 close/API 分类测试单独通过）；最终全量
+    `uv run --locked pytest -q` **1243 passed / 20 skipped / 3 warnings**
+    （728.32s，exit 0）；Ruff / Format **268 files**、mypy **135 source files**、
+    lock **102 packages**、`git diff --check` 通过。20 项 skipped 为 A2 真实 Redis
+    opt-in，未计为 passed。
+  - 状态 **CLOSED（随 Batch D 最终归档，2026-12-06）**；
+    未执行 Git 写操作，未进入 03-B-E。
+- Phase 03-B Batch D-R2-FIX（2026-12-05，工作区未提交）：
+  - 修复 R2-P2-1：SQLSTATE 仅从可信数据库驱动异常（`psycopg.Error`、
+    `asyncpg.PostgresError`）或 SQLAlchemy `DBAPIError.orig` 的真实驱动异常提取；
+    任意应用异常上的 `sqlstate` / `pgcode` 及任意 `orig` 均不被信任；SQLSTATE 校验
+    为五位大写字母数字。普通 `OperationalError` / `InterfaceError`、隐式
+    `__context__` 仍不构成资源证据，`connection_invalidated` 保持独立证据。
+  - 新增/更新分类专项 **57 passed**，API 资源保护 **17 passed**，Runtime 资源隔离
+    **14 passed**，Checkpoint 资源专项 **9 passed**；Checkpoint、Recovery、
+    Approval、Finalization、Graph Handler、Batch B/C、A/A2/SSE 聚焦回归
+    **135 + 167 passed**（命令间存在少量重复文件）。Ruff / Format **268 files**、
+    mypy **135 source files**、lock **102 packages**、`git diff --check` 通过。
+  - R2-P2-2 配置口径撤销：lock 1–60 秒、statement 1–300 秒、pool timeout 大于 0
+    且最大 60 秒；未修改配置。本轮未重跑历史 1243 项全量；A2 真实 Redis 未重跑；
+    未调用真实 Qwen；未执行 Git 写操作；未进入 Batch E。
+  - 报告见 `docs/PHASE_03_B_BATCH_D_R2_FIX_REPORT.md`；状态
+    **CLOSED（随 Batch D 最终归档，2026-12-06）**；D-R3 独立复核 **PASS /
+    ARCHIVE_READY**，D-R3-P2-01（内建 `TimeoutError` 分类范围过宽）保留后续批次，
+    未阻断归档。
+- Phase 03-B Batch D 最终归档（2026-12-06）：
+  - Batch D Implementation = **CLOSED**；Batch D-R2-FIX = **CLOSED**；D-R3 =
+    **PASS / ARCHIVE_READY**；Batch D Engineering Acceptance = **CLOSED**；
+    03-B-D = **CLOSED**；03-B-E = **READY_TO_START（尚未启动，等待负责人授权）**。
+  - D-R3 独立复核：P0 = 0、P1 = 0、P2 = 1（D-R3-P2-01 内建 `TimeoutError` 分类
+    范围过宽，非阻断，未在本轮修复）；P3 保留；核心安全、数据库资源保护、
+    Checkpoint、Runtime、Recovery 回归通过；Ruff、Format、mypy、uv lock 全部通过。
+  - 本轮未执行 Git Push，未启动 Batch E；历史报告、历史问题与原始修复记录保留。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

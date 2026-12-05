@@ -47,6 +47,7 @@ _EVENT_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 class AcquireResult(StrEnum):
     OK = "ok"
     LIMIT = "limit"
+    GLOBAL_LIMIT = "global_limit"
     SHUTDOWN = "shutdown"
 
 
@@ -79,15 +80,20 @@ class ConnectionLease:
 
 
 class SSEConnectionManager:
-    """进程内每用户连接配额与停机协调。
+    """进程内每用户与全局 SSE 连接配额、停机协调。
 
     注意：这是单实例进程内配额，不具备跨进程全局语义；它与 Agent 执行
     Semaphore 是不同概念，绝不占用执行槽位。计数方法全部是同步方法：
     事件循环单线程执行且没有 await 点，因此天然原子。
     """
 
-    def __init__(self, *, max_connections_per_user: int) -> None:
+    def __init__(self, *, max_connections_per_user: int, max_global_connections: int) -> None:
+        if max_connections_per_user < 1:
+            raise ValueError("max_connections_per_user must be >= 1")
+        if max_global_connections < max_connections_per_user:
+            raise ValueError("max_global_connections must be >= max_connections_per_user")
         self._max = max_connections_per_user
+        self._max_global = max_global_connections
         self._counts: dict[uuid.UUID, int] = {}
         self._active = 0
         self._shutdown = asyncio.Event()
@@ -109,6 +115,11 @@ class SSEConnectionManager:
     def acquire(self, user_id: uuid.UUID) -> AcquireResult:
         if self._shutdown.is_set():
             return AcquireResult.SHUTDOWN
+        # Joint admission: per-user and process-wide counters are checked and
+        # incremented in one synchronous critical section. No partial
+        # registration can occur when either limit is reached.
+        if self._active >= self._max_global:
+            return AcquireResult.GLOBAL_LIMIT
         current = self._counts.get(user_id, 0)
         if current >= self._max:
             return AcquireResult.LIMIT
@@ -122,6 +133,9 @@ class SSEConnectionManager:
 
     def release(self, user_id: uuid.UUID) -> None:
         current = self._counts.get(user_id, 0)
+        if current <= 0:
+            # A late/duplicate release must never decrement another connection.
+            return
         if current <= 1:
             self._counts.pop(user_id, None)
         else:

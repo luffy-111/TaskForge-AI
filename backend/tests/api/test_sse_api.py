@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.models.execution_run import ExecutionRun
 from app.repositories.task_event import TaskEventRepository
+from app.services.sse import AcquireResult
 
 TASKS = "/api/v1/tasks"
 
@@ -402,3 +403,101 @@ async def test_response_construction_failure_releases_quota(
     app = _app(client)
     assert app is not None
     assert app.state.sse.active_connections == 0
+
+
+async def test_per_user_sse_capacity_rejection_keeps_429_contract(
+    client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    headers, user_id = await _auth(client)
+    task_id = await _create_task(client, headers)
+    run_id = await _run_id(session_factory, task_id)
+    await _seed_events(
+        session_factory,
+        run_id=run_id,
+        events=[("run_completed", {"final_answer_preview": "ok", "token_usage": None})],
+    )
+    app = _app(client)
+    assert app is not None
+    manager = app.state.sse
+    limit = app.state.settings.sse_max_connections_per_user
+    for _ in range(limit):
+        assert manager.acquire(user_id) is AcquireResult.OK
+    try:
+        response = await client.get(f"/api/v1/runs/{run_id}/stream", headers=headers)
+        assert response.status_code == 429
+        assert response.json()["code"] == 42901
+        assert manager.active_connections == limit
+    finally:
+        for _ in range(limit):
+            manager.release(user_id)
+
+
+async def test_global_sse_capacity_rejection_returns_503_without_registration(
+    client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    headers, _ = await _auth(client)
+    task_id = await _create_task(client, headers)
+    run_id = await _run_id(session_factory, task_id)
+    await _seed_events(
+        session_factory,
+        run_id=run_id,
+        events=[("run_completed", {"final_answer_preview": "ok", "token_usage": None})],
+    )
+    app = _app(client)
+    assert app is not None
+    manager = app.state.sse
+    per_user = app.state.settings.sse_max_connections_per_user
+    holders: list[uuid.UUID] = []
+    try:
+        while manager.active_connections < app.state.settings.sse_max_global_connections:
+            holder = uuid.uuid4()
+            holders.append(holder)
+            for _ in range(per_user):
+                if manager.active_connections >= app.state.settings.sse_max_global_connections:
+                    break
+                assert manager.acquire(holder) is AcquireResult.OK
+        before = manager.active_connections
+        response = await client.get(f"/api/v1/runs/{run_id}/stream", headers=headers)
+        assert response.status_code == 503
+        assert response.json()["code"] == 50301
+        assert manager.active_connections == before
+    finally:
+        for holder in holders:
+            for _ in range(per_user):
+                manager.release(holder)
+
+
+async def test_global_slot_is_released_after_terminal_stream(
+    client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    headers, _ = await _auth(client)
+    task_id = await _create_task(client, headers)
+    run_id = await _run_id(session_factory, task_id)
+    await _seed_events(
+        session_factory,
+        run_id=run_id,
+        events=[("run_completed", {"final_answer_preview": "ok", "token_usage": None})],
+    )
+    app = _app(client)
+    assert app is not None
+    manager = app.state.sse
+    per_user = app.state.settings.sse_max_connections_per_user
+    target = app.state.settings.sse_max_global_connections - 1
+    holders: list[uuid.UUID] = []
+    while manager.active_connections < target:
+        holder = uuid.uuid4()
+        holders.append(holder)
+        for _ in range(per_user):
+            if manager.active_connections >= target:
+                break
+            assert manager.acquire(holder) is AcquireResult.OK
+    baseline = manager.active_connections
+    try:
+        response = await client.get(f"/api/v1/runs/{run_id}/stream", headers=headers)
+        assert response.status_code == 200
+        assert manager.active_connections == baseline
+    finally:
+        for holder in holders:
+            for _ in range(per_user):
+                manager.release(holder)
+        assert manager.active_connections == 0

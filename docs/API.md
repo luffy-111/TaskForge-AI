@@ -562,6 +562,8 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
   已满返回 429；相同 Key 对应不同请求返回 `409` / `40904`。
 - 容量检查与 Task/首个 Run/可选 USER Message 写入在同一数据库事务内完成；全局准入使用
   PostgreSQL 事务级 advisory lock，锁等待超时返回 `503` / `50301`，不是容量 429。
+  Batch 03-B-D 起，数据库连接池获取超时、语句/锁等待超时与连接不可用同样返回
+  `503` / `50301`；准入整体业务预算默认 8 秒，超时后回滚未提交写入。
 - A2 用户级限流在业务幂等与准入判断之前执行，因此 `429` / `42901` 仍可能先于上述业务
   错误返回。
 - Pending 容量拒绝返回真实业务错误，不伪造限流额度头或 `Retry-After`。
@@ -590,7 +592,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 | 401 | 未认证 |
 | 409 | 相同 Idempotency-Key 被用于不同请求 |
 | 429 | 执行中并发、用户 Pending 或全局 Pending 超限，或 A2 限流 |
-| 503 | 准入锁等待超时（服务暂时不可用） |
+| 503 | 准入锁/数据库资源等待超时，或服务暂时不可用 |
 
 **错误码**：
 - 40904：Idempotency-Key 冲突（不同规范化请求）
@@ -598,7 +600,7 @@ Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000
 - 42902：同一用户执行中任务数超限
 - 42903：同一用户 Pending 任务数超限
 - 42904：系统全局 Pending 任务数超限
-- 50301：全局准入锁等待超时
+- 50301：全局准入锁/数据库资源等待超时，或服务暂时不可用
 
 ### 4.2 获取任务列表
 
@@ -973,7 +975,12 @@ Last-Event-ID: 10
 - `task_completed` 要求持久化的 `final_answer_preview` 非空且为字符串；缺失、空白或类型损坏按损坏公开终态处理：发送无 `id` 的 `event: error`（`error_type=event_projection_failed`）后受控关闭，绝不投影为空答案的成功终态。
 - `task_failed.error_message` 只暴露按 `stage_outcome` 映射的稳定用户提示；原始 `failure_reason`（可能含异常/数据库/Provider 诊断）仅保存在数据库，不进入 SSE。
 - CORS 允许 `Authorization` 与 `Last-Event-ID` 同时用于跨域预检；不存在的 `Last-Event-ID` 语义不变。
-- 每用户最多 5 条并发 SSE 连接（HTTP 429 超出）；最长连接 900 秒；SSE 连接与 Agent 执行 Semaphore 相互独立，不占用执行槽位。
+- 每用户最多 5 条并发 SSE 连接（HTTP 429 超出），进程全局默认最多 30 条（HTTP 503 /
+  `50301` 超出）；最长连接 900 秒；SSE 连接与 Agent 执行 Semaphore 相互独立，不占用执行槽位。
+  用户级与全局容量在 HTTP 200 前联合检查，拒绝不产生部分注册。
+- 全局容量拒绝或服务停机返回 `503` / `50301`，客户端按既有限流/重连策略有界重连并以
+  REST 对账；不得当作 Task 执行失败。SSE 每次数据库轮询使用短 Session，空闲与心跳不
+  长期占用数据库连接。
 - 终态 `task_completed` 的 `final_answer` 来自同一终态事务持久化的截断预览（最多 4000 字符）；完整回答由授权 Task 接口读取。
 - 当前生产 Tool Registry 只有 `calculator` 与 `get_current_time`，均不需要审批；`approval_requested/approved/rejected` 只会出现在隔离 E2E 装配的 `test_approval_tool` 场景。
 

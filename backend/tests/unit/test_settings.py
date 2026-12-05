@@ -174,6 +174,74 @@ def test_user_pending_cannot_exceed_global_pending() -> None:
         _settings(max_user_pending_tasks=11, max_global_pending_tasks=10)
 
 
+def test_batch_d_resource_defaults_are_frozen() -> None:
+    settings = _settings()
+    assert settings.database_pool_size == 20
+    assert settings.database_max_overflow == 10
+    assert settings.database_pool_timeout_seconds == 3.0
+    assert settings.database_statement_timeout_seconds == 5.0
+    assert settings.database_lock_timeout_seconds == 2.0
+    assert settings.task_admission_transaction_timeout_seconds == 8.0
+    assert settings.checkpoint_pool_min_size == 1
+    assert settings.checkpoint_pool_max_size == 6
+    assert settings.checkpoint_pool_timeout_seconds == 3.0
+    assert settings.sse_max_connections_per_user == 5
+    assert settings.sse_max_global_connections == 30
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("database_pool_size", 0),
+        ("database_pool_size", 101),
+        ("database_max_overflow", -1),
+        ("database_max_overflow", 101),
+        ("database_pool_timeout_seconds", 0),
+        ("database_pool_timeout_seconds", float("inf")),
+        ("database_statement_timeout_seconds", 0),
+        ("database_lock_timeout_seconds", 0),
+        ("task_admission_transaction_timeout_seconds", 0),
+        ("checkpoint_pool_timeout_seconds", 0),
+        ("checkpoint_lock_timeout_seconds", 0),
+        ("checkpoint_lock_timeout_seconds", -1),
+        ("checkpoint_lock_timeout_seconds", 61),
+        ("checkpoint_lock_timeout_seconds", 10**12),
+        ("checkpoint_lock_timeout_seconds", float("inf")),
+        ("checkpoint_statement_timeout_seconds", 0),
+        ("checkpoint_statement_timeout_seconds", -1),
+        ("checkpoint_statement_timeout_seconds", 301),
+        ("checkpoint_statement_timeout_seconds", 10**12),
+        ("checkpoint_statement_timeout_seconds", float("nan")),
+        ("sse_max_global_connections", 0),
+    ],
+)
+def test_batch_d_resource_config_validation(field: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+def test_checkpoint_timeout_maxima_are_accepted() -> None:
+    settings = _settings(
+        checkpoint_lock_timeout_seconds=60,
+        checkpoint_statement_timeout_seconds=300,
+    )
+    assert settings.checkpoint_lock_timeout_seconds == 60
+    assert settings.checkpoint_statement_timeout_seconds == 300
+
+
+def test_admission_transaction_budget_must_cover_lock_wait() -> None:
+    with pytest.raises(ValidationError, match="task_admission_transaction_timeout_seconds"):
+        _settings(
+            task_admission_lock_timeout_seconds=5,
+            task_admission_transaction_timeout_seconds=4,
+        )
+
+
+def test_global_sse_capacity_must_cover_per_user_capacity() -> None:
+    with pytest.raises(ValidationError, match="sse_max_global_connections"):
+        _settings(sse_max_connections_per_user=5, sse_max_global_connections=4)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

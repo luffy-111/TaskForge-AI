@@ -95,8 +95,8 @@ class CheckpointFenceError(CheckpointError):
     """The write was rejected because the execution fence is no longer valid."""
 
 
-class CheckpointBusyError(CheckpointFenceError):
-    """The lock or statement timed out; no checkpoint write was committed."""
+class CheckpointBusyError(CheckpointError):
+    """A transient checkpoint resource failure; NOT evidence of a lost lease."""
 
 
 class CheckpointThreadMismatchError(CheckpointError):
@@ -186,11 +186,21 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
         self._assert_thread(config)
-        return await super().aget_tuple(config)
+        try:
+            return await super().aget_tuple(config)
+        except (PoolTimeout, psycopg.OperationalError) as exc:
+            raise CheckpointBusyError("Checkpoint read could not acquire a connection") from exc
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as exc:
+            raise CheckpointBusyError("Checkpoint read timed out") from exc
 
     async def aget(self, config: RunnableConfig) -> Checkpoint | None:
         self._assert_thread(config)
-        return await super().aget(config)
+        try:
+            return await super().aget(config)
+        except (PoolTimeout, psycopg.OperationalError) as exc:
+            raise CheckpointBusyError("Checkpoint read could not acquire a connection") from exc
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as exc:
+            raise CheckpointBusyError("Checkpoint read timed out") from exc
 
     async def alist(
         self,
@@ -203,14 +213,29 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
         self._assert_thread(config)
         if before is not None:
             self._assert_thread(before)
-        async for item in super().alist(config, filter=filter, before=before, limit=limit):
-            yield item
+        try:
+            async for item in super().alist(config, filter=filter, before=before, limit=limit):
+                yield item
+        except (PoolTimeout, psycopg.OperationalError) as exc:
+            raise CheckpointBusyError("Checkpoint list could not acquire a connection") from exc
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as exc:
+            raise CheckpointBusyError("Checkpoint list timed out") from exc
 
     async def aget_delta_channel_history(
         self, *, config: RunnableConfig, channels: Sequence[str]
     ) -> dict[str, DeltaChannelHistory]:
         self._assert_thread(config)
-        result = await super().aget_delta_channel_history(config=config, channels=channels)
+        try:
+            result = await super().aget_delta_channel_history(
+                config=config,
+                channels=channels,
+            )
+        except (PoolTimeout, psycopg.OperationalError) as exc:
+            raise CheckpointBusyError(
+                "Checkpoint delta history read could not acquire a connection"
+            ) from exc
+        except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as exc:
+            raise CheckpointBusyError("Checkpoint delta history read timed out") from exc
         return dict(result)
 
     # ---- fenced write path -------------------------------------------------
@@ -277,12 +302,18 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
                             if asyncio.iscoroutine(hook_result):
                                 await hook_result
                         yield conn
-                except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled) as exc:
+                except (
+                    psycopg.errors.LockNotAvailable,
+                    psycopg.errors.QueryCanceled,
+                    psycopg.OperationalError,
+                ) as exc:
                     raise CheckpointBusyError(
-                        "Checkpoint write timed out waiting for the execution fence"
+                        "Checkpoint write could not complete due to a transient resource wait"
                     ) from exc
         except PoolTimeout as exc:
             raise CheckpointBusyError("Checkpoint connection pool timed out") from exc
+        except psycopg.OperationalError as exc:
+            raise CheckpointBusyError("Checkpoint connection is unavailable") from exc
 
     def _assert_fence_row(self, row: dict[str, Any] | None, db_now: Any) -> None:
         if row is None:
@@ -351,6 +382,25 @@ class CheckpointManager:
             raise CheckpointDisabledError("CheckpointManager has not been started")
         return self._pool
 
+    async def _configure_connection(self, conn: AsyncConnection[DictRow]) -> None:
+        """Apply server-side statement and lock bounds to every pooled connection.
+
+        These are session-level PostgreSQL settings, not Python-side timeouts.
+        The fenced write path still applies tighter transaction-local settings;
+        those overrides are reset on COMMIT/ROLLBACK while these defaults remain
+        available for reads, schema checks and setup/advisory-lock waits.
+        """
+        statement_ms = max(1, int(self.settings.checkpoint_statement_timeout_seconds) * 1000)
+        lock_ms = max(1, int(self.settings.checkpoint_lock_timeout_seconds) * 1000)
+        await conn.execute(
+            "SELECT set_config('statement_timeout', %s, false)",
+            (f"{statement_ms}ms",),
+        )
+        await conn.execute(
+            "SELECT set_config('lock_timeout', %s, false)",
+            (f"{lock_ms}ms",),
+        )
+
     async def start(self, *, verify: bool = True) -> None:
         if not self.enabled:
             return
@@ -367,6 +417,7 @@ class CheckpointManager:
                 "prepare_threshold": 0,
                 "row_factory": dict_row,
             },
+            configure=self._configure_connection,
             timeout=self.settings.checkpoint_pool_timeout_seconds,
         )
         await pool.open(wait=True, timeout=self.settings.checkpoint_pool_timeout_seconds)
@@ -383,37 +434,63 @@ class CheckpointManager:
     async def close(self) -> None:
         pool, self._pool = self._pool, None
         if pool is not None:
-            await pool.close()
+            try:
+                await pool.close(timeout=self.settings.checkpoint_pool_timeout_seconds)
+            except Exception:  # noqa: BLE001 - shutdown must not hang or mask exit
+                logger.warning("checkpoint_pool_close_failed")
 
     async def check(self) -> None:
         """Read-only schema check. Never executes DDL."""
         pool = self.pool
-        async with pool.connection() as conn:
-            for table in CHECKPOINT_TABLES:
-                row = await (
-                    await conn.execute(
-                        "SELECT to_regclass(%s) IS NOT NULL AS present",
-                        (table,),
-                    )
-                ).fetchone()
-                if not row or not row["present"]:
-                    raise CheckpointSchemaError(
-                        f"Checkpoint table '{table}' is missing; run "
-                        "`python -m app.agent.checkpoint_cli setup` first"
-                    )
+        try:
+            async with pool.connection() as conn:
+                for table in CHECKPOINT_TABLES:
+                    row = await (
+                        await conn.execute(
+                            "SELECT to_regclass(%s) IS NOT NULL AS present",
+                            (table,),
+                        )
+                    ).fetchone()
+                    if not row or not row["present"]:
+                        raise CheckpointSchemaError(
+                            f"Checkpoint table '{table}' is missing; run "
+                            "`python -m app.agent.checkpoint_cli setup` first"
+                        )
+                # A real table read makes the schema check participate in
+                # relation-lock waits, so the pool-level lock_timeout applies.
+                await conn.execute("SELECT 1 FROM checkpoints LIMIT 1")
+        except (
+            PoolTimeout,
+            psycopg.errors.LockNotAvailable,
+            psycopg.errors.QueryCanceled,
+            psycopg.OperationalError,
+        ) as exc:
+            raise CheckpointBusyError(
+                "Checkpoint schema check could not complete due to a transient resource wait"
+            ) from exc
 
     async def setup(self) -> None:
         """Idempotent DDL through the official saver, serialised by advisory lock."""
         pool = self.pool
-        async with pool.connection() as conn:
-            await conn.execute("SELECT pg_advisory_lock(%s)", (CHECKPOINT_SETUP_ADVISORY_LOCK,))
-            try:
-                saver = AsyncPostgresSaver(conn=conn)
-                await saver.setup()
-            finally:
-                await conn.execute(
-                    "SELECT pg_advisory_unlock(%s)", (CHECKPOINT_SETUP_ADVISORY_LOCK,)
-                )
+        try:
+            async with pool.connection() as conn:
+                await conn.execute("SELECT pg_advisory_lock(%s)", (CHECKPOINT_SETUP_ADVISORY_LOCK,))
+                try:
+                    saver = AsyncPostgresSaver(conn=conn)
+                    await saver.setup()
+                finally:
+                    await conn.execute(
+                        "SELECT pg_advisory_unlock(%s)", (CHECKPOINT_SETUP_ADVISORY_LOCK,)
+                    )
+        except (
+            PoolTimeout,
+            psycopg.errors.LockNotAvailable,
+            psycopg.errors.QueryCanceled,
+            psycopg.OperationalError,
+        ) as exc:
+            raise CheckpointBusyError(
+                "Checkpoint setup could not complete due to a transient resource wait"
+            ) from exc
 
     def fenced(
         self,

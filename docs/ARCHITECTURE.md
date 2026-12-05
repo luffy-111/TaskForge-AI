@@ -903,6 +903,13 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 | max_user_concurrent | 3 | 单用户最大并发任务数 |
 | max_user_pending_tasks | 10 | 单用户待执行（Pending）任务准入上限 |
 | max_global_pending_tasks | 100 | 系统全局待执行（Pending）任务准入上限 |
+| database_pool_size / max_overflow | 20 / 10 | SQLAlchemy 业务连接池容量（有界） |
+| database_pool_timeout_seconds | 3 | 业务连接池获取上界 |
+| database_statement_timeout_seconds | 5 | 业务连接默认语句上界 |
+| database_lock_timeout_seconds | 2 | 业务连接默认锁等待上界 |
+| task_admission_transaction_timeout_seconds | 8 | 准入临界区业务预算 |
+| checkpoint pool min / max / timeout | 1 / 6 / 3 | 独立 psycopg Checkpoint 池 |
+| sse_max_connections_per_user / global | 5 / 30 | 进程内 SSE 连接联合准入 |
 | task_timeout | 1800 | 单任务最大执行时间（秒） |
 | step_timeout | 300 | 单步骤最大执行时间（秒） |
 | tool_timeout | 60 | 单工具调用超时时间（秒） |
@@ -929,6 +936,48 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
     Running/Waiting Approval 恢复和终态修复不进入公平轮转，也不被公平性延迟。
   - 禁用/软删除用户不会被新 Pending Claim 领取；其历史 Task/Run 保留，Batch B Pending
     容量统计不变，因此仍可能占用全局 Pending 名额（账号生命周期治理的遗留项）。
+- PostgreSQL 资源保护（Batch 03-B-D）：
+  - 业务 SQLAlchemy Engine 显式使用 `READ COMMITTED`，不依赖服务器默认隔离级别；
+    连接池 `pool_size=20`、`max_overflow=10`、`pool_timeout=3s`，均为有限值。
+  - 业务连接默认 `statement_timeout=5s`、`lock_timeout=2s`；连接建立超时与池获取
+    超时同样有界。超时只影响业务池，不套用到 Alembic、Checkpoint 或管理操作。
+  - Task 准入整体业务预算默认 8 秒，用单调时钟覆盖全局锁等待、用户行锁、COUNT、
+    INSERT、外键检查与 Message 写入；每次数据库操作组前将剩余预算作为事务局部
+    `statement_timeout` / `lock_timeout` 应用。获取锁后不再把 `lock_timeout` 恢复为 0。
+    这是操作级预算，不是严格整体 wall-clock 硬截止：同一组内多条 SQL 可分别消耗
+    该语句超时，整体耗时可能超过 8 秒；已发出 COMMIT 的结果不确定时不得自动重放
+    非幂等创建。
+  - 连接池耗尽、锁/语句等待、死锁、内建 socket/操作 `TimeoutError` 与已确认的连接
+    失效（含 asyncpg 直接抛出的 socket `ConnectionError`）映射为 `503/50301`；仅凭
+    `OperationalError` / `InterfaceError` 类型或隐式 `__context__` 不构成瞬时资源证据。
+    内建 `TimeoutError` 在分类函数中视为瞬时；裸异常若绕过 SQLAlchemy 数据库异常
+    包装，仍按既有通用异常边界处理。SQLSTATE 只从可信驱动异常（`psycopg.Error`、
+    `asyncpg.PostgresError`）或 SQLAlchemy `DBAPIError.orig` 的真实驱动异常提取，
+    并校验五位大写字母数字格式；任意异常上同名属性或任意 `orig` 属性不被信任。
+    完整性错误、编程错误和非资源型数据库错误保持 500，不被伪装成 503，也不做
+    无条件事务重试。`57014` 只按查询取消分类，不推断一定是 statement_timeout。
+- Checkpoint 故障隔离（Batch 03-B-D）：
+  - 官方 psycopg 池独立于 SQLAlchemy，默认 `min_size=1`、`max_size=6`、
+    `timeout=3s`；总连接上界为业务池 30 + Checkpoint 6（另加管理与测试连接）。
+  - 每个池连接通过 `configure` 设置会话级 PostgreSQL `statement_timeout` 与
+    `lock_timeout`；`aget_tuple` / `aget` / `alist` / delta 读取、`check()` 和
+    `setup()` 的 SQL 与 advisory lock 等待均受服务端超时约束。fenced 写路径继续使用
+    更严格的事务局部设置，COMMIT/ROLLBACK 后恢复会话默认值。
+  - 池获取超时、锁/语句等待与连接不可用为 `CheckpointBusyError`；owner/generation/
+    lease/thread/status 校验失败为 `CheckpointFenceError`。前者不是失去租约的证据，
+    Runtime 停止当前尝试但不写终态；后者仍转为 `LeaseLostError`。
+  - `check()` 在 schema 存在后执行一次真实表读取，使启动校验参与 relation lock 等待；
+    `setup()` 的 advisory lock 等待同样有界。`close()` 使用有界池关闭。
+  - fence 校验与官方 `aput`/`aput_writes` 仍在同一连接、同一事务、同一 Run 行锁内；
+    资源故障处理不移动 fence 检查、不提前释放仍可能有效的租约。
+- SSE 资源保护（Batch 03-B-D）：
+  - 每用户 5 条、进程全局 30 条默认上限；用户级与全局计数在同一同步临界区联合
+    准入，任一上限拒绝都不发生部分注册。全局拒绝返回 `503/50301`，用户上限保留
+    `429/42901`；两者都先于 HTTP 200 与 SSE 响应建立。
+  - 每条连接持有一次性 lease，响应/生成器/停机路径幂等释放；用户计数归零即清理
+    用户状态。全局计数与 Runtime Semaphore 独立，SSE 不占用执行槽位。
+  - SSE 每次数据库轮询使用短 Session，空闲与心跳期间不持有数据库连接；数据库不可用
+    只产生有界错误/断开，不伪造 Task/Run 终态。
 - 任务超时：asyncio.wait_for
 - 工具超时：httpx timeout + asyncio.wait_for
 
@@ -1117,8 +1166,12 @@ HTTP text/event-stream
   终态事件排空后关闭连接。
 - REST 是 Task/Run/Step/Tool/Token/最终回答的权威来源；SSE 只改变实时展示，
   不用 SSE 预览拼装完整 `final_answer`，也不用 SSE 计算 Token。
-- 每用户最多 5 条并发连接（超出 HTTP 429）；单连接最长 900 秒；发送有超时上界。
-- `SSEConnectionManager` 只管理每用户连接配额与停机协调，不管理事件广播。
+- 每用户最多 5 条并发连接（超出 HTTP 429），进程全局默认最多 30 条（超出
+  `503/50301`）；单连接最长 900 秒；发送有超时上界。用户级与全局容量在返回
+  HTTP 200 前联合检查，拒绝不产生部分注册。
+- `SSEConnectionManager` 只管理每用户/全局连接配额与停机协调，不管理事件广播。
+- 每条 SSE 数据库轮询使用短 Session，空闲等待与心跳不持有数据库连接；数据库不可用
+  只产生有界错误/断开，不伪造终态。
 - 单实例、无跨实例实时广播；不得宣称 SSE 具备跨进程全局能力。
 
 ### 5.10 风险与限制

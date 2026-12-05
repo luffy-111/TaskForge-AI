@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.admission import (
     acquire_global_task_admission_lock,
     acquire_user_admission_row_lock,
+    begin_task_admission_budget,
 )
 from app.core.config import Settings
 from app.core.exceptions import (
@@ -37,6 +38,9 @@ MAX_EXECUTING_TASKS = 3
 DEFAULT_MAX_USER_PENDING = 10
 DEFAULT_MAX_GLOBAL_PENDING = 100
 DEFAULT_ADMISSION_LOCK_TIMEOUT_SECONDS = 2.0
+DEFAULT_ADMISSION_TRANSACTION_TIMEOUT_SECONDS = 8.0
+DEFAULT_DATABASE_STATEMENT_TIMEOUT_SECONDS = 5.0
+DEFAULT_DATABASE_LOCK_TIMEOUT_SECONDS = 2.0
 VALID_STATUSES = {
     "pending",
     "running",
@@ -73,6 +77,21 @@ class TaskService:
             settings.task_admission_lock_timeout_seconds
             if settings is not None
             else DEFAULT_ADMISSION_LOCK_TIMEOUT_SECONDS
+        )
+        self.admission_transaction_timeout = (
+            settings.task_admission_transaction_timeout_seconds
+            if settings is not None
+            else DEFAULT_ADMISSION_TRANSACTION_TIMEOUT_SECONDS
+        )
+        self.database_statement_timeout = (
+            settings.database_statement_timeout_seconds
+            if settings is not None
+            else DEFAULT_DATABASE_STATEMENT_TIMEOUT_SECONDS
+        )
+        self.database_lock_timeout = (
+            settings.database_lock_timeout_seconds
+            if settings is not None
+            else DEFAULT_DATABASE_LOCK_TIMEOUT_SECONDS
         )
         self.tasks = TaskRepository(session, user_id)
         self.conversations = ConversationRepository(session, user_id)
@@ -112,16 +131,28 @@ class TaskService:
 
         # 全局准入锁串行化“容量检查 + 写入”；不同用户持有不同 User 行锁
         # 并不能保护同一全局容量。锁只覆盖本短事务，不调用 Redis/Qwen。
+        admission_budget = await begin_task_admission_budget(
+            self.session,
+            total_seconds=self.admission_transaction_timeout,
+            default_lock_timeout_seconds=self.database_lock_timeout,
+            statement_timeout_seconds=self.database_statement_timeout,
+        )
         await acquire_global_task_admission_lock(
             self.session, timeout_seconds=self.admission_lock_timeout
         )
 
-        # 与 Dispatcher 的 claim_next_pending 共用同一用户行锁，避免
+        # 与 Dispatcher 的 claim_pending_candidate 共用同一用户行锁，避免
         # “先 COUNT 再写入”被并发请求绕过；同样使用有界等待。
+        await admission_budget.apply_lock_wait(
+            self.session, lock_timeout_seconds=self.admission_lock_timeout
+        )
         if not await acquire_user_admission_row_lock(
             self.session, self.user_id, timeout_seconds=self.admission_lock_timeout
         ):
             raise NotFoundError("User not found")
+        # 锁已获取。后续 COUNT、INSERT、FK 与 Message 写入仍共享同一整体
+        # 业务预算，且 lock_timeout 恢复到普通数据库默认值而不是 0。
+        await admission_budget.apply(self.session)
 
         # 等待全局准入锁期间，相同幂等键可能已被其他事务创建并提交。
         if idempotency_key:
@@ -131,6 +162,7 @@ class TaskService:
                     raise IdempotencyConflictError()
                 return existing, False
 
+        await admission_budget.apply(self.session)
         if await self.tasks.count_executing(self.user_id) >= self.max_executing_tasks:
             raise TaskConcurrencyLimitError()
         if await self.tasks.count_pending(self.user_id) >= self.max_user_pending:
@@ -138,6 +170,7 @@ class TaskService:
         if await self.tasks.count_global_pending() >= self.max_global_pending:
             raise GlobalPendingLimitError()
 
+        await admission_budget.apply(self.session)
         if idempotency_key:
             task, created = await self.tasks.create_idempotent(
                 user_id=self.user_id,
@@ -162,10 +195,12 @@ class TaskService:
             created = True
 
         # Task → 首个 Run：同一事务；提交由调用方负责。
+        await admission_budget.apply(self.session)
         await self.runs.create_initial(task_id=task.id)
 
         # USER Message 与 Task/Run 同事务；数据库唯一索引保证一个 Task 只有一条。
         if payload.conversation_id is not None:
+            await admission_budget.apply(self.session)
             await self.messages.create_message(
                 conversation_id=payload.conversation_id,
                 role="user",

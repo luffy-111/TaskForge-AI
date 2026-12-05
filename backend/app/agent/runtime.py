@@ -19,6 +19,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphRecursionError
 from langgraph.types import Command
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.budget import (
@@ -37,6 +38,7 @@ from app.agent.errors import (
     GraphShutdownError,
     LeaseLostError,
     RuntimeNotConfiguredError,
+    RuntimeResourceBusyError,
 )
 from app.agent.fencing import lock_run_fenced
 from app.agent.graph import GraphFactory
@@ -55,6 +57,7 @@ from app.agent.verification import (
     VerificationStore,
 )
 from app.core.config import Settings
+from app.core.db_errors import is_transient_database_error
 from app.core.execution_errors import (
     BudgetExceededError,
     BudgetPersistenceError,
@@ -137,6 +140,10 @@ class GraphExecutionHandler:
             run_info = await self._load_run_info(context)
         except LeaseLostError:
             raise
+        except SQLAlchemyError as exc:
+            if is_transient_database_error(exc):
+                raise RuntimeResourceBusyError("run context database is temporarily busy") from exc
+            return self._stage_failure(f"run_context_unavailable:{type(exc).__name__}")
         except Exception as exc:  # noqa: BLE001 - 数据不一致必须转为受控结果
             return self._stage_failure(f"run_context_unavailable:{type(exc).__name__}")
 
@@ -161,8 +168,21 @@ class GraphExecutionHandler:
         except LeaseLostError:
             raise
         except BudgetPersistenceError as exc:
+            if is_transient_database_error(exc):
+                raise RuntimeResourceBusyError(
+                    "budget persistence database is temporarily busy"
+                ) from exc
             return self._stage_failure(
                 f"budget_initialization_failed:{exc}", stage_outcome="execution_blocked"
+            )
+        except SQLAlchemyError as exc:
+            if is_transient_database_error(exc):
+                raise RuntimeResourceBusyError(
+                    "budget initialization database is temporarily busy"
+                ) from exc
+            return self._stage_failure(
+                f"budget_initialization_error:{type(exc).__name__}",
+                stage_outcome="execution_blocked",
             )
         except Exception as exc:  # noqa: BLE001 - 初始化失败必须受控
             return self._stage_failure(
@@ -203,6 +223,15 @@ class GraphExecutionHandler:
             raise
         except DeadlineExceededError as exc:
             return self._stage_failure(str(exc), stage_outcome="deadline_exceeded")
+        except SQLAlchemyError as exc:
+            if is_transient_database_error(exc):
+                raise RuntimeResourceBusyError(
+                    "tool reconciliation database is temporarily busy"
+                ) from exc
+            return self._stage_failure(
+                f"tool_reconciliation_failed:{type(exc).__name__}",
+                stage_outcome="execution_blocked",
+            )
         except Exception as exc:  # noqa: BLE001 - reconciliation failure is controlled
             return self._stage_failure(
                 f"tool_reconciliation_failed:{type(exc).__name__}",
@@ -260,7 +289,13 @@ class GraphExecutionHandler:
                 input_state = initial
             result = await self._invoke_with_shutdown(graph, input_state, config, context)
             final_snapshot = await graph.aget_state(config)
-        except (CheckpointFenceError, CheckpointBusyError) as exc:
+        except CheckpointBusyError as exc:
+            # A pool/lock/statement wait is a transient resource failure. It is
+            # not evidence that this executor lost the fence. Stop the attempt
+            # without a terminal write and let lease expiry + Recovery take
+            # over from the last durable checkpoint.
+            raise RuntimeResourceBusyError(f"checkpoint resource busy: {exc}") from exc
+        except CheckpointFenceError as exc:
             raise LeaseLostError(f"checkpoint fence rejected the execution: {exc}") from exc
         except GraphShutdownError as exc:
             raise asyncio.CancelledError() from exc
@@ -277,7 +312,15 @@ class GraphExecutionHandler:
         except BudgetExceededError as exc:
             return self._stage_failure(str(exc), stage_outcome="budget_exhausted")
         except BudgetPersistenceError as exc:
+            if is_transient_database_error(exc):
+                raise RuntimeResourceBusyError(
+                    "graph persistence database is temporarily busy"
+                ) from exc
             return self._stage_failure(str(exc), stage_outcome="execution_blocked")
+        except SQLAlchemyError as exc:
+            if is_transient_database_error(exc):
+                raise RuntimeResourceBusyError("graph database is temporarily busy") from exc
+            return self._stage_failure(f"graph_error:{type(exc).__name__}")
         except asyncio.CancelledError:
             raise
         except LeaseLostError:

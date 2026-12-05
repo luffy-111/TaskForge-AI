@@ -62,7 +62,7 @@ _SSE_ERRORS: dict[int | str, dict[str, Any]] = {
     403: {"model": ErrorEnvelope, "description": "账户不可用"},
     404: {"model": ErrorEnvelope, "description": "资源不存在"},
     429: {"model": ErrorEnvelope, "description": "SSE 并发连接超限"},
-    503: {"model": ErrorEnvelope, "description": "服务正在停机"},
+    503: {"model": ErrorEnvelope, "description": "服务停机或全局 SSE 连接容量不足"},
 }
 
 
@@ -250,6 +250,8 @@ async def stream_run_events(
     acquired = manager.acquire(principal.user_id)
     if acquired is AcquireResult.LIMIT:
         raise RateLimitedError("Too many concurrent SSE connections")
+    if acquired is AcquireResult.GLOBAL_LIMIT:
+        raise ServiceUnavailableError("SSE connection capacity is temporarily unavailable")
     if acquired is AcquireResult.SHUTDOWN:
         raise ServiceUnavailableError("Server is shutting down")
     lease = manager.lease(principal.user_id)

@@ -143,8 +143,31 @@ class Settings(BaseSettings):
         repr=False,
         exclude=True,
     )
-    database_pool_size: int = 20
-    database_max_overflow: int = 10
+    database_pool_size: int = Field(default=20, ge=1, le=100, validation_alias="DATABASE_POOL_SIZE")
+    database_max_overflow: int = Field(
+        default=10, ge=0, le=100, validation_alias="DATABASE_MAX_OVERFLOW"
+    )
+    database_pool_timeout_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        le=60,
+        allow_inf_nan=False,
+        validation_alias="DATABASE_POOL_TIMEOUT_SECONDS",
+    )
+    database_statement_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=300,
+        allow_inf_nan=False,
+        validation_alias="DATABASE_STATEMENT_TIMEOUT_SECONDS",
+    )
+    database_lock_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=60,
+        allow_inf_nan=False,
+        validation_alias="DATABASE_LOCK_TIMEOUT_SECONDS",
+    )
     database_echo: bool = False
 
     # Redis
@@ -192,6 +215,16 @@ class Settings(BaseSettings):
         le=30,
         allow_inf_nan=False,
         validation_alias="TASK_ADMISSION_LOCK_TIMEOUT_SECONDS",
+    )
+    # Overall business budget for the admission critical section, from the
+    # global lock wait through the Task/Run/Message writes. This is not an
+    # unconditional hard deadline for an already-issued COMMIT.
+    task_admission_transaction_timeout_seconds: float = Field(
+        default=8.0,
+        gt=0,
+        le=60,
+        allow_inf_nan=False,
+        validation_alias="TASK_ADMISSION_TRANSACTION_TIMEOUT_SECONDS",
     )
 
     # Batch 03-B-A2 asynchronous Redis rate limiting. Limits are per minute;
@@ -365,6 +398,14 @@ class Settings(BaseSettings):
         le=100,
         validation_alias="TASKFORGE_SSE_MAX_CONNECTIONS_PER_USER",
     )
+    # Process-wide cap for the single-instance deployment. It is enforced
+    # together with the per-user cap before the HTTP 200 response is created.
+    sse_max_global_connections: int = Field(
+        default=30,
+        ge=1,
+        le=10_000,
+        validation_alias="TASKFORGE_SSE_MAX_GLOBAL_CONNECTIONS",
+    )
     sse_max_connection_seconds: float = Field(
         default=900.0,
         gt=0,
@@ -407,19 +448,35 @@ class Settings(BaseSettings):
     # LangGraph PostgreSQL checkpointer. Namespaced to avoid shared-host clashes.
     checkpoint_enabled: bool = Field(default=True, validation_alias="TASKFORGE_CHECKPOINT_ENABLED")
     checkpoint_pool_min_size: int = Field(
-        default=1, validation_alias="TASKFORGE_CHECKPOINT_POOL_MIN_SIZE"
+        default=1,
+        ge=1,
+        le=100,
+        validation_alias="TASKFORGE_CHECKPOINT_POOL_MIN_SIZE",
     )
     checkpoint_pool_max_size: int = Field(
-        default=4, validation_alias="TASKFORGE_CHECKPOINT_POOL_MAX_SIZE"
+        default=6,
+        ge=1,
+        le=100,
+        validation_alias="TASKFORGE_CHECKPOINT_POOL_MAX_SIZE",
     )
     checkpoint_pool_timeout_seconds: float = Field(
-        default=10.0, validation_alias="TASKFORGE_CHECKPOINT_POOL_TIMEOUT_SECONDS"
+        default=3.0,
+        gt=0,
+        le=60,
+        allow_inf_nan=False,
+        validation_alias="TASKFORGE_CHECKPOINT_POOL_TIMEOUT_SECONDS",
     )
     checkpoint_lock_timeout_seconds: int = Field(
-        default=5, validation_alias="TASKFORGE_CHECKPOINT_LOCK_TIMEOUT_SECONDS"
+        default=5,
+        gt=0,
+        le=60,
+        validation_alias="TASKFORGE_CHECKPOINT_LOCK_TIMEOUT_SECONDS",
     )
     checkpoint_statement_timeout_seconds: int = Field(
-        default=30, validation_alias="TASKFORGE_CHECKPOINT_STATEMENT_TIMEOUT_SECONDS"
+        default=30,
+        gt=0,
+        le=300,
+        validation_alias="TASKFORGE_CHECKPOINT_STATEMENT_TIMEOUT_SECONDS",
     )
     checkpoint_setup_on_startup: bool = Field(
         default=False, validation_alias="TASKFORGE_CHECKPOINT_SETUP_ON_STARTUP"
@@ -503,6 +560,14 @@ class Settings(BaseSettings):
     def _validate_pending_capacity_settings(self) -> Settings:
         if self.max_user_pending_tasks > self.max_global_pending_tasks:
             raise ValueError("max_user_pending_tasks must be <= max_global_pending_tasks")
+        if (
+            self.task_admission_transaction_timeout_seconds
+            < self.task_admission_lock_timeout_seconds
+        ):
+            raise ValueError(
+                "task_admission_transaction_timeout_seconds must be >= "
+                "task_admission_lock_timeout_seconds"
+            )
         return self
 
     @model_validator(mode="after")
@@ -540,6 +605,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_sse_settings(self) -> Settings:
+        if self.sse_max_global_connections < self.sse_max_connections_per_user:
+            raise ValueError("sse_max_global_connections must be >= sse_max_connections_per_user")
         if self.sse_heartbeat_interval_seconds < self.sse_poll_interval_seconds:
             raise ValueError("sse_heartbeat_interval_seconds must be >= sse_poll_interval_seconds")
         if self.sse_access_recheck_seconds < self.sse_poll_interval_seconds:

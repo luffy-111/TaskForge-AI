@@ -15,6 +15,15 @@ class LeaseLostError(RuntimeErrorBase):
     """心跳或业务写入发现租约已被接管/过期。"""
 
 
+class RuntimeResourceBusyError(RuntimeErrorBase):
+    """Transient checkpoint/database resource failure, not a lost lease.
+
+    The current execution attempt must stop without writing a terminal state or
+    retrying the graph blindly. The lease remains authoritative and expires;
+    Recovery can take over from the persisted checkpoint.
+    """
+
+
 class CoordinatorStoppedError(RuntimeErrorBase):
     """Coordinator 正在关闭，拒绝新的执行。"""
 

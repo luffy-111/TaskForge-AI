@@ -921,7 +921,7 @@ ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 - 用户级限流在 `get_current_user` / `get_sse_principal` 完成认证后、业务 Service 之前执行。
 - 签名用户身份只使用认证依赖返回的 `user.id`；不读取客户端提交的 `user_id`、未校验 JWT `sub` 或自定义身份 Header。
 - IP 只使用 ASGI `scope["client"]`，规范化 IPv4/IPv6/IPv4-mapped IPv6；不手动信任 `X-Forwarded-For`，无地址时使用固定 `unknown` 身份。
-- SSE 只在建立连接时扣减一次；心跳与事件轮询不扣减；现有每用户 5 条并发限制保留。
+- SSE 只在建立连接时扣减一次；心跳与事件轮询不扣减；每用户 5 条与进程全局默认 30 条并发限制在建立前联合检查。
 
 **限流矩阵**：
 
@@ -980,11 +980,14 @@ ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 
 - 锁顺序固定为“全局准入锁 → 用户行锁 → 业务校验与写入”；现有 Dispatcher 公平领取 `claim_pending_candidate` 只取用户行锁、不取全局准入锁，因此不存在“用户锁后全局锁”的反向路径；原 `claim_next_pending` 仅保留为非生产 FIFO 兼容入口。持锁期间不调用 Redis、Qwen 或任何网络 I/O。
 - `pg_advisory_xact_lock(namespace, key)` 使用代码内稳定常量，不使用 Python `hash()`；锁在事务提交/回滚时自动释放，不使用 session 级 advisory lock。
-- 默认 2 秒的 `lock_timeout`（`TASK_ADMISSION_LOCK_TIMEOUT_SECONDS`）仅覆盖**全局
-  advisory lock 获取**与**用户行锁获取**两次等待；两次获取完成后恢复为 `0`。它不是整个
-  准入事务的执行时间上限，也不约束其后的 Conversation 行锁、INSERT、外键检查、唯一约束
-  等待或其它数据库锁。SQLSTATE `55P03` 映射为 `503/50301`，不伪装成容量 `429`，也不
-  返回伪造的 `Retry-After`。
+- 默认 2 秒的 `lock_timeout`（`TASK_ADMISSION_LOCK_TIMEOUT_SECONDS`）覆盖**全局
+  advisory lock 获取**与**用户行锁获取**两次等待；获取完成后恢复为普通业务连接默认
+  的 `DATABASE_LOCK_TIMEOUT_SECONDS`（默认 2 秒），**不再恢复为 0**。Batch 03-B-D 的
+  准入整体业务预算（默认 8 秒，`TASK_ADMISSION_TRANSACTION_TIMEOUT_SECONDS`）进一步
+  约束其后的 Conversation 行锁、INSERT、外键检查、唯一约束等待与 Message 写入：每次
+  业务操作前将剩余预算作为事务局部 `statement_timeout` / `lock_timeout` 应用。该预算
+  不是对已发出 COMMIT 的无条件硬截止；提交结果不确定时按不确定处理。SQLSTATE `55P03`
+  映射为 `503/50301`，不伪装成容量 `429`，也不返回伪造的 `Retry-After`。
 - 合法幂等重放（同一用户、同一 Key、同一规范化指纹）在获取全局锁前快速返回既有 Task；获取锁后再次检查，避免等待期间被其他事务创建。重放不新建 Task/Run/Message、不占用新容量，也不因执行中或 Pending 已满被拒绝。相同 Key 对应不同指纹仍为 `409/40904`。
 - 容量随 Task 离开 `pending` 自然释放，不使用 Redis 计数器或 Python 计数；没有补偿任务或后台扣减。
 - 历史已超限数据不会被强制迁移、取消或删除；它们仍可执行、取消和查询，只是会阻止新的准入。
@@ -998,6 +1001,71 @@ ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 - 已禁用（`status='disabled'`）或软删除用户不会成为新的 Pending Claim 候选；在最终用户行锁内再次校验，避免禁用与候选查询竞争。Running、Waiting Approval 与 Recovery 接管中的既有任务保持原有语义。
 - 本批次不删除、不强制取消禁用用户的历史 Task/Run，也不伪造终态。这些历史 Pending 仍按 Batch 03-B-B 口径占用全局 Pending 容量；剩余容量治理属于账号生命周期后续阶段，不得通过修改 Pending COUNT 掩盖。
 - 公平轮转状态仅存在于单进程内，随进程重启重置；不提供多实例分布式公平性。候选查询与最终领取使用同一 PostgreSQL 用户锁/Run 锁/fence 复检，候选缓存不构成领取授权。
+
+### 7.2.3 数据库、Checkpoint 与 SSE 资源保护（Batch 03-B-D）
+
+**业务数据库**：
+
+- Engine 显式 `READ COMMITTED`，不依赖 PostgreSQL 服务器默认隔离级别；连接池
+  `20 + 10`、获取超时 3 秒，均为有限值，不允许无限连接或无限等待。
+- 连接默认 `statement_timeout=5s`、`lock_timeout=2s`；这些默认只属于业务池，不套用到
+  Alembic、Checkpoint 或管理操作。事务局部设置通过 `set_config(..., true)` 使用，回滚/
+  提交后不能污染连接池中的后续事务。
+- Task 准入整体预算 8 秒（单调时钟）覆盖从全局锁等待到 Task/Run/Message 写入；剩余预算
+  以毫秒级事务局部超时应用。预算耗尽后不再执行新的业务写入，未提交事务回滚。这是
+  操作级预算，不是严格整体 wall-clock 截止：同一 `apply()` 之后的一组多条 SQL 可以分别
+  消耗该语句超时，整体耗时可能超过 8 秒；每条语句仍受本地超时约束。已发出 COMMIT 的
+  客户端结果不确定时，不承诺数据库一定不存在记录，也不自动重放非幂等创建；幂等 Key
+  查询/唯一约束与既有恢复路径负责后续处理。
+- 业务连接池获取超时、SQLSTATE `55P03`/`57014`/`40P01`、连接类 `08xxx`、明确列出的
+  `53300`/`57P01`/`57P02`/`57P03`、SQLAlchemy 已确认的 `connection_invalidated`
+  连接失效、内建 socket/操作 `TimeoutError`，以及 asyncpg 直接抛出的 socket
+  `ConnectionError`（如连接被拒绝/重置），映射为 `503/50301`；完整性错误与程序缺陷
+  保持 500。内建 `TimeoutError` 在分类函数中视为瞬时；裸异常若绕过
+  SQLAlchemy 数据库异常包装，仍按既有通用异常边界处理。
+- SQLSTATE 仅从可信数据库驱动异常（`psycopg.Error`、`asyncpg.PostgresError`）或
+  SQLAlchemy `DBAPIError.orig` 包装的真实驱动异常提取；`sqlstate`/`pgcode` 必须为
+  合法五位大写字母数字。不得仅凭任意异常对象具有 `sqlstate`/`pgcode` 属性就认定
+  为数据库资源故障，也不得沿任意 `orig` 属性递归信任。
+  不得仅凭 `OperationalError` / `InterfaceError` 类型判定为瞬时资源故障，也不得沿
+  隐式 `__context__` 把普通应用异常升级为数据库资源错误。`57014` 只表示查询被取消，
+  不推断为 statement_timeout。禁止无界事务重试。
+- Conversation 创建的用户行锁与 Task 准入用户行锁均受上述有界等待约束；超时映射为
+  `503/50301`，Conversation 容量仍为 `409/40901`。
+
+**Checkpoint**：
+
+- 独立 psycopg 池默认 `min=1 / max=6 / timeout=3s`；启动、关闭与池获取均有界。它与
+  SQLAlchemy 池不共享连接。理论连接总量为业务池 30 + Checkpoint 6，另加管理/测试/
+  其他客户端。
+- 每个池连接通过 `configure` 设置会话级 PostgreSQL `statement_timeout` /
+  `lock_timeout`；`aget_tuple`、`aget`、`alist`、delta 读取、`check()` 与 `setup()` 的
+  SQL/relation lock/advisory lock 等待均受服务端超时约束，不以 Python
+  `asyncio.wait_for()` 代替数据库超时。fenced 写路径继续使用更严格的事务局部设置。
+- `CheckpointBusyError` 表示池获取超时、服务端锁/语句等待或连接不可用；**不是**失去
+  租约的证据，不得转换为 `LeaseLostError`。`CheckpointFenceError` 仍表示 owner/
+  generation/lease/status/thread 校验失败，Runtime 继续按既有租约丢失路径停止。
+- `check()` 在 schema 存在后执行一次真实表读取，使启动校验参与 relation lock 等待；
+  `setup()` 的 advisory lock 等待同样有界。PostgreSQL GUC 设置失败（如非法超时值）
+  属于配置/编程错误，不得伪装为 `CheckpointBusyError`。
+- 资源繁忙时停止当前执行尝试，不写 completed/failed、不重跑图/工具/模型；保留租约，
+  由租约过期后的既有 Recovery 接管。fence 校验与官方 Checkpoint 写入仍同连接、同事务、
+  同 Run 行锁，不得移出事务或提前释放租约。
+- 不将连接池隔离表述为 PostgreSQL 服务端 CPU/内存/I/O 的绝对隔离；也不宣称所有提交
+  都可安全重试或任意故障可自动恢复。
+
+**SSE**：
+
+- 每用户默认 5 条、进程全局默认 30 条；全局容量不得小于单用户容量，production 不能
+  通过非法配置变为无限连接。建立频率 10/min/user 与并发容量是不同约束。
+- 用户级与全局计数在同一同步临界区联合准入；任一上限拒绝都在 HTTP 200/SSE 建立前发生，
+  不产生部分注册。全局拒绝为 `503/50301`，用户上限保留 `429/42901`；不得伪装为
+  42901 限流、Task 执行上限或 Pending 容量。
+- 每条连接使用一次性 lease，响应、生成器、取消、断开、发送超时、连接到期与停机路径
+  幂等释放；用户计数归零即清理状态，计数不得为负。注册后响应构造失败必须释放。
+- SSE 每个数据库查询使用短 Session，空闲/心跳不持有数据库连接；SSE 不消耗 Runtime
+  执行槽位。数据库暂不可用时只产生有界错误/断开与 REST fallback，不伪造 Task/Run 终态，
+  不形成无界高频重试。`SSEConnectionManager` 是单进程容量，不是跨实例全局配额。
 
 ### 7.3 请求大小限制
 

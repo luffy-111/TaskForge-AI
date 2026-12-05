@@ -20,7 +20,7 @@ class _FakeUvicornServer:
 
 
 def test_install_and_restore_wraps_uvicorn_handle_exit(monkeypatch: Any) -> None:
-    manager = SSEConnectionManager(max_connections_per_user=5)
+    manager = SSEConnectionManager(max_connections_per_user=5, max_global_connections=1000)
     server = _FakeUvicornServer()
     previous = server.handle_exit
     recorded: list[tuple[int, Any]] = []
@@ -50,7 +50,7 @@ def test_install_and_restore_wraps_uvicorn_handle_exit(monkeypatch: Any) -> None
 
 
 def test_non_uvicorn_handler_is_not_wrapped(monkeypatch: Any) -> None:
-    manager = SSEConnectionManager(max_connections_per_user=5)
+    manager = SSEConnectionManager(max_connections_per_user=5, max_global_connections=1000)
 
     def unrelated_handler(signum: int, frame: Any) -> None:
         return None

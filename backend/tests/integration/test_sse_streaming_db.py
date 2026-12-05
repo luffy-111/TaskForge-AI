@@ -760,7 +760,7 @@ async def test_send_timeout_releases_session_and_reconnect_replays(
         terminal_status="completed",
     )
     principal = _principal(user_id)
-    manager = SSEConnectionManager(max_connections_per_user=5)
+    manager = SSEConnectionManager(max_connections_per_user=5, max_global_connections=1000)
     assert manager.acquire(user_id) is AcquireResult.OK
     lease = manager.lease(user_id)
     body = _service(session_factory).stream(run_id=run_id, principal=principal, last_event_id=0)

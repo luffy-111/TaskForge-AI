@@ -19,8 +19,10 @@ from collections import deque
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.db_errors import is_contention_error
 from app.repositories.execution_run import (
     MAX_PENDING_CANDIDATE_USERS,
     ClaimedRun,
@@ -117,6 +119,8 @@ async def claim_fair_pending(
     attempts = max(1, max_attempts)
     for _ in range(attempts):
         async with session_factory() as session:
+            candidate: PendingCandidate | None = None
+            commit_attempted = False
             try:
                 repository = ExecutionRunRepository(session)
                 candidates = await repository.list_pending_candidates(
@@ -138,9 +142,21 @@ async def claim_fair_pending(
                     await session.rollback()
                     excluded.add(candidate.user_id)
                     continue
+                commit_attempted = True
                 await session.commit()
                 scheduler.record_success(claimed.user_id)
                 return claimed
+            except DBAPIError as exc:
+                await session.rollback()
+                # A lock/statement/deadlock timeout on a candidate is a failed
+                # scheduling opportunity, not a lease loss. A timeout after a
+                # COMMIT was issued is ambiguous and must propagate: the
+                # server-side claim may exist and the rotation must not advance.
+                if not commit_attempted and is_contention_error(exc):
+                    if candidate is not None:
+                        excluded.add(candidate.user_id)
+                    continue
+                raise
             except BaseException:
                 await session.rollback()
                 raise

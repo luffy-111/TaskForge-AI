@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.errors import CoordinatorStoppedError, LeaseLostError
+from app.agent.errors import CoordinatorStoppedError, LeaseLostError, RuntimeResourceBusyError
 from app.agent.stage import StageOutcome
+from app.core.db_errors import is_transient_database_error
 from app.repositories.execution_run import ClaimedRun, ExecutionRunRepository, LeaseFence
 from app.services.run import RunStateService
 
@@ -250,7 +251,32 @@ class ExecutionManager:
             raise
         except LeaseLostError:
             record.lease_lost = True
+        except RuntimeResourceBusyError as exc:
+            # Transient checkpoint/database resource failure. Do not write a
+            # terminal Task/Run state and do not replay the graph in-process.
+            # The lease is left to expire and the existing Recovery scan can
+            # take over from the last durable checkpoint.
+            logger.warning(
+                "execution_resource_busy",
+                extra={
+                    "extra_fields": {
+                        "run_id": str(record.claimed.run_id),
+                        "reason": type(exc).__name__,
+                    }
+                },
+            )
         except Exception as exc:  # noqa: BLE001 - 执行异常必须转为受控失败
+            if is_transient_database_error(exc):
+                logger.warning(
+                    "execution_database_busy",
+                    extra={
+                        "extra_fields": {
+                            "run_id": str(record.claimed.run_id),
+                            "reason": type(exc).__name__,
+                        }
+                    },
+                )
+                return
             logger.exception(
                 "execution_handler_failed",
                 extra={"run_id": str(record.claimed.run_id)},
@@ -308,11 +334,17 @@ class ExecutionManager:
                         ttl_seconds=self._lease_ttl,
                     )
                     await session.commit()
-            except Exception:  # noqa: BLE001 - DB 异常不得当作续约成功
+            except Exception as exc:  # noqa: BLE001 - DB 异常不得当作续约成功
                 logger.exception(
                     "heartbeat_renew_failed",
                     extra={"run_id": str(record.claimed.run_id)},
                 )
+                if is_transient_database_error(exc):
+                    # A saturated/temporarily unavailable pool is not evidence
+                    # that this executor lost the lease. Keep the handler alive;
+                    # a later renewal will fail cleanly if the lease actually
+                    # expired or was taken over.
+                    continue
                 renewed = False
             if not renewed:
                 record.lease_lost = True
