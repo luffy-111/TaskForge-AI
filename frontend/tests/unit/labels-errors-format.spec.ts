@@ -69,6 +69,8 @@ describe('error mapping', () => {
   it('maps stable business codes to Chinese messages', () => {
     const error = axiosError(409, { code: 40904, message: 'conflict' })
     expect(errorMessage(error)).toContain('幂等键')
+    expect(errorMessage(axiosError(429, { code: 42903 }))).toContain('个人上限')
+    expect(errorMessage(axiosError(429, { code: 42904 }))).toContain('系统上限')
     expect(isForbidden(axiosError(403, { code: 40301 }))).toBe(true)
     expect(isUnauthorized(axiosError(401, { code: 40102 }))).toBe(true)
   })

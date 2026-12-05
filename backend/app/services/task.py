@@ -7,12 +7,18 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.admission import (
+    acquire_global_task_admission_lock,
+    acquire_user_admission_row_lock,
+)
 from app.core.config import Settings
 from app.core.exceptions import (
+    GlobalPendingLimitError,
     IdempotencyConflictError,
     InvalidStateError,
     NotFoundError,
     TaskConcurrencyLimitError,
+    UserPendingLimitError,
     ValidationAppError,
 )
 from app.core.idempotency import build_request_fingerprint
@@ -24,11 +30,13 @@ from app.repositories.conversation import ConversationRepository
 from app.repositories.execution_run import ExecutionRunRepository
 from app.repositories.task import TaskRepository
 from app.repositories.task_event import TaskEventRepository
-from app.repositories.user import UserRepository
 from app.schemas.task import TaskCreate
 from app.services.message import MessageService
 
 MAX_EXECUTING_TASKS = 3
+DEFAULT_MAX_USER_PENDING = 10
+DEFAULT_MAX_GLOBAL_PENDING = 100
+DEFAULT_ADMISSION_LOCK_TIMEOUT_SECONDS = 2.0
 VALID_STATUSES = {
     "pending",
     "running",
@@ -53,8 +61,20 @@ class TaskService:
         self.max_executing_tasks = (
             settings.max_user_concurrent if settings is not None else MAX_EXECUTING_TASKS
         )
+        self.max_user_pending = (
+            settings.max_user_pending_tasks if settings is not None else DEFAULT_MAX_USER_PENDING
+        )
+        self.max_global_pending = (
+            settings.max_global_pending_tasks
+            if settings is not None
+            else DEFAULT_MAX_GLOBAL_PENDING
+        )
+        self.admission_lock_timeout = (
+            settings.task_admission_lock_timeout_seconds
+            if settings is not None
+            else DEFAULT_ADMISSION_LOCK_TIMEOUT_SECONDS
+        )
         self.tasks = TaskRepository(session, user_id)
-        self.users = UserRepository(session)
         self.conversations = ConversationRepository(session, user_id)
         self.runs = ExecutionRunRepository(session, user_id)
         self.events = TaskEventRepository(session)
@@ -66,13 +86,6 @@ class TaskService:
             conversation = await self.conversations.get_by_id(payload.conversation_id)
             if conversation is None:
                 raise NotFoundError("Conversation not found")
-
-        # 与 Dispatcher 的 claim_next_pending 共用同一用户行锁，避免
-        # “先 COUNT 再写入”被并发请求绕过。
-        if not await self.users.lock_user(self.user_id):
-            raise NotFoundError("User not found")
-        if await self.tasks.count_executing(self.user_id) >= self.max_executing_tasks:
-            raise TaskConcurrencyLimitError()
 
         config: dict[str, object] = dict(payload.config or {})
         if payload.attachment_ids:
@@ -87,6 +100,43 @@ class TaskService:
             conversation_id=payload.conversation_id,
             config=config,
         )
+
+        # 合法幂等重放优先于任何业务容量判断：已创建的 Task 不占新容量，
+        # 也不得因当前执行中/Pending 已满而被 429 拒绝。
+        if idempotency_key:
+            existing = await self.tasks.get_by_idempotency_key(self.user_id, idempotency_key)
+            if existing is not None:
+                if existing.idempotency_fingerprint != fingerprint:
+                    raise IdempotencyConflictError()
+                return existing, False
+
+        # 全局准入锁串行化“容量检查 + 写入”；不同用户持有不同 User 行锁
+        # 并不能保护同一全局容量。锁只覆盖本短事务，不调用 Redis/Qwen。
+        await acquire_global_task_admission_lock(
+            self.session, timeout_seconds=self.admission_lock_timeout
+        )
+
+        # 与 Dispatcher 的 claim_next_pending 共用同一用户行锁，避免
+        # “先 COUNT 再写入”被并发请求绕过；同样使用有界等待。
+        if not await acquire_user_admission_row_lock(
+            self.session, self.user_id, timeout_seconds=self.admission_lock_timeout
+        ):
+            raise NotFoundError("User not found")
+
+        # 等待全局准入锁期间，相同幂等键可能已被其他事务创建并提交。
+        if idempotency_key:
+            existing = await self.tasks.get_by_idempotency_key(self.user_id, idempotency_key)
+            if existing is not None:
+                if existing.idempotency_fingerprint != fingerprint:
+                    raise IdempotencyConflictError()
+                return existing, False
+
+        if await self.tasks.count_executing(self.user_id) >= self.max_executing_tasks:
+            raise TaskConcurrencyLimitError()
+        if await self.tasks.count_pending(self.user_id) >= self.max_user_pending:
+            raise UserPendingLimitError()
+        if await self.tasks.count_global_pending() >= self.max_global_pending:
+            raise GlobalPendingLimitError()
 
         if idempotency_key:
             task, created = await self.tasks.create_idempotent(

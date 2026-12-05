@@ -524,4 +524,43 @@ git log --oneline -5
   **A2-IT = CLOSED、A2-R-FIX = CLOSED、A2-R2 = PASS、A2 工程验收 = CLOSED**
   （以归档提交成功为前提），**03-B-B = READY_TO_START**。临时 Redis 容器由用户
   在归档后手动清理。
+- Phase 03-B Batch B Pending 队列容量与事务准入（2026-12-05，工作区未提交）：
+  - 新增 `backend/app/core/admission.py`：PostgreSQL 事务级
+    `pg_advisory_xact_lock` 全局准入锁 + 用户行锁，均为有界 `lock_timeout`
+    （默认 2 秒），SQLSTATE `55P03` 映射为 `503/50301`；锁序固定为
+    全局准入锁 → 用户行锁，Dispatcher `claim_next_pending` 不取全局锁。
+  - 新增 Settings：`MAX_USER_PENDING_TASKS=10`、`MAX_GLOBAL_PENDING_TASKS=100`、
+    `TASK_ADMISSION_LOCK_TIMEOUT_SECONDS=2`；正整数，用户上限不得大于全局上限；
+    无关闭开关，production 不能通过非法配置放宽准入。
+  - `TaskService.create()` 将容量检查与 Task/首个 Run/可选 USER Message 写入放在
+    同一事务；合法幂等重放先于容量判断（同 Key 同指纹返回既有 Task、不占容量、
+    不因执行中/Pending 已满被 429；同 Key 不同指纹仍 `40904`）；并发同 Key 只创建
+    一组记录。
+  - Pending 与执行中是独立口径：用户执行中上限仍为 3、本进程 Semaphore 5 未变；
+    新增错误码 `42903`（用户 Pending）、`42904`（全局 Pending），保留
+    `42901`/`42902`/`40904`；任务创建锁超时为 `503/50301`，不伪造 429 或
+    `Retry-After`。容量随 Task 离开 `pending` 自然释放，无计数器；历史超限数据
+    不迁移、不强制取消，仍可执行/取消。
+  - `ConversationService.create()` 在计数前锁定用户行，修复同一用户并发创建的
+    “先 COUNT 后 INSERT”竞争；仍保留 `40901` 与既有 active/deleted/archived 语义。
+  - 新增真实 PostgreSQL 集成测试 13 项与真实 FastAPI API 测试 7 项；前端新增
+    42903/42904 中文映射与断言。门禁：新增集成 + API **20 passed**；任务/会话 API +
+    Settings 回归 **133 passed**；后端全量 **1119 passed / 20 skipped**（693.61s，
+    exit 0；跳过项为未提供测试 Redis 的真实 Redis 集成套件）；Ruff / Format **258 files**、
+    mypy **133 source files**、lock **102 packages**、`git diff --check` 通过；
+    前端 Vitest **34 files / 271 passed**，type-check / lint / format:check / build
+    通过。未修改 Schema/Migration、依赖/`uv.lock`、A2 算法与熔断、Agent Graph、
+    Checkpoint Fencing、租约/Recovery 核心、Dispatcher 公平调度、JWT、历史证据；
+    未调用真实 Qwen，未读取真实 `.env`，未连接真实业务 PostgreSQL/Redis，未执行
+    Git 写操作，未进入 03-B-C。
+  - 报告见 `docs/PHASE_03_B_BATCH_B_REPORT.md`；实施阶段状态为
+    **IMPLEMENTATION_COMPLETE — READY_FOR_INDEPENDENT_REVIEW（未 CLOSED）**。
+  - B-R 独立复核：聚焦专项 **138 passed**（32.66s，exit 0）、前端聚焦 **1 file /
+    16 passed**、Ruff / Format（**258 files**）/ mypy（**133 source files**）/
+    lock（**102 packages**）/ `git diff --check` 全部通过；P0 = 0、P1 = 0、无阻断
+    归档的 P2；结论 **ARCHIVE_READY**。未重跑 1119 项全量，保留实施阶段证据。
+  - 最终归档：**Batch B Implementation = CLOSED、Batch B-R = PASS、Batch B 工程验收
+    = CLOSED（以本轮归档提交成功为前提）、03-B-C = READY_TO_START**。剩余 P2/P3
+    见报告 N 节；READ COMMITTED 为后续生产部署门禁，前 3 项 P2 归入 03-B-D 资源与
+    数据库等待边界治理，全局容量压测归入 03-B-E。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

@@ -120,6 +120,18 @@ class TaskConcurrencyLimitError(AppError):
     message = "Concurrent task limit exceeded"
 
 
+class UserPendingLimitError(AppError):
+    status_code = 429
+    code = 42903
+    message = "Pending task limit exceeded"
+
+
+class GlobalPendingLimitError(AppError):
+    status_code = 429
+    code = 42904
+    message = "Global pending task limit exceeded"
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     code = 50301

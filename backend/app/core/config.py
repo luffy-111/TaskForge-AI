@@ -178,6 +178,22 @@ class Settings(BaseSettings):
     login_lockout_minutes: int = 15
     rate_limit_enabled: bool = True
 
+    # Batch 03-B-B pending queue admission. Pending is distinct from the
+    # executing concurrency limit (running/waiting_approval).
+    max_user_pending_tasks: int = Field(
+        default=10, ge=1, le=100_000, validation_alias="MAX_USER_PENDING_TASKS"
+    )
+    max_global_pending_tasks: int = Field(
+        default=100, ge=1, le=1_000_000, validation_alias="MAX_GLOBAL_PENDING_TASKS"
+    )
+    task_admission_lock_timeout_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=30,
+        allow_inf_nan=False,
+        validation_alias="TASK_ADMISSION_LOCK_TIMEOUT_SECONDS",
+    )
+
     # Batch 03-B-A2 asynchronous Redis rate limiting. Limits are per minute;
     # windows are 60 seconds for both fixed and sliding policies.
     rate_limit_login_per_minute: int = Field(
@@ -482,6 +498,12 @@ class Settings(BaseSettings):
             raise ValueError("qwen_base_url must be an absolute http(s) URL")
         if parsed.username is not None or parsed.password is not None:
             raise ValueError("qwen_base_url must not embed credentials")
+
+    @model_validator(mode="after")
+    def _validate_pending_capacity_settings(self) -> Settings:
+        if self.max_user_pending_tasks > self.max_global_pending_tasks:
+            raise ValueError("max_user_pending_tasks must be <= max_global_pending_tasks")
+        return self
 
     @model_validator(mode="after")
     def _validate_checkpoint_settings(self) -> Settings:

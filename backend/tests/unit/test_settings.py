@@ -146,6 +146,34 @@ def test_rate_limit_defaults_are_frozen() -> None:
     assert settings.rate_limit_sse_connect_per_minute == 10
 
 
+def test_pending_capacity_defaults_are_frozen() -> None:
+    settings = _settings()
+    assert settings.max_user_pending_tasks == 10
+    assert settings.max_global_pending_tasks == 100
+    assert settings.task_admission_lock_timeout_seconds == 2.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_user_pending_tasks", 0),
+        ("max_user_pending_tasks", -1),
+        ("max_global_pending_tasks", 0),
+        ("task_admission_lock_timeout_seconds", 0),
+        ("task_admission_lock_timeout_seconds", float("inf")),
+        ("task_admission_lock_timeout_seconds", float("nan")),
+    ],
+)
+def test_pending_capacity_config_validation(field: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+def test_user_pending_cannot_exceed_global_pending() -> None:
+    with pytest.raises(ValidationError, match="max_user_pending_tasks"):
+        _settings(max_user_pending_tasks=11, max_global_pending_tasks=10)
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

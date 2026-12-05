@@ -900,6 +900,8 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 |---|---|---|
 | max_concurrent_tasks | 5 | 本进程最大执行槽位数 |
 | max_user_concurrent | 3 | 单用户最大并发任务数 |
+| max_user_pending_tasks | 10 | 单用户待执行（Pending）任务准入上限 |
+| max_global_pending_tasks | 100 | 系统全局待执行（Pending）任务准入上限 |
 | task_timeout | 1800 | 单任务最大执行时间（秒） |
 | step_timeout | 300 | 单步骤最大执行时间（秒） |
 | tool_timeout | 60 | 单工具调用超时时间（秒） |
@@ -907,8 +909,11 @@ async def acquire_lease(run_id: str, instance_id: str, ttl_seconds: int = 60) ->
 **并发控制实现**：
 - 本进程执行槽位：asyncio.Semaphore（仅本进程，不是跨进程/全局并发控制）
 - 用户并发：PostgreSQL 用户行锁 + 活动 Run/Task 计数原子准入（Batch 03）；Redis 只做缓存/健康检查，不参与执行权判定
+- Pending 准入（Batch 03-B-B）：`pg_advisory_xact_lock` 全局准入锁串行化“容量检查 + Task/Run/Message 写入”，随后获取用户行锁；锁序为全局准入锁 → 用户行锁，Dispatcher 的 `claim_next_pending` 只取用户行锁，不存在反向锁序。事务级 `lock_timeout` 超时（SQLSTATE 55P03）返回 `503/50301`。
 - 任务超时：asyncio.wait_for
 - 工具超时：httpx timeout + asyncio.wait_for
+
+> Pending 上限是准入限制，不是数据库绝对不变量：历史超限数据、Dispatcher 领取与 Recovery 均不因当前配置而被强制收敛。
 
 ### 5.3 任务生命周期
 

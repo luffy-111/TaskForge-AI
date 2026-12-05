@@ -153,6 +153,28 @@ class TaskRepository:
         )
         return int(result.scalar_one())
 
+    async def count_pending(self, user_id: uuid.UUID) -> int:
+        """Pending tasks owned by one user (queued, not executing)."""
+        result = await self.session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(
+                Task.user_id == user_id,
+                Task.deleted_at.is_(None),
+                Task.status == "pending",
+            )
+        )
+        return int(result.scalar_one())
+
+    async def count_global_pending(self) -> int:
+        """All pending tasks across users; guarded by the global admission lock."""
+        result = await self.session.execute(
+            select(func.count())
+            .select_from(Task)
+            .where(Task.deleted_at.is_(None), Task.status == "pending")
+        )
+        return int(result.scalar_one())
+
     async def cancel_if_cancellable(self, task_id: uuid.UUID) -> Task | None:
         """仅允许 pending/running/waiting_approval 转为 cancelled。
 

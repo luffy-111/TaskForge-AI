@@ -957,14 +957,40 @@ ServerError -> CORS -> BodyLimit -> IPRateLimit -> Exception -> Router
 - 仅 Redis 连接/超时/响应错误、内建超时与 `OSError` 进入既定 Fail-Open/Fail-Closed；脚本结构异常单独计数；`TypeError`/`AttributeError` 等程序缺陷不被伪装为降级；取消始终传播。
 - Fail-Closed 返回 `503/50301`，不返回伪造的 429。
 - Fail-Open 只跳过计数，不绕过认证、权限、任务状态机或其他资源保护；不返回伪造的配额头。
-- 限流拒绝返回 `429/42901`；`42902` 仍是任务并发限制，二者不互相替换。
-- 所有 429 返回真实 `Retry-After`（至少 1 秒）与 `X-RateLimit-*`；CORS 暴露这些响应头。
+- 限流拒绝返回 `429/42901`；`42902` 仍是任务并发限制，`42903`/`42904` 是 Pending 容量限制，互不替换。
+- 所有 429 返回真实 `Retry-After`（至少 1 秒）与 `X-RateLimit-*`；CORS 暴露这些响应头。（`42902`/`42903`/`42904` 是业务准入拒绝，不伪造限流配额头或 `Retry-After`。）
 - 故障日志限频、聚合，不打印 subject、Redis URL 或凭据；进程级计数记录失败、拒绝、降级。
 - 不实现本地内存限流回退；不得将本地计数描述为分布式配额。
 - production 不允许关闭 `RATE_LIMIT_ENABLED`；启动安全校验在创建资源前 fail-closed。development/test 可显式关闭。
 - `redis_url` 以 `SecretStr` 保存，`REDIS_URL` 环境变量与既有构造/`model_copy` 用法保持兼容；repr/model_dump 不输出密码，实际客户端使用真实值。
 
 **边界**：当前未实现反向代理/网关层的限流；Redis 为单实例/单逻辑库命名空间，不是多区域配额；真实 Redis 集成测试需要独立 loopback 测试实例，默认测试不会连接开发 Redis。
+
+### 7.2.1 任务准入与 Pending 容量（Batch 03-B-B）
+
+任务创建准入使用 PostgreSQL 事务级 advisory lock，将“容量检查 + Task/首个 Run/可选 USER Message 写入”放入同一事务，避免并发请求先 COUNT 后 INSERT 绕过上限。
+
+| 上限 | 默认值 | Settings | 计数口径 |
+|---|---|---|---|
+| 单用户 Pending | 10 | `MAX_USER_PENDING_TASKS` | 该用户 `status=pending` 且未删除的 Task |
+| 全局 Pending | 100 | `MAX_GLOBAL_PENDING_TASKS` | 全部用户 `status=pending` 且未删除的 Task |
+| 单用户执行中 | 3 | `MAX_USER_CONCURRENT` | `running` + `waiting_approval`（既有语义，未改变） |
+
+**实现要点**：
+
+- 锁顺序固定为“全局准入锁 → 用户行锁 → 业务校验与写入”；现有 Dispatcher `claim_next_pending` 只取用户行锁、不取全局准入锁，因此不存在“用户锁后全局锁”的反向路径。持锁期间不调用 Redis、Qwen 或任何网络 I/O。
+- `pg_advisory_xact_lock(namespace, key)` 使用代码内稳定常量，不使用 Python `hash()`；锁在事务提交/回滚时自动释放，不使用 session 级 advisory lock。
+- 默认 2 秒的 `lock_timeout`（`TASK_ADMISSION_LOCK_TIMEOUT_SECONDS`）仅覆盖**全局
+  advisory lock 获取**与**用户行锁获取**两次等待；两次获取完成后恢复为 `0`。它不是整个
+  准入事务的执行时间上限，也不约束其后的 Conversation 行锁、INSERT、外键检查、唯一约束
+  等待或其它数据库锁。SQLSTATE `55P03` 映射为 `503/50301`，不伪装成容量 `429`，也不
+  返回伪造的 `Retry-After`。
+- 合法幂等重放（同一用户、同一 Key、同一规范化指纹）在获取全局锁前快速返回既有 Task；获取锁后再次检查，避免等待期间被其他事务创建。重放不新建 Task/Run/Message、不占用新容量，也不因执行中或 Pending 已满被拒绝。相同 Key 对应不同指纹仍为 `409/40904`。
+- 容量随 Task 离开 `pending` 自然释放，不使用 Redis 计数器或 Python 计数；没有补偿任务或后台扣减。
+- 历史已超限数据不会被强制迁移、取消或删除；它们仍可执行、取消和查询，只是会阻止新的准入。
+- 配置校验：两个 Pending 上限必须为正整数且 `max_user_pending_tasks <= max_global_pending_tasks`；production 不能通过非法配置关闭或放宽准入。
+- 会话创建同样在用户行锁内完成“计数 + 创建”，同一用户并发创建不会突破 100 条上限；不同用户互不竞争。
+- 上述 Pending 上限是准入限制而非绝对不变量：已存在数据、Dispatcher 领取与 Recovery 不依赖该上限；系统不承诺数据库永远不存在超过当前配置的 Pending 行。
 
 ### 7.3 请求大小限制
 

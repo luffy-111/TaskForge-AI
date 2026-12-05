@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import ConflictError, NotFoundError
 from app.models.conversation import Conversation
 from app.repositories.conversation import DEFAULT_TITLE, ConversationRepository
+from app.repositories.user import UserRepository
 
 MAX_CONVERSATIONS_PER_USER = 100
 
@@ -18,8 +19,12 @@ class ConversationService:
         self.session = session
         self.user_id = user_id
         self.repo = ConversationRepository(session, user_id)
+        self.users = UserRepository(session)
 
     async def create(self, title: str | None) -> Conversation:
+        # 用户行锁串行化同一用户的“计数 + 创建”，不同用户互不竞争。
+        if not await self.users.lock_user(self.user_id):
+            raise NotFoundError("User not found")
         if await self.repo.count_active() >= MAX_CONVERSATIONS_PER_USER:
             raise ConflictError("Conversation limit reached")
         # 服务层兜底规范化：去空白，空标题回落默认值
