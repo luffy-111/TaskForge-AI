@@ -30,6 +30,10 @@ from app.services.account_lifecycle import (
     AccountLifecycleResult,
     AccountLifecycleService,
 )
+from app.services.account_lifecycle_jobs import (
+    AccountLifecycleJobService,
+    DisabledAccountReconciler,
+)
 from app.services.refresh_session_retention import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_MAX_BATCHES,
@@ -39,12 +43,14 @@ from app.services.refresh_session_retention import (
 )
 
 CLI_TIMEOUT_SECONDS = 30.0
+CLI_JOBS_TIMEOUT_SECONDS = 300.0
 MAX_ACTOR_LENGTH = 200
 MAX_REASON_LENGTH = 2000
 MAX_OPERATION_ID_LENGTH = 128
 
 EXIT_OK = 0
 EXIT_INTERNAL = 1
+EXIT_PARTIAL = 2
 EXIT_NOT_FOUND = 3
 EXIT_STATE_CONFLICT = 4
 
@@ -110,6 +116,47 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Persist the change. Without this flag the command is a Dry Run.",
         )
+
+    reconcile = actions.add_parser(
+        "reconcile-disabled-users",
+        help="Create auditable cancellation jobs for historical disabled accounts.",
+    )
+    reconcile.add_argument("--actor", required=True)
+    reconcile.add_argument("--reason", required=True)
+    reconcile.add_argument(
+        "--batch-size",
+        type=lambda value: _bounded_int(value, minimum=1, maximum=500, label="batch size"),
+        default=50,
+    )
+    reconcile.add_argument(
+        "--max-batches",
+        type=lambda value: _bounded_int(value, minimum=1, maximum=100, label="max batches"),
+        default=10,
+    )
+    reconcile.add_argument(
+        "--apply",
+        action="store_true",
+        help="Create jobs. Without this flag the command is a Dry Run.",
+    )
+
+    jobs = subparsers.add_parser("jobs", help="Durable account cancellation jobs")
+    job_actions = jobs.add_subparsers(dest="command", required=True)
+    job_run = job_actions.add_parser(
+        "run",
+        help="Process due cancel_active_tasks jobs; Dry Run by default.",
+    )
+    job_run.add_argument("--job-id", type=_uuid_argument, default=None)
+    job_run.add_argument("--user-id", type=_uuid_argument, default=None)
+    job_run.add_argument(
+        "--max-jobs",
+        type=lambda value: _bounded_int(value, minimum=1, maximum=100, label="max jobs"),
+        default=5,
+    )
+    job_run.add_argument(
+        "--apply",
+        action="store_true",
+        help="Claim and process jobs. Without this flag the command is a Dry Run.",
+    )
 
     retention = subparsers.add_parser("retention", help="Bounded data retention operations")
     retention_actions = retention.add_subparsers(dest="command", required=True)
@@ -263,10 +310,100 @@ async def _run_retention(
         await database.dispose()
 
 
+async def _run_jobs(args: argparse.Namespace, settings: Settings) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_JOBS_TIMEOUT_SECONDS):
+            service = AccountLifecycleJobService(
+                session_factory=database.session_factory,
+                settings=settings,
+                owner=f"cli-maintenance:{uuid.uuid4()}",
+            )
+            try:
+                stats = await service.run(
+                    apply=args.apply,
+                    job_id=args.job_id,
+                    user_id=args.user_id,
+                    max_jobs=args.max_jobs,
+                )
+                exit_code = EXIT_PARTIAL if stats.jobs_failed else EXIT_OK
+                return exit_code, {
+                    "command": "account_jobs_run",
+                    "mode": mode,
+                    "ok": stats.jobs_failed == 0,
+                    "stats": stats.as_payload(),
+                }
+            except Exception:
+                return EXIT_INTERNAL, {
+                    "command": "account_jobs_run",
+                    "mode": mode,
+                    "ok": False,
+                    "error": {"type": "internal_error", "message": "operation failed"},
+                }
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "account_jobs_run",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await database.dispose()
+
+
+async def _run_reconcile(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_TIMEOUT_SECONDS):
+            service = DisabledAccountReconciler(
+                session_factory=database.session_factory,
+                settings=settings,
+            )
+            try:
+                stats = await service.run(
+                    apply=args.apply,
+                    actor_id=args.actor,
+                    reason=args.reason,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                )
+                return EXIT_OK, {
+                    "command": "reconcile_disabled_users",
+                    "mode": mode,
+                    "ok": True,
+                    "stats": stats.as_payload(),
+                }
+            except Exception:
+                return EXIT_INTERNAL, {
+                    "command": "reconcile_disabled_users",
+                    "mode": mode,
+                    "ok": False,
+                    "error": {"type": "internal_error", "message": "operation failed"},
+                }
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "reconcile_disabled_users",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await database.dispose()
+
+
 async def run_command(args: argparse.Namespace, settings: Settings) -> tuple[int, dict[str, Any]]:
     """Execute one validated command against the configured database."""
-    if getattr(args, "namespace", None) == "retention":
+    namespace = getattr(args, "namespace", None)
+    if namespace == "retention":
         return await _run_retention(args, settings)
+    if namespace == "jobs":
+        return await _run_jobs(args, settings)
+    if namespace == "account" and args.command == "reconcile-disabled-users":
+        return await _run_reconcile(args, settings)
     action = COMMAND_ACTIONS[args.command]
     mode = "apply" if args.apply else "dry_run"
     database = Database(settings)
@@ -316,32 +453,32 @@ async def _apply(
             args.user_id,
             actor_id=args.actor,
             reason=args.reason,
-            operation_id=args.request_id,
+            operation_id=getattr(args, "request_id", None),
         )
     if action == "enable_user":
         return await service.enable_user(
             args.user_id,
             actor_id=args.actor,
             reason=args.reason,
-            operation_id=args.request_id,
+            operation_id=getattr(args, "request_id", None),
         )
     return await service.revoke_user_sessions(
         args.user_id,
         actor_id=args.actor,
         reason=args.reason,
-        operation_id=args.request_id,
+        operation_id=getattr(args, "request_id", None),
     )
 
 
 def _validated_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if getattr(args, "namespace", None) == "retention":
+    if getattr(args, "namespace", None) in {"retention", "jobs"}:
         return args
     try:
         args.actor = _bounded_text(args.actor, maximum=MAX_ACTOR_LENGTH, label="actor")
         args.reason = _bounded_text(args.reason, maximum=MAX_REASON_LENGTH, label="reason")
-        if args.request_id is not None:
+        if getattr(args, "request_id", None) is not None:
             args.request_id = _bounded_text(
                 args.request_id,
                 maximum=MAX_OPERATION_ID_LENGTH,

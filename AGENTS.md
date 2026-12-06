@@ -764,4 +764,62 @@ git log --oneline -5
   - 未读取真实 `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen；未修改依赖/
     `uv.lock`、历史 Migration/ADR、真实配置或凭据；未实施 C-C。
   - 报告：`docs/PHASE_03_C_BATCH_B_REPORT.md`。
+- Phase 03-C C-C 最终归档（2026-12-06，本次提交生效）：
+  - 阶段状态：Phase 03-C = **IN_PROGRESS**；C-0 = **CLOSED**；C-A = **CLOSED**；
+    C-B = **CLOSED**；C-C = **CLOSED**（以本次正式归档提交成功为生效条件）；
+    C-D = **READY_TO_START**；C-E = **NOT_STARTED**。提交前 C-C 为 ARCHIVE_READY。
+  - 基线 `main` / `f58ee2c24912fdeb09b5f4aafcd765835e7a0bc5`；提交主题
+    `安全（03-C-C）：实现禁用账号任务取消与运行时执行授权治理`；本轮未 Push、未 amend。
+  - Durable Job：`account_lifecycle_jobs` 由 Recovery 扫描与
+    `python -m app.cli.maintenance jobs run` 消费；`claimed_by` +
+    `lease_generation` + `lease_expires_at` fence，`next_attempt_at` 有界指数退避，
+    `FOR UPDATE SKIP LOCKED` 领取，过期运行租约可被新 generation 接管；每批 Task 数、
+    每次扫描作业数与租约/退避均有界。Job 完成条件为活动 Task 与活动 Run 均为 0；
+    仍未完成时回到 `pending` 继续下一轮。失败为 `failed` 可重试，重新启用仍被阻止；
+    当前没有 `dead` 终态，永久失败会持续阻止启用（保留风险）。
+  - 取消语义：Pending Task/Run → cancelled；Running Run → cancelled；pending Approval
+    → rejected（`decision_reason=account_disabled`）；pending ToolCall → failed（
+    ToolResult failed）；running ToolCall → uncertain；`run_cancelled` 事件
+    `reason=account_disabled`。已完成 Task/Run、既有 ToolResult、已批准 Approval
+    保留，不删除证据；不承诺已发生外部副作用可回滚或 exactly-once。
+  - Runtime 执行授权：`lock_active_user_for_execution` 先取 `users FOR SHARE`，再锁
+    Task/Run；账号不存在 → `NotFoundError`，`disabled`/软删除 →
+    `AccountExecutionBlockedError`（继承 `LeaseLostError`，执行侧停止且不写终态）；
+    `locked`（临时凭据锁定）不终止已有执行，与 Pending Claim 口径一致。覆盖
+    `start_run`/`begin_execution`/`finish_run`、`lock_run_fenced`（Plan/Budget/
+    Verification/Runtime）、Tool prepare/execute/complete、Finalization、
+    Approval ensure/decide、Checkpoint fenced 写入；Approval API 将禁用闸门映射为
+    受控 409。锁序统一为 `User SHARE -> Task -> Run -> ToolCall -> Approval`，
+    禁用事务先取 `users FOR UPDATE`，无 `Run -> User` 反向等待。
+  - Recovery：`scan_once` 先消费账号取消 Job，再处理审批过期、orphan Pending 对账、
+    过期租约接管与 Pending Claim；leased 候选与 Pending Claim 排除 `disabled`/软删除
+    账号。禁用作业先于接管使活动 Run 进入 cancelled，避免被重新领取。
+  - 0006 Migration：`0006_account_job_claim` 新增 `claimed_by`、`lease_generation`、
+    `lease_expires_at`、`next_attempt_at`、due/lease 部分索引与
+    `ck_account_jobs_lease_generation`；审计动作允许 `reconcile_disabled`；降级只移除
+    0006 新增字段/索引并保留加宽的不可变审计 CHECK。Alembic head
+    `0006_account_job_claim`；仅在隔离 pgserver 验证，真实业务数据库未升级。
+  - 历史禁用治理：`account reconcile-disabled-users` 默认 Dry Run，显式 `--apply`，
+    在 `users FOR UPDATE` 下复检状态与未完成 Job，写 `reconcile_disabled` 审计与
+    pending Job；不伪造 `disable_user` 审计；唯一约束/`IntegrityError` 收敛重复执行。
+    CLI `jobs run` 支持 `--job-id`/`--user-id`/`--max-jobs`，Dry Run 与 Apply 使用同一
+    过滤条件；任一 Job 失败返回 `EXIT_PARTIAL=2`；本轮未对真实账号执行。
+  - 测试证据：定向 C-C **195 passed**（48.85s）；审批/图运行时回归 **48 passed**
+    （47.53s）；最终全量 `uv run --locked pytest -q` **1450 passed / 20 skipped /
+    3 warnings**（806.37s，exit 0）；20 项 skipped 为 A2 真实 Redis opt-in，未计为
+    passed；3 warnings 为既有 Starlette/websockets 弃用提示。Ruff check 通过、
+    Format **295 files**、mypy **143 source files**、`uv lock --check` **102 packages**、
+    Alembic head `0006_account_job_claim`、`git diff --check` 通过。
+  - 首轮全量曾发现并修复 2 项回归：`test_migration_0004` 的 head 约束集合未纳入
+    `ck_account_jobs_lease_generation`；错误用户 UUID 在工具执行入口被闸门转成
+    `LeaseLost` 而非既有 `NotFoundError`。修复后针对性用例与最终全量均通过；中间
+    失败状态作为历史事实保留，不改写。
+  - 独立复核 **PASS_WITH_NO_P0_P1**；P0/P1 = 0；P2-1（`.env.example` 缺少
+    `TASKFORGE_` 前缀）已修复。剩余 P3：未使用/重复作业辅助方法、无 `dead` 终态、
+    无限重试阻止启用、`claim_next_job` 索引排序限制、依赖单活动 Run 不变量等，详见
+    `docs/PHASE_03_C_BATCH_C_REPORT.md` N 节。报告：
+    `docs/PHASE_03_C_BATCH_C_REPORT.md`。
+  - 未读取真实 `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen；未禁用/
+    启用/取消真实账号或任务；未执行真实业务数据库 Migration；未删除任务/工具/审批
+    证据；未修改历史 Migration、依赖或 `uv.lock`；未实施 C-D/C-E；未 Push。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

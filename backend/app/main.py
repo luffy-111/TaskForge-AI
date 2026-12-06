@@ -38,6 +38,7 @@ from app.core.responses import failure
 from app.ratelimit.headers import rate_limit_headers
 from app.ratelimit.middleware import IPRateLimitMiddleware
 from app.ratelimit.service import build_rate_limit_service
+from app.services.account_lifecycle_jobs import AccountLifecycleJobService
 from app.services.approval import ApprovalService
 from app.services.finalization import FinalizationService
 from app.services.sse import SSEConnectionManager
@@ -167,6 +168,12 @@ def create_app(
                             instance_id=coordinator.instance_id,
                             approvals=components.approvals,
                             admission=coordinator,
+                            account_jobs=AccountLifecycleJobService(
+                                session_factory=app.state.db.session_factory,
+                                settings=app_settings,
+                                owner=f"{coordinator.instance_id}:account-jobs",
+                                cancel_callback=coordinator.cancel_local,
+                            ),
                         )
                     )
                 # Install the coordinator before starting it so a partial startup

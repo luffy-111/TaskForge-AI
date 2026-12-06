@@ -28,12 +28,14 @@ from app.core.config import Settings
 from app.models.approval import Approval
 from app.models.execution_run import ExecutionRun
 from app.models.task import Task
+from app.models.user import User
 from app.repositories.execution_run import (
     MAX_PENDING_CANDIDATE_USERS,
     ClaimedRun,
     ExecutionRunRepository,
 )
 from app.repositories.task_event import TaskEventRepository
+from app.services.account_lifecycle_jobs import AccountLifecycleJobService
 from app.services.approval import ApprovalService
 
 logger = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ class RecoveryService:
         instance_id: str,
         approvals: ApprovalService,
         admission: RecoveryAdmission,
+        account_jobs: AccountLifecycleJobService | None = None,
         scheduler: FairScheduler | None = None,
     ) -> None:
         self._settings = settings
@@ -73,6 +76,7 @@ class RecoveryService:
         self._instance_id = instance_id
         self._approvals = approvals
         self._admission = admission
+        self._account_jobs = account_jobs
         self._scheduler = scheduler or FairScheduler()
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -117,6 +121,16 @@ class RecoveryService:
     async def scan_once(self) -> None:
         if self._stop.is_set():
             return
+        # Cancellation jobs run before lease takeover so a disabled account's
+        # active work reaches terminal state instead of being re-leased.
+        if self._account_jobs is not None:
+            try:
+                await self._account_jobs.run(
+                    apply=True,
+                    max_jobs=self._settings.account_job_max_jobs_per_run,
+                )
+            except Exception:  # noqa: BLE001 - recovery must keep scanning
+                logger.exception("account_job_scan_failed")
         await self._approvals.expire_due()
         # Pure database reconciliation never starts a handler and therefore does
         # not consume an execution slot. It must not change execution ownership.
@@ -216,7 +230,10 @@ class RecoveryService:
                 ExecutionRun.status,
             )
             .join(Task, Task.id == ExecutionRun.task_id)
+            .join(User, User.id == Task.user_id)
             .where(
+                User.status != "disabled",
+                User.deleted_at.is_(None),
                 or_(
                     ExecutionRun.status == "running",
                     and_(

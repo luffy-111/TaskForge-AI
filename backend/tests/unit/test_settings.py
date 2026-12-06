@@ -814,3 +814,43 @@ def test_subprocess_disable_dotenv_ignores_sentinel_file(tmp_path: Path) -> None
     )
     assert loaded.returncode == 0
     assert "sentinel-dotenv" in loaded.stdout
+
+
+def test_account_job_defaults_are_frozen() -> None:
+    settings = _settings()
+    assert settings.account_job_task_batch_size == 50
+    assert settings.account_job_max_jobs_per_run == 5
+    assert settings.account_job_lease_seconds == 120
+    assert settings.account_job_retry_backoff_seconds == 15
+    assert settings.account_job_max_backoff_seconds == 300
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("account_job_task_batch_size", 0),
+        ("account_job_task_batch_size", 501),
+        ("account_job_max_jobs_per_run", 0),
+        ("account_job_max_jobs_per_run", 101),
+        ("account_job_lease_seconds", 0),
+        ("account_job_lease_seconds", 3601),
+        ("account_job_retry_backoff_seconds", 0),
+        ("account_job_max_backoff_seconds", 0),
+    ],
+)
+def test_account_job_config_bounds(field: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+def test_account_job_retry_must_fit_inside_lease() -> None:
+    with pytest.raises(ValidationError, match="account_job_max_backoff_seconds"):
+        _settings(
+            account_job_retry_backoff_seconds=60,
+            account_job_max_backoff_seconds=30,
+        )
+    with pytest.raises(ValidationError, match="account_job_lease_seconds"):
+        _settings(
+            account_job_lease_seconds=15,
+            account_job_retry_backoff_seconds=15,
+        )

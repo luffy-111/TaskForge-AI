@@ -16,6 +16,10 @@ from app.models.execution_run import ExecutionRun
 from app.models.task import Task
 from app.repositories.execution_run import ClaimedRun
 from app.repositories.task_event import TaskEventRepository
+from app.services.execution_authorization import (
+    AccountExecutionBlockedError,
+    lock_active_user_for_execution,
+)
 
 
 async def _lock_run_state(session: AsyncSession, run_id: uuid.UUID) -> tuple[Any, Any]:
@@ -45,6 +49,11 @@ class RunStateService:
     async def start_run(self, claimed: ClaimedRun) -> bool:
         """pending -> running；Task 与 Run 在同一事务中更新。"""
         async with self._session_factory() as session:
+            try:
+                await lock_active_user_for_execution(session, claimed.user_id)
+            except AccountExecutionBlockedError:
+                await session.rollback()
+                return False
             task_result = await session.execute(
                 update(Task)
                 .where(
@@ -115,6 +124,11 @@ class RunStateService:
         transition and the audit event commit atomically.
         """
         async with self._session_factory() as session:
+            try:
+                await lock_active_user_for_execution(session, claimed.user_id)
+            except AccountExecutionBlockedError:
+                await session.rollback()
+                return False
             task = (
                 await session.execute(
                     select(Task)
@@ -214,6 +228,11 @@ class RunStateService:
                 raise ValueError("completed run requires a non-empty final_answer")
 
         async with self._session_factory() as session:
+            try:
+                await lock_active_user_for_execution(session, claimed.user_id)
+            except AccountExecutionBlockedError:
+                await session.rollback()
+                return False
             task_values: dict[str, Any] = {
                 "status": status,
                 "completed_at": func.clock_timestamp(),

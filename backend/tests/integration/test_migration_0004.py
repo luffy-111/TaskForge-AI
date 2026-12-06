@@ -87,6 +87,7 @@ async def test_0004_tables_indexes_and_partial_unique_constraint(
             "ck_account_jobs_action",
             "ck_account_jobs_status",
             "ck_account_jobs_attempts",
+            "ck_account_jobs_lease_generation",
             "uk_account_jobs_audit_event",
         }
 

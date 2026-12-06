@@ -31,6 +31,7 @@ from app.models.task import Task
 from app.models.tool_call import ToolCall as ToolCallModel
 from app.repositories.approval import ApprovalRepository
 from app.repositories.task_event import TaskEventRepository
+from app.services.execution_authorization import lock_active_user_for_execution
 
 APPROVAL_TYPE_TOOL = "tool"
 MAX_TITLE_CHARS = 200
@@ -137,6 +138,7 @@ class ApprovalService:
         deadline_at: datetime | None,
     ) -> ApprovalSnapshot:
         async with self._session_factory() as session:
+            await lock_active_user_for_execution(session, identity.user_id)
             task = (
                 await session.execute(
                     select(Task)
@@ -328,6 +330,11 @@ class ApprovalService:
             approval = await ApprovalRepository(session, user_id).get_by_id(approval_id)
             if approval is None:
                 raise NotFoundError("Approval not found")
+            # A decision is execution permission, not just a stored flag: a
+            # committed disable must serialize ahead of it (User -> Task ->
+            # Run, matching the execution-side gate). Ownership is checked
+            # first so an unrelated user still receives NotFound.
+            await lock_active_user_for_execution(session, user_id)
             task = (
                 await session.execute(
                     select(Task)

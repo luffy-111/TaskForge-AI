@@ -20,6 +20,7 @@ from app.core.exceptions import NotFoundError
 from app.models.execution_run import ExecutionRun
 from app.models.task import Task
 from app.repositories.execution_run import LeaseFence
+from app.services.execution_authorization import lock_active_user_for_execution
 
 EXECUTABLE_RUN_STATUSES: tuple[str, ...] = ("running",)
 
@@ -43,7 +44,12 @@ async def lock_run_fenced(
     fence: LeaseFence,
     allowed_statuses: tuple[str, ...] = EXECUTABLE_RUN_STATUSES,
 ) -> LockedRun:
-    """锁定 Run 行并校验归属、owner、generation、状态与租约。"""
+    """锁定 Run 行并校验归属、owner、generation、状态与租约。
+
+    The account gate is acquired before the Run row so a committed disable
+    serializes ahead of any new execution-side write.
+    """
+    await lock_active_user_for_execution(session, user_id)
     row = (
         await session.execute(
             select(ExecutionRun, Task.user_id)

@@ -32,7 +32,8 @@ class AccountAuditEvent(Base):
             name="ck_account_audit_actor_type",
         ),
         CheckConstraint(
-            "action IN ('disable_user', 'enable_user', 'revoke_sessions', 'password_change')",
+            "action IN ('disable_user', 'enable_user', 'revoke_sessions', 'password_change', "
+            "'reconcile_disabled')",
             name="ck_account_audit_action",
         ),
         CheckConstraint(
@@ -85,6 +86,7 @@ class AccountLifecycleJob(Base):
             name="ck_account_jobs_status",
         ),
         CheckConstraint("attempts >= 0", name="ck_account_jobs_attempts"),
+        CheckConstraint("lease_generation >= 0", name="ck_account_jobs_lease_generation"),
         UniqueConstraint("audit_event_id", name="uk_account_jobs_audit_event"),
         Index("idx_account_jobs_user_status", "user_id", "status"),
         Index(
@@ -93,6 +95,18 @@ class AccountLifecycleJob(Base):
             "action",
             unique=True,
             postgresql_where=text("status IN ('pending', 'running', 'failed')"),
+        ),
+        Index(
+            "idx_account_jobs_due",
+            "next_attempt_at",
+            "created_at",
+            "id",
+            postgresql_where=text("status IN ('pending', 'failed')"),
+        ),
+        Index(
+            "idx_account_jobs_lease",
+            "lease_expires_at",
+            postgresql_where=text("status = 'running'"),
         ),
     )
 
@@ -108,6 +122,19 @@ class AccountLifecycleJob(Base):
     action: Mapped[str] = mapped_column(String(30), nullable=False, default="cancel_active_tasks")
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    claimed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    lease_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utcnow,
+        server_default=text("now()"),
+    )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     payload: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

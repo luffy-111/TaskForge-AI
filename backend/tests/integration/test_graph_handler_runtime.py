@@ -286,3 +286,165 @@ async def test_manager_leaves_run_non_terminal_for_stage_completed(
     assert task is not None and task.status == "running"
     assert all(event.event_type not in ("run_completed", "run_failed") for event in events)
     assert manager.active_run_ids == frozenset()
+
+
+class _CountingProvider(_BlockingProvider):
+    """Blocking provider that also counts completed chat calls."""
+
+    def __init__(self, *, payload: dict[str, object]) -> None:
+        super().__init__(payload=payload)
+        self.calls = 0
+
+    async def chat_completion(
+        self, request: LLMRequest, *, attempt_guard: object = None
+    ) -> LLMResponse:
+        response = await super().chat_completion(request, attempt_guard=attempt_guard)
+        self.calls += 1
+        return response
+
+
+async def _disable_account(
+    session_factory: async_sessionmaker[AsyncSession], user_id: uuid.UUID
+) -> None:
+    from app.services.account_lifecycle import AccountLifecycleService
+
+    async with session_factory() as session:
+        await AccountLifecycleService(session).disable_user(
+            user_id, actor_id="operator", reason="disabled during execution"
+        )
+        await session.commit()
+
+
+async def _run_account_jobs(
+    session_factory: async_sessionmaker[AsyncSession], graph_settings: Settings
+) -> object:
+    from app.services.account_lifecycle_jobs import AccountLifecycleJobService
+
+    service = AccountLifecycleJobService(
+        session_factory=session_factory,
+        settings=graph_settings,
+        owner=f"runtime-test-{uuid.uuid4()}",
+    )
+    return await service.run(apply=True)
+
+
+async def test_disabled_before_model_call_blocks_execution_without_terminal_write(
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    fixture = await _run_fixture(session_factory, "禁用后不再调用模型")
+    provider = _CountingProvider(payload=_plan_payload([_step_payload("calc")]))
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,  # type: ignore[arg-type]
+    )
+
+    await _disable_account(session_factory, fixture.user_id)
+    with pytest.raises(LeaseLostError):
+        await asyncio.wait_for(handler.run(fixture.context()), timeout=10)
+    assert provider.calls == 0
+
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, fixture.run_id)
+        task_row = await session.get(Task, fixture.task_id)
+        events = list(
+            (await session.execute(select(TaskEvent).where(TaskEvent.run_id == fixture.run_id)))
+            .scalars()
+            .all()
+        )
+    assert run is not None and run.status == "running"
+    assert task_row is not None and task_row.status == "running"
+    assert all(event.event_type not in ("run_failed", "run_completed") for event in events)
+
+    stats = await _run_account_jobs(session_factory, graph_settings)
+    assert stats.tasks_cancelled == 1  # type: ignore[attr-defined]
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, fixture.run_id)
+        task_row = await session.get(Task, fixture.task_id)
+    assert run is not None and run.status == "cancelled"
+    assert task_row is not None and task_row.status == "cancelled"
+
+
+async def test_disabled_during_model_call_rejects_late_write_and_job_cancels(
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    fixture = await _run_fixture(session_factory, "模型调用期间禁用")
+    provider = _CountingProvider(payload=_plan_payload([_step_payload("calc")]))
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,  # type: ignore[arg-type]
+    )
+    task = asyncio.create_task(handler.run(fixture.context()))
+    await asyncio.wait_for(provider.started.wait(), timeout=5)
+
+    await _disable_account(session_factory, fixture.user_id)
+    provider.release.set()
+    with pytest.raises(LeaseLostError):
+        await asyncio.wait_for(task, timeout=10)
+
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, fixture.run_id)
+        task_row = await session.get(Task, fixture.task_id)
+        events = list(
+            (await session.execute(select(TaskEvent).where(TaskEvent.run_id == fixture.run_id)))
+            .scalars()
+            .all()
+        )
+    assert run is not None and run.status == "running"
+    assert task_row is not None and task_row.status == "running"
+    assert all(event.event_type not in ("run_failed", "run_completed") for event in events)
+
+    stats = await _run_account_jobs(session_factory, graph_settings)
+    assert stats.tasks_cancelled == 1  # type: ignore[attr-defined]
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, fixture.run_id)
+    assert run is not None and run.status == "cancelled"
+
+
+async def test_disabled_account_releases_execution_slot_and_leaves_run_non_terminal(
+    graph_settings: Settings,
+    checkpoint_manager: CheckpointManager,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    claimed = await _create_pending_claimed(session_factory)
+    provider = _CountingProvider(payload=_plan_payload([_step_payload("calc")]))
+    handler = _handler(
+        graph_settings=graph_settings,
+        session_factory=session_factory,
+        checkpoint_manager=checkpoint_manager,
+        provider=provider,  # type: ignore[arg-type]
+    )
+    manager = ExecutionManager(
+        session_factory=session_factory,
+        run_state=RunStateService(session_factory),
+        handler=handler,
+        instance_id="graph-worker",
+        heartbeat_interval_seconds=0.05,
+        lease_ttl_seconds=60,
+    )
+    record = await manager.start(claimed)
+    assert record is not None
+    await asyncio.wait_for(provider.started.wait(), timeout=5)
+    await _disable_account(session_factory, claimed.user_id)
+    provider.release.set()
+    await asyncio.wait_for(record.task, timeout=10)
+
+    assert manager.active_run_ids == frozenset()
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, claimed.run_id)
+        task_row = await session.get(Task, claimed.task_id)
+    assert run is not None and run.status == "running"
+    assert task_row is not None and task_row.status == "running"
+
+    stats = await _run_account_jobs(session_factory, graph_settings)
+    assert stats.tasks_cancelled == 1  # type: ignore[attr-defined]
+    async with session_factory() as session:
+        run = await session.get(ExecutionRun, claimed.run_id)
+    assert run is not None and run.status == "cancelled"

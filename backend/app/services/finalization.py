@@ -35,6 +35,7 @@ from app.models.task_event import TaskEvent
 from app.models.tool_call import ToolCall as ToolCallModel
 from app.models.tool_result import ToolResult as ToolResultModel
 from app.repositories.task_event import TaskEventRepository
+from app.services.execution_authorization import lock_active_user_for_execution
 from app.services.message_bridge import FinalMessageConflictError, MessageBridge
 
 FinalizationStatus = Literal[
@@ -557,6 +558,7 @@ class FinalizationService:
     async def _lock_terminal(
         self, session: AsyncSession, context: ExecutionContext
     ) -> tuple[Task, ExecutionRun, datetime] | None:
+        await lock_active_user_for_execution(session, context.user_id)
         task = (
             await session.execute(select(Task).where(Task.id == context.task_id).with_for_update())
         ).scalar_one_or_none()

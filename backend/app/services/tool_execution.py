@@ -42,6 +42,7 @@ from app.providers.schemas import ToolResponse as ProviderToolResponse
 from app.providers.schemas import tool_result_content
 from app.repositories.execution_run import LeaseFence
 from app.repositories.task_event import TaskEventRepository
+from app.services.execution_authorization import lock_active_user_for_execution
 from app.tools.exceptions import (
     ToolApprovalRequired,
     ToolBudgetExceeded,
@@ -1273,6 +1274,7 @@ class ToolExecutionService:
         *,
         enforce_deadline: bool = True,
     ) -> ExecutionRun:
+        await lock_active_user_for_execution(session, context.user_id)
         stmt = (
             select(ExecutionRun, Task.user_id)
             .join(Task, Task.id == ExecutionRun.task_id)

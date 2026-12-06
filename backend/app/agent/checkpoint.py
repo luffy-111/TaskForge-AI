@@ -277,6 +277,30 @@ class FencedAsyncPostgresSaver(AsyncPostgresSaver):
                             "SELECT set_config('statement_timeout', %s, true)",
                             (f"{self._statement_timeout_seconds}s",),
                         )
+                        # Account gate first: disable holds users FOR UPDATE, so
+                        # a committed disable cannot be followed by a checkpoint
+                        # write, and this path never takes Run -> User.
+                        user_row = await (
+                            await conn.execute(
+                                """
+                                SELECT u.status AS user_status, u.deleted_at
+                                FROM users u
+                                JOIN tasks t ON t.user_id = u.id
+                                JOIN execution_runs r ON r.task_id = t.id
+                                WHERE r.id = %s
+                                FOR SHARE OF u
+                                """,
+                                (self._run_id,),
+                            )
+                        ).fetchone()
+                        if (
+                            user_row is None
+                            or user_row["user_status"] == "disabled"
+                            or user_row["deleted_at"] is not None
+                        ):
+                            raise CheckpointFenceError(
+                                "Account is disabled or deleted for checkpoint writes"
+                            )
                         row = await (
                             await conn.execute(
                                 """

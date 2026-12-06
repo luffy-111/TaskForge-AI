@@ -317,6 +317,37 @@ class Settings(BaseSettings):
         default=15.0, gt=0, validation_alias="TASKFORGE_RECOVERY_SCAN_INTERVAL_SECONDS"
     )
     recovery_enabled: bool = Field(default=False, validation_alias="TASKFORGE_RECOVERY_ENABLED")
+    # Phase 03-C C-C durable account cancellation jobs.
+    account_job_task_batch_size: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+        validation_alias="TASKFORGE_ACCOUNT_JOB_TASK_BATCH_SIZE",
+    )
+    account_job_max_jobs_per_run: int = Field(
+        default=5,
+        ge=1,
+        le=100,
+        validation_alias="TASKFORGE_ACCOUNT_JOB_MAX_JOBS_PER_RUN",
+    )
+    account_job_lease_seconds: int = Field(
+        default=120,
+        ge=10,
+        le=3600,
+        validation_alias="TASKFORGE_ACCOUNT_JOB_LEASE_SECONDS",
+    )
+    account_job_retry_backoff_seconds: int = Field(
+        default=15,
+        ge=1,
+        le=3600,
+        validation_alias="TASKFORGE_ACCOUNT_JOB_RETRY_BACKOFF_SECONDS",
+    )
+    account_job_max_backoff_seconds: int = Field(
+        default=300,
+        ge=1,
+        le=86_400,
+        validation_alias="TASKFORGE_ACCOUNT_JOB_MAX_BACKOFF_SECONDS",
+    )
 
     # Batch 03-A Runtime 控制面。默认关闭：没有 ExecutionHandler 时，
     # Coordinator 必须 fail-closed，绝不领取任务。
@@ -573,6 +604,18 @@ class Settings(BaseSettings):
             raise ValueError(
                 "task_admission_transaction_timeout_seconds must be >= "
                 "task_admission_lock_timeout_seconds"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_account_job_settings(self) -> Settings:
+        if self.account_job_max_backoff_seconds < self.account_job_retry_backoff_seconds:
+            raise ValueError(
+                "account_job_max_backoff_seconds must be >= " "account_job_retry_backoff_seconds"
+            )
+        if self.account_job_lease_seconds <= self.account_job_retry_backoff_seconds:
+            raise ValueError(
+                "account_job_lease_seconds must be > account_job_retry_backoff_seconds"
             )
         return self
 

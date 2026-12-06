@@ -23,6 +23,7 @@ from app.schemas.approval import (
 from app.schemas.common import ErrorEnvelope, PageData, SuccessEnvelope
 from app.services.approval import ApprovalService
 from app.services.approval_query import ApprovalQueryService
+from app.services.execution_authorization import AccountExecutionBlockedError
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
@@ -122,12 +123,17 @@ async def _decide(
         session_factory=session_factory,
         approval_ttl_seconds=settings.approval_ttl_seconds,
     )
-    snapshot = await service.decide(
-        approval_id,
-        user_id=current_user.id,
-        decision=decision,  # type: ignore[arg-type]
-        reason=payload.reason if payload is not None else None,
-    )
+    try:
+        snapshot = await service.decide(
+            approval_id,
+            user_id=current_user.id,
+            decision=decision,  # type: ignore[arg-type]
+            reason=payload.reason if payload is not None else None,
+        )
+    except AccountExecutionBlockedError as exc:
+        # A disable that commits after authentication but before the decision
+        # must return a controlled conflict, never a 500.
+        raise InvalidStateError("Account is disabled") from exc
     if snapshot.status == "expired":
         # Service 已提交过期状态，但 HTTP 请求没有授权任何工具执行；
         # 按 API.md 返回 409。

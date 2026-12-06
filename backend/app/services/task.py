@@ -239,7 +239,7 @@ class TaskService:
             raise NotFoundError("Task not found")
         return task
 
-    async def cancel(self, task_id: uuid.UUID) -> Task:
+    async def cancel(self, task_id: uuid.UUID, *, cancel_reason: str = "user_cancelled") -> Task:
         cancelled = await self.tasks.cancel_if_cancellable(task_id)
         if cancelled is None:
             # 未更新成功：区分不存在与状态不允许
@@ -285,7 +285,9 @@ class TaskService:
         )
         for approval in approvals:
             approval.status = "rejected"
-            approval.decision_reason = "task cancelled"
+            approval.decision_reason = (
+                "task cancelled" if cancel_reason == "user_cancelled" else cancel_reason
+            )
             approval.decided_at = db_now
             approval.version += 1
             approval.updated_at = db_now
@@ -297,7 +299,9 @@ class TaskService:
                     "approval_id": str(approval.id),
                     "tool_call_id": (str(approval.tool_call_id) if approval.tool_call_id else None),
                     "status": "rejected",
-                    "reason": "task cancelled",
+                    "reason": (
+                        "task cancelled" if cancel_reason == "user_cancelled" else cancel_reason
+                    ),
                 },
                 allow_terminal=True,
             )
@@ -318,7 +322,9 @@ class TaskService:
                 attempt_number=attempt,
                 outcome="uncertain" if was_running else "failed",
                 output_data=None,
-                error_type="task_cancelled",
+                error_type=(
+                    "task_cancelled" if cancel_reason == "user_cancelled" else cancel_reason
+                ),
                 error_message=(
                     "执行被取消，运行中的工具结果未知" if was_running else "任务在工具开始前被取消"
                 ),
@@ -337,7 +343,9 @@ class TaskService:
                     "tool_name": call.tool_name,
                     "logical_call_id": call.logical_call_id,
                     "attempt_number": attempt,
-                    "error_type": "task_cancelled",
+                    "error_type": (
+                        "task_cancelled" if cancel_reason == "user_cancelled" else cancel_reason
+                    ),
                     "uncertain": was_running,
                 },
                 allow_terminal=True,
@@ -350,7 +358,7 @@ class TaskService:
             run_id=run.id,
             event_type="run_cancelled",
             event_source="system",
-            event_data={"reason": "user_cancelled"},
+            event_data={"reason": cancel_reason},
             allow_terminal=True,
         )
         return cancelled
