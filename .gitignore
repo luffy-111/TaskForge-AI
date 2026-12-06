@@ -50,3 +50,4 @@ frontend/test-results/
 frontend/playwright-report/
 frontend/coverage/
 frontend/.e2e-db-url
+backend/test-results/

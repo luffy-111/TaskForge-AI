@@ -672,4 +672,19 @@ git log --oneline -5
     范围过宽，非阻断，未在本轮修复）；P3 保留；核心安全、数据库资源保护、
     Checkpoint、Runtime、Recovery 回归通过；Ruff、Format、mypy、uv lock 全部通过。
   - 本轮未执行 Git Push，未启动 Batch E；历史报告、历史问题与原始修复记录保留。
+- Phase 03-B Batch E 最终归档（2026-12-06）：
+  - E-1 = **PASS**、E-2 = **PASS**、E-6 = **PASS**、Batch E = **ARCHIVE_READY** 已由
+    独立复核确认；最终全量后端 **1329 passed / 20 skipped / 3 warnings**（683.66s，
+    exit 0）；Ruff / Format **277 files**、mypy **135 source files**、lock
+    **102 packages**、`git diff --check` 通过。20 项 skipped 为 A2 真实 Redis
+    opt-in，未计为 passed。
+  - 最终状态（以本次归档提交成功为生效条件）：**03-B-A1 = CLOSED、
+    03-B-A2 = CLOSED、03-B-B = CLOSED、03-B-C = CLOSED、03-B-D = CLOSED、
+    03-B-E = CLOSED、Phase 03-B = CLOSED、Phase 03-C = READY_TO_START
+    （尚未启动）**。
+  - 证据与保留：E-1/E-2/E-6 验收见 `docs/PHASE_03_B_BATCH_E_REPORT.md`，独立复核见
+    `docs/PHASE_03_B_BATCH_E_REVIEW_REPORT.md`；本地容量结果 **1700 请求 / 300 成功 /
+    1400 设计性拒绝** 不代表生产容量或 SLA 验收。E-3/E-4/E-5 未纳入本批次授权范围，
+    未声称完成；POSIX 实机集成未执行；A2 真实 Redis 未在本轮重新运行；
+    D-R3-P2-01 等历史风险保留；`backend/test-results/capacity/` 保持 Git 忽略。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。
