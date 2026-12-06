@@ -1,5 +1,6 @@
 """Import all models so SQLAlchemy metadata is complete (Alembic, tests)."""
 
+from app.models.account_lifecycle import AccountAuditEvent, AccountLifecycleJob
 from app.models.approval import Approval
 from app.models.base import Base
 from app.models.conversation import Conversation
@@ -14,6 +15,8 @@ from app.models.tool_result import ToolResult
 from app.models.user import User
 
 __all__ = [
+    "AccountAuditEvent",
+    "AccountLifecycleJob",
     "Approval",
     "Base",
     "Conversation",

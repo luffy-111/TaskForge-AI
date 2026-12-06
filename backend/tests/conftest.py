@@ -37,6 +37,7 @@ if sys.platform == "win32":
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 TABLES = (
+    "account_lifecycle_jobs, account_audit_events, "
     "approvals, tool_results, tool_calls, execution_steps, task_events, "
     "execution_runs, messages, tasks, conversations, refresh_sessions, users"
 )

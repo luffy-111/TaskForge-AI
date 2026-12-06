@@ -107,12 +107,35 @@ class AuthService:
             await self.session.commit()
             raise InvalidCredentialsError()
 
-        await self.users.register_login_success(user.id)
+        # Keep the exact hash that was verified as a scalar. The User entity is
+        # already in this Session's identity map, so the locked re-read updates
+        # that same object; comparing two attributes of the same object would
+        # always be equal and could miss a concurrent password change.
+        verified_password_hash = user.password_hash
+
+        # Password verification intentionally happens outside the row lock.
+        # Re-lock the account and re-check the status/hash before changing any
+        # state or creating a session, so a concurrent disable cannot be
+        # overwritten by login success.
+        locked_user = await self.users.get_by_id_for_update(user.id)
+        if (
+            locked_user is None
+            or locked_user.deleted_at is not None
+            or locked_user.status == "disabled"
+            or locked_user.password_hash != verified_password_hash
+        ):
+            raise InvalidCredentialsError()
+        if locked_user.status == "locked":
+            if locked_user.locked_until is not None and locked_user.locked_until > _now():
+                raise AccountLockedError()
+
+        if not await self.users.register_login_success(locked_user.id):
+            raise InvalidCredentialsError()
         # Refresh the ORM view for token_version/values that may have changed.
-        await self.session.refresh(user)
+        await self.session.refresh(locked_user)
 
         access_token, refresh_token = await self._issue_token_pair(
-            user,
+            locked_user,
             device_info=device_info,
             ip_address=ip_address,
             user_agent=user_agent,
@@ -121,13 +144,24 @@ class AuthService:
             access_token=access_token,
             refresh_token=refresh_token,
             expires_in=self.settings.access_token_expire_minutes * 60,
-            user=UserPublic.model_validate(user),
+            user=UserPublic.model_validate(locked_user),
         )
 
     async def refresh(self, *, raw_refresh_token: str) -> RefreshResponse:
         token_hash = hash_refresh_token(raw_refresh_token)
+        # Read the owner without a lock, then take locks in the canonical
+        # User -> RefreshSession order. This prevents a refresh from waiting on
+        # a session row while a disable transaction holds the user row.
+        session_snapshot = await self.refresh_sessions.get_by_hash(token_hash)
+        if session_snapshot is None:
+            raise InvalidTokenError()
+
+        user = await self.users.get_by_id_for_update(session_snapshot.user_id)
+        if user is None or user.deleted_at is not None or user.status == "disabled":
+            raise InvalidTokenError()
+
         session_row = await self.refresh_sessions.get_by_hash_for_update(token_hash)
-        if session_row is None:
+        if session_row is None or session_row.user_id != user.id:
             raise InvalidTokenError()
 
         now = _now()
@@ -135,10 +169,6 @@ class AuthService:
             raise InvalidTokenError()
         if session_row.expires_at <= now:
             raise RefreshTokenExpiredError()
-
-        user = await self.users.get_by_id(session_row.user_id)
-        if user is None or user.status == "disabled":
-            raise InvalidTokenError()
 
         if session_row.rotated_at is not None:
             grace = timedelta(seconds=self.settings.refresh_rotation_grace_seconds)

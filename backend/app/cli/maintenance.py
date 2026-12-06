@@ -1,0 +1,267 @@
+"""Account lifecycle maintenance CLI (Phase 03-C C-A).
+
+Usage (from ``backend/``)::
+
+    uv run python -m app.cli.maintenance account disable-user \\
+        --user-id <uuid> --actor operator --reason "incident"
+
+Dry Run is the default. Mutations require an explicit ``--apply``. The CLI
+reuses :class:`AccountLifecycleService`; it never issues ad-hoc SQL. Output is
+structured JSON containing no tokens, credentials, email addresses or request
+bodies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+import uuid
+from collections.abc import Sequence
+from dataclasses import asdict
+from typing import Any
+
+from app.core.config import Settings, get_settings
+from app.core.database import Database
+from app.core.exceptions import InvalidStateError, NotFoundError
+from app.services.account_lifecycle import (
+    AccountLifecyclePreview,
+    AccountLifecycleResult,
+    AccountLifecycleService,
+)
+
+CLI_TIMEOUT_SECONDS = 30.0
+MAX_ACTOR_LENGTH = 200
+MAX_REASON_LENGTH = 2000
+MAX_OPERATION_ID_LENGTH = 128
+
+EXIT_OK = 0
+EXIT_INTERNAL = 1
+EXIT_NOT_FOUND = 3
+EXIT_STATE_CONFLICT = 4
+
+COMMAND_ACTIONS = {
+    "disable-user": "disable_user",
+    "enable-user": "enable_user",
+    "revoke-user-sessions": "revoke_sessions",
+}
+
+
+def _uuid_argument(value: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("user id must be a UUID") from exc
+
+
+def _bounded_text(value: str, *, maximum: int, label: str) -> str:
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError(f"{label} must not be empty")
+    if len(normalized) > maximum:
+        raise ValueError(f"{label} must be at most {maximum} characters")
+    return normalized
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m app.cli.maintenance",
+        description="Trusted account lifecycle maintenance commands.",
+    )
+    subparsers = parser.add_subparsers(dest="namespace", required=True)
+    account = subparsers.add_parser("account", help="Account lifecycle operations")
+    actions = account.add_subparsers(dest="command", required=True)
+
+    help_text = {
+        "disable-user": "Disable an account, revoke its sessions and queue task cancellation.",
+        "enable-user": "Re-enable a disabled account after its cancellation job finishes.",
+        "revoke-user-sessions": "Revoke every refresh session and invalidate access tokens.",
+    }
+    for command in COMMAND_ACTIONS:
+        action_parser = actions.add_parser(command, help=help_text[command])
+        action_parser.add_argument("--user-id", required=True, type=_uuid_argument)
+        action_parser.add_argument("--actor", required=True)
+        action_parser.add_argument("--reason", required=True)
+        action_parser.add_argument(
+            "--request-id",
+            default=None,
+            help="Optional explicit idempotency boundary (max 128 characters).",
+        )
+        action_parser.add_argument(
+            "--apply",
+            action="store_true",
+            help="Persist the change. Without this flag the command is a Dry Run.",
+        )
+    return parser
+
+
+def _preview_payload(action: str, preview: AccountLifecyclePreview) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "user_id": str(preview.user_id),
+        "status": preview.status,
+        "deleted": preview.deleted,
+        "active_sessions": preview.active_sessions,
+        "unfinished_jobs": preview.unfinished_jobs,
+        "would_change": False,
+        "blocked_reason": None,
+    }
+    if preview.deleted:
+        payload["blocked_reason"] = "deleted account cannot be changed"
+        return payload
+    if action == "disable_user":
+        payload["would_change"] = preview.status != "disabled"
+    elif action == "enable_user":
+        if preview.unfinished_jobs > 0:
+            payload["blocked_reason"] = "unfinished cancellation job"
+        elif preview.status == "active":
+            payload["would_change"] = False
+        elif preview.status == "disabled":
+            payload["would_change"] = True
+        else:
+            payload["blocked_reason"] = "only a disabled account can be enabled"
+    else:
+        payload["would_change"] = True
+    return payload
+
+
+def _result_payload(result: AccountLifecycleResult) -> dict[str, Any]:
+    raw = asdict(result)
+    raw["user_id"] = str(result.user_id)
+    raw["audit_event_id"] = (
+        str(result.audit_event_id) if result.audit_event_id is not None else None
+    )
+    raw["job_id"] = str(result.job_id) if result.job_id is not None else None
+    return raw
+
+
+def _error_payload(action: str, mode: str, error: Exception) -> dict[str, Any]:
+    message = str(error)
+    if isinstance(error, NotFoundError):
+        error_type = "not_found"
+    elif isinstance(error, InvalidStateError):
+        error_type = "state_conflict"
+        message = str(error)
+    else:
+        error_type = "internal_error"
+        # Never echo database/driver details: they can contain connection or
+        # schema information that is not appropriate for operator output.
+        message = "operation failed"
+    return {
+        "command": action,
+        "mode": mode,
+        "ok": False,
+        "error": {"type": error_type, "message": message},
+    }
+
+
+def _exit_code(error: Exception) -> int:
+    if isinstance(error, NotFoundError):
+        return EXIT_NOT_FOUND
+    if isinstance(error, InvalidStateError):
+        return EXIT_STATE_CONFLICT
+    return EXIT_INTERNAL
+
+
+async def run_command(args: argparse.Namespace, settings: Settings) -> tuple[int, dict[str, Any]]:
+    """Execute one validated command against the configured database."""
+    action = COMMAND_ACTIONS[args.command]
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_TIMEOUT_SECONDS):
+            async with database.session_factory() as session:
+                service = AccountLifecycleService(session)
+                try:
+                    if not args.apply:
+                        preview = await service.preview(args.user_id)
+                        payload = {
+                            "command": action,
+                            "mode": mode,
+                            "ok": True,
+                            "preview": _preview_payload(action, preview),
+                        }
+                        await session.rollback()
+                        return EXIT_OK, payload
+
+                    result = await _apply(service, action, args)
+                    await session.commit()
+                    return EXIT_OK, {
+                        "command": action,
+                        "mode": mode,
+                        "ok": True,
+                        "result": _result_payload(result),
+                    }
+                except Exception as exc:
+                    await session.rollback()
+                    return _exit_code(exc), _error_payload(action, mode, exc)
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": action,
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await database.dispose()
+
+
+async def _apply(
+    service: AccountLifecycleService, action: str, args: argparse.Namespace
+) -> AccountLifecycleResult:
+    if action == "disable_user":
+        return await service.disable_user(
+            args.user_id,
+            actor_id=args.actor,
+            reason=args.reason,
+            operation_id=args.request_id,
+        )
+    if action == "enable_user":
+        return await service.enable_user(
+            args.user_id,
+            actor_id=args.actor,
+            reason=args.reason,
+            operation_id=args.request_id,
+        )
+    return await service.revoke_user_sessions(
+        args.user_id,
+        actor_id=args.actor,
+        reason=args.reason,
+        operation_id=args.request_id,
+    )
+
+
+def _validated_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.actor = _bounded_text(args.actor, maximum=MAX_ACTOR_LENGTH, label="actor")
+        args.reason = _bounded_text(args.reason, maximum=MAX_REASON_LENGTH, label="reason")
+        if args.request_id is not None:
+            args.request_id = _bounded_text(
+                args.request_id,
+                maximum=MAX_OPERATION_ID_LENGTH,
+                label="request id",
+            )
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
+
+
+async def amain(argv: Sequence[str] | None = None) -> int:
+    args = _validated_args(argv)
+    exit_code, payload = await run_command(args, get_settings())
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str))
+    return exit_code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    if sys.platform == "win32":
+        policy = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
+        if policy is not None:
+            asyncio.set_event_loop_policy(policy())
+    return asyncio.run(amain(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

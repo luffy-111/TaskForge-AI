@@ -21,6 +21,30 @@ class UserRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_by_id_for_update(self, user_id: uuid.UUID) -> User | None:
+        """Lock an account row, including soft-deleted rows for lifecycle checks.
+
+        ``FOR UPDATE`` only acquires the database row lock. An entity loaded
+        earlier in the same Session (for example by ``get_by_email`` before
+        password verification) would otherwise stay in the identity map with
+        pre-lock status/lockout/hash values. ``populate_existing`` makes the
+        authenticated decisions use the row state protected by the lock.
+        Pending Session changes are autoflushed before this read, so a legal
+        unflushed modification is not discarded.
+        """
+        result = await self.session.execute(
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_id_any(self, user_id: uuid.UUID) -> User | None:
+        """Read an account row including soft-deleted rows (preview/audit only)."""
+        result = await self.session.execute(select(User).where(User.id == user_id))
+        return result.scalar_one_or_none()
+
     async def get_by_email(self, email: str) -> User | None:
         result = await self.session.execute(
             select(User).where(User.email == email, User.deleted_at.is_(None))
@@ -61,30 +85,46 @@ class UserRepository:
         now = datetime.now(UTC)
         result = await self.session.execute(
             update(User)
-            .where(User.id == user_id)
+            .where(
+                User.id == user_id,
+                User.deleted_at.is_(None),
+                User.status != "disabled",
+            )
             .values(login_fail_count=User.login_fail_count + 1)
             .returning(User.login_fail_count)
         )
-        count = result.scalar_one()
+        count = result.scalar_one_or_none()
+        if count is None:
+            return 0
         if count >= max_failures:
             await self.session.execute(
                 update(User)
-                .where(User.id == user_id)
+                .where(
+                    User.id == user_id,
+                    User.deleted_at.is_(None),
+                    User.status != "disabled",
+                )
                 .values(status="locked", locked_until=now + timedelta(minutes=lockout_minutes))
             )
         return count
 
-    async def register_login_success(self, user_id: uuid.UUID) -> None:
-        await self.session.execute(
+    async def register_login_success(self, user_id: uuid.UUID) -> bool:
+        result = await self.session.execute(
             update(User)
-            .where(User.id == user_id)
+            .where(
+                User.id == user_id,
+                User.deleted_at.is_(None),
+                User.status != "disabled",
+            )
             .values(
                 login_fail_count=0,
                 status="active",
                 locked_until=None,
                 last_login_at=datetime.now(UTC),
             )
+            .returning(User.id)
         )
+        return result.scalar_one_or_none() is not None
 
     async def bump_token_version(self, user_id: uuid.UUID) -> int:
         """Invalidate every already-issued access token for this user."""

@@ -687,4 +687,41 @@ git log --oneline -5
     1400 设计性拒绝** 不代表生产容量或 SLA 验收。E-3/E-4/E-5 未纳入本批次授权范围，
     未声称完成；POSIX 实机集成未执行；A2 真实 Redis 未在本轮重新运行；
     D-R3-P2-01 等历史风险保留；`backend/test-results/capacity/` 保持 Git 忽略。
+- Phase 03-C C-0/C-A 最终归档（2026-12-06，本次提交生效）：
+  - 阶段状态：Phase 03-C = **IN_PROGRESS**；C-0 = **CLOSED**；C-A Implementation =
+    **COMPLETE**；C-A-R 历史 = **FAIL**（发现 P1-01/P1-02）；P1-01 = **CLOSED**；
+    P1-02 = **CLOSED**；C-A-R-FIX = **PASS**；C-A = **CLOSED**；C-B =
+    **READY_TO_START**；C-C/C-D/C-E = **NOT_STARTED**。历史 C-A-R FAIL 报告保留，
+    不得改写成 PASS。CLOSED 均以本次正式归档提交成功为生效条件。
+  - 根因（P1-01/P1-02）：SQLAlchemy Session Identity Map 在普通 ORM 查询后缓存实体；
+    `SELECT ... FOR UPDATE` 取得 PostgreSQL 行锁时不会自动刷新已加载实体，导致登录
+    锁内复检读取旧 `User.status/locked_until/password_hash`，Refresh 锁内复检读取旧
+    `RefreshSession.revoked_at/rotated_at`。
+  - 修复：`UserRepository.get_by_id_for_update` 与
+    `RefreshSessionRepository.get_by_hash_for_update` 使用
+    `.execution_options(populate_existing=True)`；`AuthService.login` 在锁前保存
+    `verified_password_hash` 标量快照，锁后与最新哈希比较。未增加 commit、未全局修改
+    Session 配置、未使用 `expire_all()`；合法未提交修改由 autoflush 保留。
+  - 确定性测试：新增 `backend/tests/integration/test_auth_identity_map.py` T1–T6 及
+    pending-change 回归；修复前 **6 failed / 1 passed**，修复后 **8 passed**；覆盖登录
+    临时锁定、密码哈希变化、并发 Refresh 宽限期/盗用检测、强制下线、禁用/启用与在途
+    Refresh、Task Admission 状态新鲜度。
+  - 回归：C-A 聚焦 **91 passed**、Dispatcher/资源/迁移补充 **96 passed**；全量后端
+    `uv run --locked pytest -q` **1377 passed / 20 skipped / 3 warnings**（764.38s，
+    exit 0）；20 项 skipped 为 A2 真实 Redis opt-in，未计为 passed；3 warnings 为既有
+    Starlette/websockets 弃用提示。
+  - 认证锁序保持 `User -> RefreshSession -> Audit/Job`；Refresh 先无锁读取 owner，
+    再锁 User，再锁 RefreshSession；未引入 `RefreshSession -> User` 反向等待。
+  - Migration：`0004_account_lifecycle`（`0003_runtime_domain` 之后）新增
+    `account_audit_events` 与 `account_lifecycle_jobs`；仅隔离 pgserver 验证，真实业务
+    数据库未升级至 0004。
+  - 禁用取消 Job：C-A 只创建 `pending` 的 `cancel_active_tasks` Job，C-C 尚未实现
+    Job 消费/重试/Runtime 取消；存在未完成 Job（pending/running/failed）时禁止重新
+    启用；历史已 disabled 用户尚未补建取消 Job，需 C-C reconciliation。
+  - C-A 维护 CLI 已实现 Dry Run/显式 Apply，但尚不用于真实账号禁用；Refresh-only
+    Logout、Session Family、密码修改 API、Job 消费、Runtime 治理、SSE history_expired、
+    Checkpoint 删除、软删除与保留期清理均未实现，属 C-B/C-C/C-D/C-E。
+  - 相关报告：`docs/PHASE_03_C_DESIGN.md`、`docs/PHASE_03_C_BATCH_A_REPORT.md`、
+    `docs/PHASE_03_C_BATCH_A_REVIEW_REPORT.md`、
+    `docs/PHASE_03_C_BATCH_A_R_FIX_REPORT.md`。本轮未 Push，未进入 C-B。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

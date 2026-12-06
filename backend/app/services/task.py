@@ -17,6 +17,7 @@ from app.core.exceptions import (
     GlobalPendingLimitError,
     IdempotencyConflictError,
     InvalidStateError,
+    InvalidTokenError,
     NotFoundError,
     TaskConcurrencyLimitError,
     UserPendingLimitError,
@@ -27,6 +28,7 @@ from app.models.approval import Approval
 from app.models.task import Task
 from app.models.tool_call import ToolCall as ToolCallModel
 from app.models.tool_result import ToolResult as ToolResultModel
+from app.models.user import User
 from app.repositories.conversation import ConversationRepository
 from app.repositories.execution_run import ExecutionRunRepository
 from app.repositories.task import TaskRepository
@@ -150,6 +152,18 @@ class TaskService:
             self.session, self.user_id, timeout_seconds=self.admission_lock_timeout
         ):
             raise NotFoundError("User not found")
+        # Authentication happened before this transaction. Re-check the account
+        # status under the same user row lock so a disable racing the request
+        # cannot create new work.
+        admission_user = (
+            await self.session.execute(
+                select(User.status, User.deleted_at).where(User.id == self.user_id)
+            )
+        ).first()
+        if admission_user is None or admission_user.deleted_at is not None:
+            raise NotFoundError("User not found")
+        if admission_user.status == "disabled":
+            raise InvalidTokenError()
         # 锁已获取。后续 COUNT、INSERT、FK 与 Message 写入仍共享同一整体
         # 业务预算，且 lock_timeout 恢复到普通数据库默认值而不是 0。
         await admission_budget.apply(self.session)

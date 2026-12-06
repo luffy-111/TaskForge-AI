@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.refresh_session import RefreshSession
@@ -39,9 +39,20 @@ class RefreshSessionRepository:
         return session_row
 
     async def get_by_hash_for_update(self, token_hash: str) -> RefreshSession | None:
-        """Lock the row so concurrent refreshes for the same token serialize."""
+        """Lock the row so concurrent refreshes for the same token serialize.
+
+        AuthService reads the session without a lock before taking the User
+        lock. That first load puts the entity in the Session identity map;
+        ``FOR UPDATE`` alone would return its stale ``revoked_at`` /
+        ``rotated_at`` values. Refresh must re-read the state protected by the
+        row lock. Pending Session changes are autoflushed before this read, so
+        a legal unflushed modification is not discarded.
+        """
         result = await self.session.execute(
-            select(RefreshSession).where(RefreshSession.token_hash == token_hash).with_for_update()
+            select(RefreshSession)
+            .where(RefreshSession.token_hash == token_hash)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         return result.scalar_one_or_none()
 
@@ -50,6 +61,19 @@ class RefreshSessionRepository:
             select(RefreshSession).where(RefreshSession.token_hash == token_hash)
         )
         return result.scalar_one_or_none()
+
+    async def count_active_for_user(self, user_id: uuid.UUID) -> int:
+        """Count unrevoked, unexpired sessions for CLI previews and audits."""
+        result = await self.session.execute(
+            select(func.count())
+            .select_from(RefreshSession)
+            .where(
+                RefreshSession.user_id == user_id,
+                RefreshSession.revoked_at.is_(None),
+                RefreshSession.expires_at > datetime.now(UTC),
+            )
+        )
+        return int(result.scalar_one())
 
     async def mark_rotated(self, session_row: RefreshSession) -> None:
         session_row.rotated_at = datetime.now(UTC)
