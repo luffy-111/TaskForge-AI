@@ -322,3 +322,47 @@ async def test_cli_jobs_user_filter_applies_to_dry_run_and_apply(
             .all()
         )
     assert len(remaining) == 1 and remaining[0].status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_cli_reconcile_reports_remaining_when_bounded(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    first = await _create_user(session_factory, "cli-remaining-a@example.com")
+    second = await _create_user(session_factory, "cli-remaining-b@example.com")
+    async with session_factory() as session:
+        for user_id in (first, second):
+            user = await UserRepository(session).get_by_id_any(user_id)
+            assert user is not None
+            user.status = "disabled"
+        await session.commit()
+
+    base = [
+        "account",
+        "reconcile-disabled-users",
+        "--actor",
+        "operator",
+        "--reason",
+        "bounded reconciliation",
+        "--batch-size",
+        "1",
+        "--max-batches",
+        "1",
+    ]
+    code, payload = await run_command(_validated_args(base), settings)
+    assert code == EXIT_OK
+    assert payload["stats"]["candidates"] == 1
+    assert payload["stats"]["remaining"] == 1
+    assert payload["stats"]["has_more"] is True
+
+    code, payload = await run_command(_validated_args([*base, "--apply"]), settings)
+    assert code == EXIT_OK
+    assert payload["stats"]["created"] == 1
+    assert payload["stats"]["remaining"] == 1
+    assert payload["stats"]["has_more"] is True
+
+    code, payload = await run_command(_validated_args([*base, "--apply"]), settings)
+    assert code == EXIT_OK
+    assert payload["stats"]["created"] == 1
+    assert payload["stats"]["remaining"] == 0
+    assert payload["stats"]["has_more"] is False

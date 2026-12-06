@@ -88,6 +88,8 @@ class ReconcileStats:
     created: int
     skipped: int
     user_ids: tuple[uuid.UUID, ...]
+    remaining: int = 0
+    has_more: bool = False
 
     def as_payload(self) -> dict[str, object]:
         return {
@@ -95,6 +97,8 @@ class ReconcileStats:
             "candidates": self.candidates,
             "created": self.created,
             "skipped": self.skipped,
+            "remaining": self.remaining,
+            "has_more": self.has_more,
             "user_ids": [str(user_id) for user_id in self.user_ids],
         }
 
@@ -457,12 +461,16 @@ class DisabledAccountReconciler:
     ) -> ReconcileStats:
         candidates = await self._candidate_ids(batch_size * max_batches)
         if not apply:
+            total = await self._candidate_count()
+            remaining = max(0, total - len(candidates))
             return ReconcileStats(
                 dry_run=True,
                 candidates=len(candidates),
                 created=0,
                 skipped=0,
                 user_ids=tuple(candidates),
+                remaining=remaining,
+                has_more=remaining > 0,
             )
 
         created = 0
@@ -476,12 +484,15 @@ class DisabledAccountReconciler:
             else:
                 skipped += 1
             processed.append(user_id)
+        remaining = await self._candidate_count()
         return ReconcileStats(
             dry_run=False,
             candidates=len(candidates),
             created=created,
             skipped=skipped,
             user_ids=tuple(processed),
+            remaining=remaining,
+            has_more=remaining > 0,
         )
 
     async def _candidate_ids(self, limit: int) -> list[uuid.UUID]:
@@ -512,6 +523,33 @@ class DisabledAccountReconciler:
             )
             await session.rollback()
             return ids
+
+    async def _candidate_count(self) -> int:
+        """Count disabled accounts still needing a cancellation job."""
+        async with self._session_factory() as session:
+            unfinished = (
+                select(AccountLifecycleJob.id)
+                .where(
+                    AccountLifecycleJob.user_id == User.id,
+                    AccountLifecycleJob.status.in_(UNFINISHED_JOB_STATUSES),
+                )
+                .exists()
+            )
+            count = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(User)
+                        .where(
+                            User.status == "disabled",
+                            User.deleted_at.is_(None),
+                            ~unfinished,
+                        )
+                    )
+                ).scalar_one()
+            )
+            await session.rollback()
+            return count
 
     async def _reconcile_one(self, user_id: uuid.UUID, *, actor_id: str, reason: str) -> bool:
         async with self._session_factory() as session:

@@ -7,15 +7,19 @@ import uuid
 import pytest
 
 from app.cli.maintenance import (
+    _error_payload,
+    _internal_error,
     _preview_payload,
     _result_payload,
     _validated_args,
     build_parser,
 )
+from app.core.exceptions import InvalidStateError, NotFoundError
 from app.services.account_lifecycle import (
     AccountLifecyclePreview,
     AccountLifecycleResult,
 )
+from app.services.retention import RetentionStats
 
 
 def _preview(
@@ -178,3 +182,43 @@ def test_parser_has_no_password_option() -> None:
     parser = build_parser()
     help_text = parser.format_help()
     assert "password" not in help_text.lower()
+
+
+def test_internal_error_projection_never_echoes_driver_details() -> None:
+    projected = _internal_error(RuntimeError("password=secret host=db"))
+    assert projected == {
+        "type": "internal_error",
+        "message": "operation failed",
+        "retryable": False,
+    }
+    timeout = _internal_error(TimeoutError("connection to db timed out"))
+    assert timeout["type"] == "database_unavailable"
+    assert timeout["retryable"] is True
+    assert "db" not in str(timeout["message"])
+
+
+def test_error_payload_distinguishes_not_found_and_state_conflict() -> None:
+    missing = _error_payload("x", "apply", NotFoundError("missing"))
+    assert missing["error"] == {
+        "type": "not_found",
+        "message": "missing",
+        "retryable": False,
+    }
+    conflict = _error_payload("x", "dry_run", InvalidStateError("busy"))
+    assert conflict["error"]["type"] == "state_conflict"
+    assert conflict["error"]["retryable"] is False
+
+
+def test_retention_failure_details_are_bounded() -> None:
+    stats = RetentionStats(dry_run=False)
+    for index in range(25):
+        stats.record_failure(
+            category="unexpected_error",
+            retryable=True,
+            resource_id=uuid.UUID(int=index + 1),
+        )
+    assert len(stats.failures) == 20
+    assert stats.failures_truncated is True
+    payload = stats.as_payload()
+    assert len(payload["failures"]) == 20
+    assert payload["failures_truncated"] is True

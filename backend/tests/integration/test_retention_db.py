@@ -474,6 +474,15 @@ async def test_event_retention_transaction_failure_rolls_back_floor_and_rows(
     try:
         stats = await EventRetentionService(session_factory).run(apply=True)
         assert stats.failed >= 1
+        assert stats.failures
+        assert stats.failed == len(stats.failures)
+        assert all(
+            item["resource_id"] == str(run_id)
+            and item["category"] == "unexpected_error"
+            and item["retryable"] is True
+            for item in stats.failures
+        )
+        assert stats.as_payload()["failures_truncated"] is False
         async with session_factory() as session:
             run = await session.get(ExecutionRun, run_id)
             events = (
@@ -514,6 +523,14 @@ async def test_tool_retention_transaction_failure_keeps_logs_and_marker(
     try:
         stats = await ToolLogRetentionService(session_factory).run(apply=True)
         assert stats.failed >= 1
+        assert stats.failures
+        assert stats.failed == len(stats.failures)
+        assert all(
+            item["resource_id"] == str(run_id)
+            and item["category"] == "unexpected_error"
+            and item["retryable"] is True
+            for item in stats.failures
+        )
         async with session_factory() as session:
             run = await session.get(ExecutionRun, run_id)
             calls = (

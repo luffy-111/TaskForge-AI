@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import json
 import sys
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -25,6 +26,7 @@ from typing import Any
 from app.agent.checkpoint import CheckpointManager
 from app.core.config import Settings, get_settings
 from app.core.database import Database
+from app.core.db_errors import is_transient_database_error
 from app.core.exceptions import InvalidStateError, NotFoundError
 from app.services.account_lifecycle import (
     AccountLifecyclePreview,
@@ -276,23 +278,42 @@ def _result_payload(result: AccountLifecycleResult) -> dict[str, Any]:
     return raw
 
 
+def _internal_error(exc: BaseException) -> dict[str, object]:
+    """Safe error projection for unexpected exceptions.
+
+    Transient database failures are reported as retryable without exposing
+    driver messages, SQL text, connection strings or credentials.
+    """
+    if is_transient_database_error(exc):
+        return {
+            "type": "database_unavailable",
+            "message": "database temporarily unavailable",
+            "retryable": True,
+        }
+    return {"type": "internal_error", "message": "operation failed", "retryable": False}
+
+
 def _error_payload(action: str, mode: str, error: Exception) -> dict[str, Any]:
     message = str(error)
     if isinstance(error, NotFoundError):
         error_type = "not_found"
+        retryable = False
     elif isinstance(error, InvalidStateError):
         error_type = "state_conflict"
         message = str(error)
+        retryable = False
     else:
-        error_type = "internal_error"
         # Never echo database/driver details: they can contain connection or
         # schema information that is not appropriate for operator output.
-        message = "operation failed"
+        projected = _internal_error(error)
+        error_type = str(projected["type"])
+        message = str(projected["message"])
+        retryable = bool(projected["retryable"])
     return {
         "command": action,
         "mode": mode,
         "ok": False,
-        "error": {"type": error_type, "message": message},
+        "error": {"type": error_type, "message": message, "retryable": retryable},
     }
 
 
@@ -334,22 +355,26 @@ async def _run_retention(
                         "command": "refresh_sessions_retention",
                         "mode": mode,
                         "ok": False,
-                        "error": {"type": "configuration_error", "message": str(exc)},
+                        "error": {
+                            "type": "configuration_error",
+                            "message": str(exc),
+                            "retryable": False,
+                        },
                     }
-                except Exception:
+                except Exception as exc:
                     await session.rollback()
                     return EXIT_INTERNAL, {
                         "command": "refresh_sessions_retention",
                         "mode": mode,
                         "ok": False,
-                        "error": {"type": "internal_error", "message": "operation failed"},
+                        "error": _internal_error(exc),
                     }
     except TimeoutError:
         return EXIT_INTERNAL, {
             "command": "refresh_sessions_retention",
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await database.dispose()
@@ -377,19 +402,19 @@ async def _run_retention_events(
                     "ok": stats.failed == 0,
                     "stats": stats.as_payload(),
                 }
-            except Exception:
+            except Exception as exc:
                 return EXIT_INTERNAL, {
                     "command": "retention_events",
                     "mode": mode,
                     "ok": False,
-                    "error": {"type": "internal_error", "message": "operation failed"},
+                    "error": _internal_error(exc),
                 }
     except TimeoutError:
         return EXIT_INTERNAL, {
             "command": "retention_events",
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await database.dispose()
@@ -417,19 +442,19 @@ async def _run_retention_tool_logs(
                     "ok": stats.failed == 0,
                     "stats": stats.as_payload(),
                 }
-            except Exception:
+            except Exception as exc:
                 return EXIT_INTERNAL, {
                     "command": "retention_tool_logs",
                     "mode": mode,
                     "ok": False,
-                    "error": {"type": "internal_error", "message": "operation failed"},
+                    "error": _internal_error(exc),
                 }
     except TimeoutError:
         return EXIT_INTERNAL, {
             "command": "retention_tool_logs",
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await database.dispose()
@@ -450,7 +475,11 @@ async def _run_retention_checkpoints(
                     "command": "retention_checkpoints",
                     "mode": mode,
                     "ok": False,
-                    "error": {"type": "configuration_error", "message": "checkpoint unavailable"},
+                    "error": {
+                        "type": "configuration_error",
+                        "message": "checkpoint unavailable",
+                        "retryable": True,
+                    },
                 }
             try:
                 service = CheckpointRetentionService(
@@ -469,19 +498,19 @@ async def _run_retention_checkpoints(
                     "ok": stats.failed == 0,
                     "stats": stats.as_payload(),
                 }
-            except Exception:
+            except Exception as exc:
                 return EXIT_INTERNAL, {
                     "command": "retention_checkpoints",
                     "mode": mode,
                     "ok": False,
-                    "error": {"type": "internal_error", "message": "operation failed"},
+                    "error": _internal_error(exc),
                 }
     except TimeoutError:
         return EXIT_INTERNAL, {
             "command": "retention_checkpoints",
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await checkpoints.close()
@@ -512,19 +541,19 @@ async def _run_jobs(args: argparse.Namespace, settings: Settings) -> tuple[int, 
                     "ok": stats.jobs_failed == 0,
                     "stats": stats.as_payload(),
                 }
-            except Exception:
+            except Exception as exc:
                 return EXIT_INTERNAL, {
                     "command": "account_jobs_run",
                     "mode": mode,
                     "ok": False,
-                    "error": {"type": "internal_error", "message": "operation failed"},
+                    "error": _internal_error(exc),
                 }
     except TimeoutError:
         return EXIT_INTERNAL, {
             "command": "account_jobs_run",
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await database.dispose()
@@ -555,25 +584,35 @@ async def _run_reconcile(
                     "ok": True,
                     "stats": stats.as_payload(),
                 }
-            except Exception:
+            except Exception as exc:
                 return EXIT_INTERNAL, {
                     "command": "reconcile_disabled_users",
                     "mode": mode,
                     "ok": False,
-                    "error": {"type": "internal_error", "message": "operation failed"},
+                    "error": _internal_error(exc),
                 }
     except TimeoutError:
         return EXIT_INTERNAL, {
             "command": "reconcile_disabled_users",
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await database.dispose()
 
 
 async def run_command(args: argparse.Namespace, settings: Settings) -> tuple[int, dict[str, Any]]:
+    """Execute one validated command and attach a uniform duration."""
+    started = time.monotonic()
+    exit_code, payload = await _dispatch_command(args, settings)
+    payload.setdefault("duration_ms", round((time.monotonic() - started) * 1000, 2))
+    return exit_code, payload
+
+
+async def _dispatch_command(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
     """Execute one validated command against the configured database."""
     namespace = getattr(args, "namespace", None)
     if namespace == "retention":
@@ -623,7 +662,7 @@ async def run_command(args: argparse.Namespace, settings: Settings) -> tuple[int
             "command": action,
             "mode": mode,
             "ok": False,
-            "error": {"type": "timeout", "message": "operation timed out"},
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
         }
     finally:
         await database.dispose()

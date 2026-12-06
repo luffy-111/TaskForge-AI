@@ -881,4 +881,50 @@ git log --oneline -5
     历史清理、已配置生产维护定时器、已完成 C-E 或生产部署验收。未读取真实
     `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen，未执行真实数据库
     Migration，未修改历史 Migration/依赖/`uv.lock`，未执行 Git Push，未进入 C-E。
+- Phase 03-C C-E 与阶段最终归档（2026-12-06，本次提交生效）：
+  - 最终阶段状态：Phase 03-A = **CLOSED**；Phase 03-B = **CLOSED**；
+    C-0 = **CLOSED**；C-A = **CLOSED**；C-B = **CLOSED**；C-C = **CLOSED**；
+    C-D = **CLOSED**；C-E = **CLOSED**；Phase 03-C = **CLOSED**（均以本次
+    正式归档提交成功为生效条件）。
+  - 项目状态：Project Development = **PAUSED**；Deployment = **DEFERRED**；
+    Deployment Readiness = **NOT_YET_VALIDATED**。核心前后端与本阶段工程治理
+    已完成，但未进行容器化及生产部署验收；暂停原因为负责人尚未购置优化线路
+    中转服务器，部署阶段等待独立授权。
+  - 基线 `main` / `a180b2be8d93565096046aa03de6a304480ba5f7`；提交主题
+    `治理（03-C-E）：统一维护机制并完成账号与数据治理阶段验收`；本轮未 Push、
+    未 amend。
+  - C-E 交付：统一 Maintenance CLI 执行规范（9 个写命令默认 Dry Run、显式
+    `--apply`、有界参数/锁等待/资源释放、固定保留期不可绕过）；统一
+    `duration_ms`、`error.type/message/retryable` 与既有退出码
+    （0/1/2/3/4，argparse 用法错误仍为 2 且无 JSON）；保留类失败摘要
+    `failures`（最多 20 条，含 resource_id/category/retryable/batch）与
+    `failures_truncated`，`failed > 0` 一律非零退出；reconcile 输出
+    `remaining`/`has_more`；新增 `docs/MAINTENANCE_RUNBOOK.md`。
+  - 跨模块联合验收新增 `backend/tests/integration/test_phase03c_cross_module.py`
+    A–E：账号完整生命周期、Session Family/密码修改、FakeProvider 真实 Runtime
+    执行后的软删除与 40905/40904、Events/Tool Logs 保留 + SSE
+    `history_expired` + REST 权威 + 官方 Checkpoint 删除、并发 Job/清理与失败
+    重试。使用真实隔离 PostgreSQL、真实 FastAPI/Service 与 FakeProvider，未用
+    纯 Mock 替代关键事务。
+  - 测试证据（最终代码树）：C-E 聚焦 **45 passed**（35.47s）、相关 API
+    **50 passed**、后端全量 `uv run --locked pytest -q` **1486 passed /
+    20 skipped / 3 warnings**（838.12s，exit 0；20 skipped 为 A2 真实 Redis
+    opt-in，未计为 passed）；Ruff check / Format **309 files**、mypy
+    **144 source files**、`uv lock --check --offline` **102 packages**、Alembic
+    head `0007_data_retention`、`git diff --check` 通过。前端未修改，Vitest
+    **36 files / 288 passed** 与 Playwright **39 passed** 为 C-D 历史证据，
+    不是 C-E 新执行结果。
+  - 独立复核 **PASS_WITH_NO_P0_P1**，P0/P1/P2 = 0；两项 P3 已修复：
+    Checkpoint `has_more` 补 `thread_id IS NOT NULL` 候选条件；
+    `retention refresh-sessions` 配置错误补 `retryable=false` 并统一文档语义。
+  - 保留风险：Job 无 `dead` 终态；永久失败 Job 可能持续阻止账号启用；删除锁
+    竞争尚未映射为 503；维护失败摘要最多 20 条；Phase 03-A 历史凭据事件尚未
+    关闭；真实业务数据库尚未升级至 0007；真实业务数据维护尚未执行；生产部署与
+    ARM64 兼容性尚未验收；其他已归档非阻断风险保留。P0/P1/P2 = 0 仅指本轮
+    C-E 范围，不代表项目不存在任何安全风险。
+  - 报告：`docs/PHASE_03_C_BATCH_E_REPORT.md`、`docs/PHASE_03_C_FINAL_REPORT.md`、
+    `docs/MAINTENANCE_RUNBOOK.md`。
+  - 未读取真实 `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen，未
+    执行真实数据库 Migration，未清理真实业务数据，未操作远程服务器，未执行
+    Git Push，未进入容器化或部署阶段。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。
