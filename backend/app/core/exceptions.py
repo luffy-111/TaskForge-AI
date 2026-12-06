@@ -96,6 +96,15 @@ class IdempotencyConflictError(AppError):
     message = "Idempotency key reused with a different request"
 
 
+class TaskDeletedError(AppError):
+    status_code = 409
+    code = 40905
+    message = "Task was deleted"
+
+    def __init__(self, message: str | None = None) -> None:
+        super().__init__(message or self.__class__.message)
+
+
 class ValidationAppError(AppError):
     status_code = 422
     code = 42201

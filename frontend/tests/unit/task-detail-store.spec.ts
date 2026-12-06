@@ -15,6 +15,7 @@ vi.mock('@/api/tasks', () => ({
   taskApi: {
     get: vi.fn(),
     cancel: vi.fn(),
+    delete: vi.fn(),
     list: vi.fn(),
     create: vi.fn(),
   },
@@ -147,6 +148,7 @@ beforeEach(() => {
   setActivePinia(createPinia())
   vi.mocked(taskApi.get).mockReset()
   vi.mocked(taskApi.cancel).mockReset()
+  vi.mocked(taskApi.delete).mockReset()
   vi.mocked(runApi.listForTask).mockReset()
   vi.mocked(runApi.get).mockReset()
   vi.mocked(runApi.listSteps).mockReset()
@@ -352,5 +354,51 @@ describe('task detail selection revision', () => {
 
     expect(store.selectedRunId).toBe('run-1')
     expect(store.run?.id).toBe('run-1')
+  })
+})
+
+describe('task detail delete', () => {
+  it('deletes only terminal tasks, clears state on success and keeps state on failure', async () => {
+    installHappyPath()
+    const store = useTaskDetailStore()
+    await store.openTask('task-1')
+    expect(store.canDelete).toBe(true)
+
+    vi.mocked(taskApi.delete).mockRejectedValueOnce(new Error('network down'))
+    const failed = await store.deleteTask()
+    expect(failed.ok).toBe(false)
+    expect(store.task?.id).toBe('task-1')
+
+    vi.mocked(taskApi.delete).mockResolvedValueOnce(undefined)
+    const ok = await store.deleteTask()
+    expect(ok.ok).toBe(true)
+    expect(taskApi.delete).toHaveBeenCalledWith('task-1')
+    expect(store.task).toBeNull()
+  })
+
+  it('does not clear a task opened while the delete response is in flight', async () => {
+    installHappyPath()
+    const store = useTaskDetailStore()
+    await store.openTask('task-1')
+
+    let releaseDelete!: () => void
+    vi.mocked(taskApi.delete).mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseDelete = resolve
+        }),
+    )
+    const deletion = store.deleteTask()
+    await Promise.resolve()
+
+    vi.mocked(taskApi.get).mockResolvedValue({ ...task, id: 'task-2' })
+    await store.openTask('task-2')
+    expect(store.task?.id).toBe('task-2')
+
+    releaseDelete()
+    const outcome = await deletion
+
+    expect(outcome.ok).toBe(true)
+    expect(store.task?.id).toBe('task-2')
   })
 })

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +66,16 @@ async def get_conversation(
     conversation = await service.get(conversation_id)
     body = ConversationDetail.model_validate(conversation).model_dump(mode="json")
     return JSONResponse(status_code=200, content=success(body))
+
+
+@router.delete("/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    await ConversationService(db, current_user.id).delete(conversation_id)
+    return Response(status_code=204)
 
 
 @router.get("/{conversation_id}/messages")

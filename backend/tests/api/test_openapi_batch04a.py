@@ -42,6 +42,7 @@ async def test_openapi_registers_new_apis_with_jwt_and_schemas(client: AsyncClie
         "token_usage",
         "started_at",
         "completed_at",
+        "tool_history_status",
     }
     assert "execution_owner" not in run_detail
     assert "lease_generation" not in run_detail
@@ -59,6 +60,9 @@ async def test_openapi_registers_new_apis_with_jwt_and_schemas(client: AsyncClie
     assert "/api/v1/tasks" in paths
     assert "/api/v1/tasks/{task_id}" in paths
     assert "/api/v1/conversations/{conversation_id}/messages" in paths
+    for path in ("/api/v1/tasks/{task_id}", "/api/v1/conversations/{conversation_id}"):
+        assert "delete" in paths[path]
+        assert paths[path]["delete"].get("security")
     assert "/api/v1/auth/login" in paths
 
 

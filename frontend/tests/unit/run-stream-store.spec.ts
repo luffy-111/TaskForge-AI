@@ -611,3 +611,18 @@ describe('run stream generation and run context', () => {
     await flushPromises()
   })
 })
+
+describe('run stream history expiration', () => {
+  it('stops reconnecting, clears the unreliable cache and falls back to REST', async () => {
+    const store = await start()
+    calls[0]?.options.onOpen()
+    const action = calls[0]?.options.onFrame(eventFrame(9, 'history_expired', { floor: 12 }))
+    expect(action).toBe('stop')
+    expect(store.status).toBe('history_expired')
+    expect(store.recentEvents).toHaveLength(0)
+    expect(store.lastEventId).toBe(0)
+    expect(store.errorMessage).toContain('历史执行事件已过期')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(taskMock.syncLive).toHaveBeenCalled()
+  })
+})

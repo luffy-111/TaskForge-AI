@@ -127,6 +127,7 @@ async def get_run(
         **RunListItem.model_validate(run).model_dump(),
         task_id=run.task_id,
         token_usage=RunTokenUsage.model_validate(usage) if usage is not None else None,
+        tool_history_status=_tool_history_status(run),
     )
     return JSONResponse(status_code=200, content=success(detail.model_dump(mode="json")))
 
@@ -245,7 +246,10 @@ async def stream_run_events(
     query = RunEventQueryService(session_factory)
     access = await query.get_access(run_id=run_id, user_id=principal.user_id)
     if cursor > access.last_event_sequence:
-        raise InvalidRequestError("Last-Event-ID is out of range")
+        # After event cleanup the floor is last_event_sequence + 1; that exact
+        # cursor is a valid "all history purged" position, not an invalid ID.
+        if not (access.event_history_floor > 0 and cursor == access.event_history_floor):
+            raise InvalidRequestError("Last-Event-ID is out of range")
 
     acquired = manager.acquire(principal.user_id)
     if acquired is AcquireResult.LIMIT:
@@ -277,6 +281,7 @@ async def stream_run_events(
                 shutdown=manager.shutdown_event,
                 deadline=deadline,
                 deadline_reason=deadline_reason,
+                history_floor=access.event_history_floor,
             ):
                 yield chunk
         finally:
@@ -304,6 +309,18 @@ async def stream_run_events(
         lease.release()
         raise
     return response
+
+
+def _tool_history_status(run: Any) -> str:
+    if run.tool_logs_cleared_at is None:
+        return "available"
+    if run.tool_logs_cleared_count > 0 and run.tool_logs_retained_count > 0:
+        return "partial"
+    if run.tool_logs_cleared_count > 0:
+        return "cleared"
+    if run.tool_logs_retained_count > 0:
+        return "retained"
+    return "available"
 
 
 def _step_out(step: ExecutionStep) -> ExecutionStepOut:

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { CircleAlert, ListTodo, Plus, RefreshCw, SearchX, XCircle } from 'lucide-vue-next'
+import { CircleAlert, ListTodo, Plus, RefreshCw, SearchX, Trash2, XCircle } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import PageHeader from '@/components/app/PageHeader.vue'
 import StatusBadge from '@/components/app/StatusBadge.vue'
 import TaskCreateDialog from '@/components/app/TaskCreateDialog.vue'
+import ConversationManageDialog from '@/components/app/ConversationManageDialog.vue'
 import EmptyState from '@/components/app/EmptyState.vue'
 import ErrorState from '@/components/app/ErrorState.vue'
 import AppPagination from '@/components/app/AppPagination.vue'
@@ -24,6 +25,11 @@ const cancelOpen = ref(false)
 const cancelTarget = ref<TaskListItem | null>(null)
 const cancelError = ref<string | null>(null)
 const cancelBusy = ref(false)
+const deleteOpen = ref(false)
+const deleteTarget = ref<TaskListItem | null>(null)
+const deleteError = ref<string | null>(null)
+const deleteBusy = ref(false)
+const conversationOpen = ref(false)
 const manualRefreshing = ref(false)
 
 const filters: { value: TaskFilter; label: string }[] = [
@@ -58,6 +64,34 @@ function setFilter(value: string): void {
 
 function canCancel(task: TaskListItem): boolean {
   return activeStatuses.includes(task.status)
+}
+
+function canDelete(task: TaskListItem): boolean {
+  return !activeStatuses.includes(task.status)
+}
+
+function askDelete(task: TaskListItem): void {
+  deleteTarget.value = task
+  deleteError.value = null
+  deleteOpen.value = true
+}
+
+async function confirmDelete(): Promise<void> {
+  const target = deleteTarget.value
+  if (!target) {
+    return
+  }
+  deleteBusy.value = true
+  deleteError.value = null
+  const result = await store.remove(target.id)
+  deleteBusy.value = false
+  if (result.ok) {
+    toast.success(result.message)
+    deleteOpen.value = false
+    deleteTarget.value = null
+  } else {
+    deleteError.value = result.message
+  }
 }
 
 function askCancel(task: TaskListItem): void {
@@ -97,6 +131,7 @@ function onCreated(): void {
       description="按状态筛选任务、创建新任务并取消仍在进行中的执行。点击任务或“查看详情”可查看运行记录与执行步骤。"
     >
       <template #actions>
+        <Button variant="outline" @click="conversationOpen = true">管理会话</Button>
         <Button variant="outline" :disabled="manualRefreshing || store.loading" @click="refresh">
           <RefreshCw
             :class="['h-4 w-4', manualRefreshing || store.loading ? 'animate-spin' : '']"
@@ -276,6 +311,17 @@ function onCreated(): void {
                           <XCircle class="h-3.5 w-3.5" aria-hidden="true" />
                           取消
                         </Button>
+                        <Button
+                          v-if="canDelete(task)"
+                          variant="ghost"
+                          size="sm"
+                          class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          :disabled="store.deletingId === task.id"
+                          @click="askDelete(task)"
+                        >
+                          <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
+                          删除
+                        </Button>
                       </div>
                     </td>
                   </tr>
@@ -318,6 +364,17 @@ function onCreated(): void {
                     <XCircle class="h-3.5 w-3.5" aria-hidden="true" />
                     取消任务
                   </Button>
+                  <Button
+                    v-if="canDelete(task)"
+                    data-mobile-action="delete"
+                    variant="ghost"
+                    class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    :disabled="store.deletingId === task.id"
+                    @click="askDelete(task)"
+                  >
+                    <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
+                    删除任务
+                  </Button>
                 </div>
               </li>
             </ul>
@@ -339,6 +396,7 @@ function onCreated(): void {
     </template>
 
     <TaskCreateDialog v-model:open="createOpen" @created="onCreated" />
+    <ConversationManageDialog v-model:open="conversationOpen" />
 
     <Dialog
       :open="cancelOpen"
@@ -364,6 +422,35 @@ function onCreated(): void {
           <Button variant="ghost" :disabled="cancelBusy" @click="cancelOpen = false">返回</Button>
           <Button variant="destructive" :loading="cancelBusy" @click="confirmCancel">
             确认取消
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+
+    <Dialog
+      :open="deleteOpen"
+      title="删除任务"
+      description="删除后任务将从列表与详情中隐藏；执行记录、工具结果与最终答案仍会保留在服务端。"
+      size="sm"
+      @update:open="deleteOpen = $event"
+    >
+      <div class="space-y-4">
+        <div class="rounded-lg bg-muted/60 px-3 py-2">
+          <p class="line-clamp-3 text-xs leading-relaxed" :title="deleteTarget?.objective">
+            {{ deleteTarget?.objective }}
+          </p>
+        </div>
+        <div
+          v-if="deleteError"
+          class="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          role="alert"
+        >
+          {{ deleteError }}
+        </div>
+        <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="ghost" :disabled="deleteBusy" @click="deleteOpen = false">返回</Button>
+          <Button variant="destructive" :loading="deleteBusy" @click="confirmDelete">
+            确认删除
           </Button>
         </div>
       </div>

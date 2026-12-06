@@ -537,3 +537,12 @@ class CheckpointManager:
     def _raw_saver(self) -> AsyncPostgresSaver:
         """Private administrative access. Never expose through app.state."""
         return AsyncPostgresSaver(self.pool)
+
+    async def delete_thread(self, thread_id: str) -> None:
+        """Delete one thread through the official LangGraph saver API.
+
+        Only the trusted maintenance CLI should call this after confirming the
+        Run is terminal and past retention. The execution-side fenced saver
+        deliberately has no delete capability.
+        """
+        await self._raw_saver().adelete_thread(thread_id)

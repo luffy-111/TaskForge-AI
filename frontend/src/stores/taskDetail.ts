@@ -92,6 +92,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
   const resultsError = ref<string | null>(null)
 
   const cancelling = ref(false)
+  const deleting = ref(false)
   const refreshing = ref(false)
   const syncing = ref(false)
   const realtimeMode = ref<RealtimeMode>('fallback')
@@ -133,6 +134,9 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
   const resultsHasMore = computed(() => toolResults.value.length < resultsTotal.value)
   const canCancel = computed(() =>
     Boolean(task.value && CANCELLABLE_TASK_STATUSES.has(task.value.status)),
+  )
+  const canDelete = computed(() =>
+    Boolean(task.value && TERMINAL_TASK_STATUSES.has(task.value.status)),
   )
   const isTerminal = computed(() =>
     Boolean(task.value && TERMINAL_TASK_STATUSES.has(task.value.status)),
@@ -177,6 +181,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     runsTruncated.value = false
     selectedRunId.value = null
     cancelling.value = false
+    deleting.value = false
     refreshing.value = false
     syncing.value = false
     realtimeMode.value = 'off'
@@ -709,6 +714,30 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     }
   }
 
+  async function deleteTask(): Promise<{ ok: boolean; message: string }> {
+    if (!task.value || !canDelete.value || deleting.value) {
+      return { ok: false, message: '当前任务不能删除。' }
+    }
+    const taskId = task.value.id
+    const gen = generation
+    deleting.value = true
+    try {
+      await taskApi.delete(taskId)
+      // A task switch during the in-flight delete must not clear the newly
+      // opened task's state; the deleted task is gone either way.
+      if (gen === generation && currentTaskId === taskId) {
+        clearAll()
+      }
+      return { ok: true, message: '任务已删除并从列表中移除。' }
+    } catch (cause) {
+      // A failed delete must not remove the authoritative task from the page.
+      if (gen === generation) {
+        deleting.value = false
+      }
+      return { ok: false, message: errorMessage(cause, '删除任务失败，请刷新后重试。') }
+    }
+  }
+
   async function cancelTask(): Promise<{ ok: boolean; message: string }> {
     if (!task.value) {
       return { ok: false, message: '任务尚未加载完成。' }
@@ -848,6 +877,8 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     callsHasMore,
     resultsHasMore,
     canCancel,
+    canDelete,
+    deleting,
     isTerminal,
     waitingApproval,
     openTask,
@@ -858,6 +889,7 @@ export const useTaskDetailStore = defineStore('taskDetail', () => {
     loadMoreCalls,
     loadMoreResults,
     cancelTask,
+    deleteTask,
     startPolling,
     setRealtimeMode,
     stopPolling,

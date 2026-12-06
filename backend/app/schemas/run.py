@@ -12,6 +12,7 @@ RunStatus = Literal["pending", "running", "waiting_approval", "completed", "fail
 StepStatus = Literal["pending", "running", "completed", "failed", "skipped"]
 ToolCallStatus = Literal["pending", "running", "completed", "failed", "timeout", "uncertain"]
 ToolOutcome = Literal["succeeded", "failed", "uncertain"]
+ToolHistoryStatus = Literal["available", "partial", "cleared", "retained"]
 RiskLevel = Literal["low", "medium", "high", "critical"]
 
 
@@ -38,6 +39,7 @@ class RunListItem(BaseModel):
 class RunDetail(RunListItem):
     task_id: uuid.UUID
     token_usage: RunTokenUsage | None
+    tool_history_status: ToolHistoryStatus = "available"
 
 
 class ExecutionStepOut(BaseModel):
@@ -93,6 +95,7 @@ __all__ = [
     "StepStatus",
     "ToolCallOut",
     "ToolCallStatus",
+    "ToolHistoryStatus",
     "ToolOutcome",
     "ToolResultOut",
 ]

@@ -8,6 +8,7 @@ import {
   FileQuestion,
   FolderOpen,
   RefreshCw,
+  Trash2,
   XCircle,
 } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
@@ -44,6 +45,8 @@ const TERMINAL_RUN_STATUSES = new Set<RunStatus>(['completed', 'failed', 'cancel
 
 const cancelOpen = ref(false)
 const cancelError = ref<string | null>(null)
+const deleteOpen = ref(false)
+const deleteError = ref<string | null>(null)
 const focusFailureRequest = ref(0)
 let disposed = false
 
@@ -223,6 +226,25 @@ async function confirmCancel(): Promise<void> {
   }
 }
 
+function askDelete(): void {
+  deleteError.value = null
+  deleteOpen.value = true
+}
+
+async function confirmDelete(): Promise<void> {
+  deleteError.value = null
+  const result = await store.deleteTask()
+  if (result.ok) {
+    stream.stop('unmount')
+    store.stopPolling()
+    toast.success(result.message)
+    deleteOpen.value = false
+    await router.replace({ name: 'tasks' })
+    return
+  }
+  deleteError.value = result.message
+}
+
 async function onRefresh(): Promise<void> {
   await store.refresh()
 }
@@ -291,6 +313,16 @@ watch(
             aria-hidden="true"
           />
           刷新
+        </Button>
+        <Button
+          v-if="store.canDelete"
+          variant="outline"
+          class="text-destructive hover:bg-destructive/10 hover:text-destructive"
+          :disabled="store.deleting"
+          @click="askDelete"
+        >
+          <Trash2 class="h-4 w-4" aria-hidden="true" />
+          删除任务
         </Button>
         <Button
           v-if="store.canCancel"
@@ -562,6 +594,7 @@ watch(
             :results-error="store.resultsError"
             :has-more-calls="store.callsHasMore"
             :has-more-results="store.resultsHasMore"
+            :history-status="store.run?.tool_history_status ?? 'available'"
             @retry="onRefresh"
             @load-more-calls="store.loadMoreCalls"
             @load-more-results="store.loadMoreResults"
@@ -602,6 +635,33 @@ watch(
           >
           <Button variant="destructive" :loading="store.cancelling" @click="confirmCancel">
             确认取消
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+
+    <Dialog
+      :open="deleteOpen"
+      title="删除任务"
+      description="删除后任务从列表与详情中隐藏；执行记录、工具结果与最终答案仍保留在服务端。"
+      size="sm"
+      @update:open="deleteOpen = $event"
+    >
+      <div class="space-y-4">
+        <p class="line-clamp-3 text-xs leading-relaxed">{{ store.task?.objective }}</p>
+        <div
+          v-if="deleteError"
+          class="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+          role="alert"
+        >
+          {{ deleteError }}
+        </div>
+        <div class="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+          <Button variant="ghost" :disabled="store.deleting" @click="deleteOpen = false">
+            返回
+          </Button>
+          <Button variant="destructive" :loading="store.deleting" @click="confirmDelete">
+            确认删除
           </Button>
         </div>
       </div>

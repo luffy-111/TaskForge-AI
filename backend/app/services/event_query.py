@@ -45,6 +45,7 @@ class StreamAccess:
     token_version: int
     user_status: str
     locked_until: datetime | None
+    event_history_floor: int = 0
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,7 @@ class RunEventQueryService:
                     ExecutionRun.task_id.label("task_id"),
                     ExecutionRun.status.label("run_status"),
                     ExecutionRun.last_event_sequence.label("last_event_sequence"),
+                    ExecutionRun.event_history_floor.label("event_history_floor"),
                     User.token_version.label("token_version"),
                     User.status.label("user_status"),
                     User.locked_until.label("locked_until"),
@@ -131,6 +133,7 @@ class RunEventQueryService:
             task_id=cast(uuid.UUID, row.task_id),
             status=cast(str, row.run_status),
             last_event_sequence=int(row.last_event_sequence),
+            event_history_floor=int(row.event_history_floor),
             token_version=int(row.token_version),
             user_status=cast(str, row.user_status),
             locked_until=cast(datetime | None, row.locked_until),

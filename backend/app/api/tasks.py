@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,6 +63,16 @@ async def get_task(
     task = await service.get(task_id)
     body = TaskDetail.model_validate(task).model_dump(mode="json")
     return JSONResponse(status_code=200, content=success(body))
+
+
+@router.delete("/{task_id}", status_code=204)
+async def delete_task(
+    task_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    await TaskService(db, current_user.id).delete(task_id)
+    return Response(status_code=204)
 
 
 @router.post("/{task_id}/cancel")

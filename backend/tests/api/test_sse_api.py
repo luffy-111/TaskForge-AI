@@ -501,3 +501,48 @@ async def test_global_slot_is_released_after_terminal_stream(
             for _ in range(per_user):
                 manager.release(holder)
         assert manager.active_connections == 0
+
+
+async def test_history_expired_is_explicit_finite_and_releases_quota(
+    client: AsyncClient, session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    from sqlalchemy import delete
+
+    from app.models.task_event import TaskEvent
+
+    headers, _ = await _auth(client)
+    task_id = await _create_task(client, headers)
+    run_id = await _run_id(session_factory, task_id)
+    sequences = await _seed_events(
+        session_factory,
+        run_id=run_id,
+        events=[("run_completed", {"final_answer_preview": "ok", "token_usage": None})],
+    )
+    floor = max(sequences) + 1
+    async with session_factory() as session:
+        run = (
+            await session.execute(select(ExecutionRun).where(ExecutionRun.id == run_id))
+        ).scalar_one()
+        run.event_history_floor = floor
+        await session.execute(delete(TaskEvent).where(TaskEvent.run_id == run_id))
+        await session.commit()
+
+    app = _app(client)
+    assert app is not None
+    manager = app.state.sse
+    baseline = manager.active_connections
+    for last_event_id in (None, str(floor - 1), str(floor)):
+        headers2 = dict(headers)
+        if last_event_id is not None:
+            headers2["Last-Event-ID"] = last_event_id
+        response = await client.get(f"/api/v1/runs/{run_id}/stream", headers=headers2)
+        assert response.status_code == 200
+        frames = parse_frames(response.text)
+        assert any(frame.event == "history_expired" for frame in frames)
+        expired = next(frame for frame in frames if frame.event == "history_expired")
+        assert expired.sequence is None
+        assert expired.data == {"floor": floor}
+        assert not any(
+            frame.event in {"task_completed", "task_failed", "task_cancelled"} for frame in frames
+        )
+    assert manager.active_connections == baseline

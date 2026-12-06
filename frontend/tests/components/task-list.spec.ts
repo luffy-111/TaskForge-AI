@@ -7,6 +7,7 @@ vi.mock('@/api/tasks', () => ({
   taskApi: {
     list: vi.fn(),
     cancel: vi.fn(),
+    delete: vi.fn(),
     create: vi.fn(),
     get: vi.fn(),
   },
@@ -212,5 +213,32 @@ describe('TaskList view', () => {
     expect(document.body.textContent).toContain('Idempotency-Key')
     expect(document.body.textContent).toContain('网络重试不会重复创建任务')
     wrapper.unmount()
+  })
+})
+
+describe('TaskList delete lifecycle', () => {
+  it('offers delete only for terminal tasks and never fake-removes on failure', async () => {
+    vi.mocked(taskApi.delete).mockRejectedValue(new Error('network down'))
+    const { wrapper, store } = await mountTaskList()
+    expect(wrapper.findAll('[data-mobile-action="delete"]')).toHaveLength(1)
+    expect(wrapper.get('[data-mobile-action="delete"]').text()).toContain('删除任务')
+
+    const result = await store.remove('22222222-2222-4222-8222-222222222222')
+    expect(result.ok).toBe(false)
+    expect(taskApi.delete).toHaveBeenCalledWith('22222222-2222-4222-8222-222222222222')
+    expect(store.items).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('refreshes the authoritative list after a successful delete', async () => {
+    vi.mocked(taskApi.delete).mockResolvedValue(undefined)
+    vi.mocked(taskApi.list)
+      .mockResolvedValueOnce(page(tasks))
+      .mockResolvedValueOnce(page([tasks[0]!]))
+    const { store } = await mountTaskList()
+    const result = await store.remove('22222222-2222-4222-8222-222222222222')
+    expect(result.ok).toBe(true)
+    expect(store.items).toHaveLength(1)
+    expect(store.deletingId).toBeNull()
   })
 })

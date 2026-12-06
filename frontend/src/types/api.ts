@@ -158,9 +158,12 @@ export interface RunListItem {
   completed_at: string | null
 }
 
+export type ToolHistoryStatus = 'available' | 'partial' | 'cleared' | 'retained'
+
 export interface RunDetail extends RunListItem {
   task_id: string
   token_usage: RunTokenUsage | null
+  tool_history_status?: ToolHistoryStatus
 }
 
 export interface ExecutionStep {

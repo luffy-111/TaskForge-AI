@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
+from app.agent.checkpoint import CheckpointManager
 from app.core.config import Settings, get_settings
 from app.core.database import Database
 from app.core.exceptions import InvalidStateError, NotFoundError
@@ -40,6 +41,14 @@ from app.services.refresh_session_retention import (
     MIN_RETENTION_DAYS,
     RefreshSessionRetentionService,
     RetentionConfigurationError,
+)
+from app.services.retention import (
+    CHECKPOINT_RETENTION_DAYS,
+    EVENT_RETENTION_DAYS,
+    TOOL_LOG_RETENTION_DAYS,
+    CheckpointRetentionService,
+    EventRetentionService,
+    ToolLogRetentionService,
 )
 
 CLI_TIMEOUT_SECONDS = 30.0
@@ -189,6 +198,42 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_BATCHES,
         help="Maximum number of short transactions (1-100).",
     )
+
+    for name, description, default_batch in (
+        (
+            "events",
+            "Delete terminal Run events after 90 days and advance the SSE floor.",
+            100,
+        ),
+        (
+            "tool-logs",
+            "Delete terminal Run tool logs after 90 days, preserving approval references.",
+            100,
+        ),
+        (
+            "checkpoints",
+            "Delete terminal Run checkpoints after 30 days through the official saver API.",
+            50,
+        ),
+    ):
+        action = retention_actions.add_parser(name, help=description)
+        action.add_argument(
+            "--apply",
+            action="store_true",
+            help="Delete eligible rows. Without this flag the command is a Dry Run.",
+        )
+        action.add_argument(
+            "--batch-size",
+            type=lambda value: _bounded_int(value, minimum=1, maximum=1_000, label="batch size"),
+            default=default_batch,
+            help="Maximum objects processed per batch (1-1000).",
+        )
+        action.add_argument(
+            "--max-batches",
+            type=lambda value: _bounded_int(value, minimum=1, maximum=100, label="max batches"),
+            default=10,
+            help="Maximum number of batches (1-100).",
+        )
     return parser
 
 
@@ -310,6 +355,139 @@ async def _run_retention(
         await database.dispose()
 
 
+async def _run_retention_events(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_JOBS_TIMEOUT_SECONDS):
+            service = EventRetentionService(
+                database.session_factory, retention_days=EVENT_RETENTION_DAYS
+            )
+            try:
+                stats = await service.run(
+                    apply=args.apply,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                )
+                return (EXIT_PARTIAL if stats.failed else EXIT_OK), {
+                    "command": "retention_events",
+                    "mode": mode,
+                    "ok": stats.failed == 0,
+                    "stats": stats.as_payload(),
+                }
+            except Exception:
+                return EXIT_INTERNAL, {
+                    "command": "retention_events",
+                    "mode": mode,
+                    "ok": False,
+                    "error": {"type": "internal_error", "message": "operation failed"},
+                }
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "retention_events",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await database.dispose()
+
+
+async def _run_retention_tool_logs(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_JOBS_TIMEOUT_SECONDS):
+            service = ToolLogRetentionService(
+                database.session_factory, retention_days=TOOL_LOG_RETENTION_DAYS
+            )
+            try:
+                stats = await service.run(
+                    apply=args.apply,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                )
+                return (EXIT_PARTIAL if stats.failed else EXIT_OK), {
+                    "command": "retention_tool_logs",
+                    "mode": mode,
+                    "ok": stats.failed == 0,
+                    "stats": stats.as_payload(),
+                }
+            except Exception:
+                return EXIT_INTERNAL, {
+                    "command": "retention_tool_logs",
+                    "mode": mode,
+                    "ok": False,
+                    "error": {"type": "internal_error", "message": "operation failed"},
+                }
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "retention_tool_logs",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await database.dispose()
+
+
+async def _run_retention_checkpoints(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    checkpoints = CheckpointManager(settings)
+    try:
+        async with asyncio.timeout(CLI_JOBS_TIMEOUT_SECONDS):
+            try:
+                await checkpoints.start()
+            except Exception:
+                return EXIT_INTERNAL, {
+                    "command": "retention_checkpoints",
+                    "mode": mode,
+                    "ok": False,
+                    "error": {"type": "configuration_error", "message": "checkpoint unavailable"},
+                }
+            try:
+                service = CheckpointRetentionService(
+                    database.session_factory,
+                    checkpoints,
+                    retention_days=CHECKPOINT_RETENTION_DAYS,
+                )
+                stats = await service.run(
+                    apply=args.apply,
+                    batch_size=args.batch_size,
+                    max_batches=args.max_batches,
+                )
+                return (EXIT_PARTIAL if stats.failed else EXIT_OK), {
+                    "command": "retention_checkpoints",
+                    "mode": mode,
+                    "ok": stats.failed == 0,
+                    "stats": stats.as_payload(),
+                }
+            except Exception:
+                return EXIT_INTERNAL, {
+                    "command": "retention_checkpoints",
+                    "mode": mode,
+                    "ok": False,
+                    "error": {"type": "internal_error", "message": "operation failed"},
+                }
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "retention_checkpoints",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await checkpoints.close()
+        await database.dispose()
+
+
 async def _run_jobs(args: argparse.Namespace, settings: Settings) -> tuple[int, dict[str, Any]]:
     mode = "apply" if args.apply else "dry_run"
     database = Database(settings)
@@ -399,6 +577,12 @@ async def run_command(args: argparse.Namespace, settings: Settings) -> tuple[int
     """Execute one validated command against the configured database."""
     namespace = getattr(args, "namespace", None)
     if namespace == "retention":
+        if args.command == "events":
+            return await _run_retention_events(args, settings)
+        if args.command == "tool-logs":
+            return await _run_retention_tool_logs(args, settings)
+        if args.command == "checkpoints":
+            return await _run_retention_checkpoints(args, settings)
         return await _run_retention(args, settings)
     if namespace == "jobs":
         return await _run_jobs(args, settings)

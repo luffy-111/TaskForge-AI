@@ -22,6 +22,7 @@ export type RealtimeStatus =
   | 'ended'
   | 'auth_expired'
   | 'projection_error'
+  | 'history_expired'
 
 export interface RecentRealtimeEvent {
   id: number
@@ -206,6 +207,7 @@ export const useRunStreamStore = defineStore('runStream', () => {
       case 'unavailable':
       case 'projection_error':
       case 'auth_expired':
+      case 'history_expired':
         return 'fallback'
       case 'ended':
       case 'idle':
@@ -300,6 +302,34 @@ export const useRunStreamStore = defineStore('runStream', () => {
 
     if (name === 'error') {
       return handleStreamError(data)
+    }
+
+    if (name === 'history_expired') {
+      const floor = data.floor
+      if (typeof floor !== 'number' || !Number.isSafeInteger(floor) || floor < 0) {
+        errorMessage.value = '历史过期边界无效，已切换为权威数据。'
+        active = false
+        setStatus('unavailable')
+        scheduleSync(true)
+        return 'stop'
+      }
+      // Persisted events before floor are gone. The cache is unreliable; stop
+      // automatic reconnects and let REST Task/Run data become authoritative.
+      recentEvents.value = []
+      lastEventName.value = null
+      lastEventAt.value = null
+      pendingApprovalId.value = null
+      terminalSeen.value = false
+      if (runId.value) {
+        rememberCursor(runId.value, 0)
+      }
+      lastEventId.value = 0
+      active = false
+      errorMessage.value =
+        '历史执行事件已过期，已切换为权威 REST 数据；任务状态与最终答案不受影响。'
+      setStatus('history_expired')
+      scheduleSync(true)
+      return 'stop'
     }
 
     if (!KNOWN_EVENTS.has(name)) {

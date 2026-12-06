@@ -48,6 +48,42 @@ class ConversationRepository:
         )
         return int(result.scalar_one())
 
+    async def get_by_id_any(self, conversation_id: uuid.UUID) -> Conversation | None:
+        """Owned lookup including soft-deleted rows (idempotent DELETE)."""
+        result = await self.session.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == self.user_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_id_for_share(self, conversation_id: uuid.UUID) -> Conversation | None:
+        """Lock an active conversation against concurrent soft deletion."""
+        result = await self.session.execute(
+            select(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == self.user_id,
+                Conversation.deleted_at.is_(None),
+            )
+            .with_for_update(read=True)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_id_for_update(self, conversation_id: uuid.UUID) -> Conversation | None:
+        """Lock an active conversation for soft deletion."""
+        result = await self.session.execute(
+            select(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == self.user_id,
+                Conversation.deleted_at.is_(None),
+            )
+            .with_for_update()
+        )
+        return result.scalar_one_or_none()
+
     async def list_page(self, *, page: int, page_size: int) -> tuple[list[Conversation], int]:
         conditions = (
             Conversation.user_id == self.user_id,

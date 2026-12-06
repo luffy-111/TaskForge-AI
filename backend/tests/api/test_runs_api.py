@@ -139,6 +139,7 @@ async def test_run_list_and_detail_are_user_scoped(
         "token_usage",
         "started_at",
         "completed_at",
+        "tool_history_status",
     }
 
     assert (await client.get(f"{TASKS}/{task_id}/runs", headers=attacker)).status_code == 404

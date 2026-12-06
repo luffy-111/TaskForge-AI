@@ -63,6 +63,47 @@ class TaskRepository:
         )
         return result.scalar_one_or_none()
 
+    async def get_by_id_for_update(self, task_id: uuid.UUID) -> Task | None:
+        if self.user_id is None:
+            raise RuntimeError("get_by_id_for_update requires a scoped user_id")
+        result = await self.session.execute(
+            select(Task)
+            .where(
+                Task.id == task_id,
+                Task.user_id == self.user_id,
+                Task.deleted_at.is_(None),
+            )
+            .with_for_update()
+        )
+        return result.scalar_one_or_none()
+
+    async def get_by_id_any(self, task_id: uuid.UUID) -> Task | None:
+        """Owned lookup including soft-deleted rows (for idempotent DELETE/40905)."""
+        if self.user_id is None:
+            raise RuntimeError("get_by_id_any requires a scoped user_id")
+        result = await self.session.execute(
+            select(Task).where(Task.id == task_id, Task.user_id == self.user_id)
+        )
+        return result.scalar_one_or_none()
+
+    async def count_active_in_conversation(
+        self, user_id: uuid.UUID, conversation_id: uuid.UUID
+    ) -> int:
+        return int(
+            (
+                await self.session.execute(
+                    select(func.count())
+                    .select_from(Task)
+                    .where(
+                        Task.user_id == user_id,
+                        Task.conversation_id == conversation_id,
+                        Task.deleted_at.is_(None),
+                        Task.status.in_(CANCELLABLE_STATUSES),
+                    )
+                )
+            ).scalar_one()
+        )
+
     async def create_idempotent(
         self,
         *,

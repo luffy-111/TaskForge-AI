@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +21,7 @@ from app.core.exceptions import (
     InvalidTokenError,
     NotFoundError,
     TaskConcurrencyLimitError,
+    TaskDeletedError,
     UserPendingLimitError,
     ValidationAppError,
 )
@@ -102,12 +104,15 @@ class TaskService:
         self.messages = MessageService(session, user_id)
         self.last_cancelled_run_id: uuid.UUID | None = None
 
-    async def create(self, payload: TaskCreate, idempotency_key: str | None) -> tuple[Task, bool]:
-        if payload.conversation_id is not None:
-            conversation = await self.conversations.get_by_id(payload.conversation_id)
-            if conversation is None:
-                raise NotFoundError("Conversation not found")
+    @staticmethod
+    def _replay_existing(existing: Task, fingerprint: str) -> tuple[Task, bool]:
+        if existing.idempotency_fingerprint != fingerprint:
+            raise IdempotencyConflictError()
+        if existing.deleted_at is not None:
+            raise TaskDeletedError()
+        return existing, False
 
+    async def create(self, payload: TaskCreate, idempotency_key: str | None) -> tuple[Task, bool]:
         config: dict[str, object] = dict(payload.config or {})
         if payload.attachment_ids:
             # 附件实体表在后续批次落地；此处仅保留请求中的引用，避免信息丢失。
@@ -127,9 +132,12 @@ class TaskService:
         if idempotency_key:
             existing = await self.tasks.get_by_idempotency_key(self.user_id, idempotency_key)
             if existing is not None:
-                if existing.idempotency_fingerprint != fingerprint:
-                    raise IdempotencyConflictError()
-                return existing, False
+                return self._replay_existing(existing, fingerprint)
+
+        if payload.conversation_id is not None:
+            conversation = await self.conversations.get_by_id(payload.conversation_id)
+            if conversation is None:
+                raise NotFoundError("Conversation not found")
 
         # 全局准入锁串行化“容量检查 + 写入”；不同用户持有不同 User 行锁
         # 并不能保护同一全局容量。锁只覆盖本短事务，不调用 Redis/Qwen。
@@ -168,13 +176,19 @@ class TaskService:
         # 业务预算，且 lock_timeout 恢复到普通数据库默认值而不是 0。
         await admission_budget.apply(self.session)
 
+        # Serialize against Conversation soft deletion (User -> Conversation ->
+        # Task). The earlier read is only a fast 404; this locked re-read is the
+        # authoritative deleted_at check.
+        if payload.conversation_id is not None:
+            conversation = await self.conversations.get_by_id_for_share(payload.conversation_id)
+            if conversation is None:
+                raise NotFoundError("Conversation not found")
+
         # 等待全局准入锁期间，相同幂等键可能已被其他事务创建并提交。
         if idempotency_key:
             existing = await self.tasks.get_by_idempotency_key(self.user_id, idempotency_key)
             if existing is not None:
-                if existing.idempotency_fingerprint != fingerprint:
-                    raise IdempotencyConflictError()
-                return existing, False
+                return self._replay_existing(existing, fingerprint)
 
         await admission_budget.apply(self.session)
         if await self.tasks.count_executing(self.user_id) >= self.max_executing_tasks:
@@ -195,10 +209,7 @@ class TaskService:
                 idempotency_fingerprint=fingerprint,
             )
             if not created:
-                if task.idempotency_fingerprint != fingerprint:
-                    raise IdempotencyConflictError()
-                # 历史/既有任务不在此处补建 Run，避免隐式触发执行。
-                return task, False
+                return self._replay_existing(task, fingerprint)
         else:
             task = await self.tasks.create(
                 user_id=self.user_id,
@@ -238,6 +249,25 @@ class TaskService:
         if task is None:
             raise NotFoundError("Task not found")
         return task
+
+    async def delete(self, task_id: uuid.UUID) -> None:
+        """Soft-delete a terminal owned Task; never cancels or rewrites evidence."""
+        terminal = {"completed", "failed", "cancelled"}
+        task = await self.tasks.get_by_id_for_update(task_id)
+        if task is None:
+            existing = await self.tasks.get_by_id_any(task_id)
+            if existing is not None and existing.deleted_at is not None:
+                return  # idempotent repeat
+            raise NotFoundError("Task not found")
+        if task.status not in terminal:
+            raise InvalidStateError("Active task cannot be deleted")
+        now = datetime.now(UTC)
+        task.deleted_at = now
+        task.updated_at = now
+        # The committed terminal state, runs, events, tool evidence and
+        # checkpoints remain untouched.
+        task.version += 1
+        await self.session.flush()
 
     async def cancel(self, task_id: uuid.UUID, *, cancel_reason: str = "user_cancelled") -> Task:
         cancelled = await self.tasks.cancel_if_cancellable(task_id)

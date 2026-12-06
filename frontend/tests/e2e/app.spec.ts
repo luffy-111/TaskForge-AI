@@ -683,3 +683,67 @@ test('password change UI works in dark and mobile layouts and returns to login',
   await expect(page.getByText('密码已修改，所有设备已退出，请使用新密码重新登录。')).toBeVisible()
   await loginUi(page, email, newPassword)
 })
+
+test('deletes a terminal task through the UI and hides it from the list', async ({
+  page,
+  request,
+}) => {
+  const email = uniqueEmail('task-delete')
+  await registerUser(request, email)
+  const token = await apiLogin(request, email)
+  const objective = `E2E 删除任务 ${Date.now()}`
+  const task = await createTask(request, token, objective)
+  await cancelTask(request, token, task.id)
+
+  await loginUi(page, email)
+  await waitForToastsToClear(page)
+  await page.getByRole('link', { name: /任务管理/ }).click()
+  const row = page.locator('tr', { hasText: objective })
+  await expect(row).toBeVisible()
+  await row.getByRole('button', { name: '删除' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.getByRole('button', { name: '确认删除' }).click()
+  await expect(page.getByText('任务已从列表中移除。')).toBeVisible()
+  await expect(row).toHaveCount(0)
+
+  const detail = await request.get(`${API}/tasks/${task.id}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(detail.status()).toBe(404)
+})
+
+test('deletes a conversation through the UI without deleting its historical tasks', async ({
+  page,
+  request,
+}) => {
+  const email = uniqueEmail('conversation-delete')
+  await registerUser(request, email)
+  const token = await apiLogin(request, email)
+  const title = `E2E 会话 ${Date.now()}`
+  const created = await request.post(`${API}/conversations`, {
+    headers: { Authorization: `Bearer ${token}` },
+    data: { title },
+  })
+  expect(created.status()).toBe(201)
+  const conversationId = (await created.json()).data.id as string
+  const task = await createTask(request, token, `E2E 会话任务 ${Date.now()}`)
+  // Move the task to a terminal state so the Conversation is deletable.
+  await cancelTask(request, token, task.id)
+
+  await loginUi(page, email)
+  await waitForToastsToClear(page)
+  await page.getByRole('link', { name: /任务管理/ }).click()
+  await page.getByRole('button', { name: '管理会话' }).click()
+  const dialog = page.getByRole('dialog').filter({ hasText: '管理会话' })
+  await expect(dialog.getByText(title)).toBeVisible()
+  await dialog.getByRole('button', { name: '删除' }).click()
+  await expect(page.getByRole('dialog').filter({ hasText: '删除会话' })).toBeVisible()
+  await page.getByRole('button', { name: '确认删除' }).click()
+  await expect(page.getByText(/会话已删除/)).toBeVisible()
+  await expect(dialog.getByText(title)).toHaveCount(0)
+
+  const detail = await request.get(`${API}/conversations/${conversationId}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(detail.status()).toBe(404)
+})

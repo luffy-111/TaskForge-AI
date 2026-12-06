@@ -822,4 +822,63 @@ git log --oneline -5
   - 未读取真实 `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen；未禁用/
     启用/取消真实账号或任务；未执行真实业务数据库 Migration；未删除任务/工具/审批
     证据；未修改历史 Migration、依赖或 `uv.lock`；未实施 C-D/C-E；未 Push。
+- Phase 03-C C-D 最终归档（2026-12-06，本次提交生效）：
+  - 阶段状态：Phase 03-C = **IN_PROGRESS**；C-0 = **CLOSED**；C-A = **CLOSED**；
+    C-B = **CLOSED**；C-C = **CLOSED**；C-D = **CLOSED**（以本次正式归档提交成功为
+    生效条件）；C-E = **READY_TO_START**。提交前 C-D 为 ARCHIVE_READY。
+  - 基线 `main` / `8cac488d0231445bdb2e76f57157f4da4e06fbdc`；提交主题
+    `治理（03-C-D）：实现资源软删除与历史执行数据保留机制`；本轮未 Push、未 amend。
+  - Conversation / Task 软删除：`DELETE /api/v1/conversations/{id}` 与
+    `DELETE /api/v1/tasks/{id}` 均返回 **204 无正文**；仅本人可见，跨用户/不存在
+    统一 404；重复删除幂等 204；会话存在活动 Task → 409/40902；Task 仅终态可删，
+    活动 → 409/40902；不隐式取消 Runtime，不改变已提交终态，不删除 Task/Run/
+    Event/Tool/Approval/Checkpoint；会话删除后释放配额、隐藏列表/详情/消息并禁止
+    新建 Task，历史 Task 仍可独立访问；Task 删除后列表/详情/Run/Step/Tool/
+    Approval/SSE 及直接子资源访问全部隐藏。软删除不代表物理删除。
+  - 幂等：保留 `(user_id, idempotency_key)`；同 Key 同 fingerprint 且原 Task 已删除
+    → 409/40905 `TASK_DELETED`；不同 fingerprint → 40904；不创建第二组 Task/Run/
+    USER Message；无 Tombstone 表、无键释放。
+  - 保留策略：Task Events 与 Tool Logs 终态后 **90 天**、Checkpoint **30 天**；
+    仅终态 Task/Run、`completed_at <= cutoff` 且租约释放；每 Run 短事务
+    `FOR UPDATE SKIP LOCKED`。Events 先写 `event_history_floor =
+    last_event_sequence + 1` 再删除同 Run 事件，保留核心记录/最终答案/序列分配器；
+    Tool Logs 保留被 Approval 引用的 ToolCall 及其 ToolResult，不删除 Approval/
+    不修改 FK，写 `tool_logs_cleared_at/count/retained_count`，Run 详情返回
+    `tool_history_status`（available/partial/cleared/retained）；Checkpoint 仅通过
+    官方 `AsyncPostgresSaver.adelete_thread` 删除，成功后才写
+    `checkpoint_deleted_at`，失败可幂等重试，执行侧 fence 保留。零工具调用 Run
+    不进入 Tool Logs 清理队列（避免队首饥饿）。
+  - SSE：`execution_runs.event_history_floor` 清理后生效；无游标/低于 floor/等于
+    floor 均有限关闭并返回 `history_expired`（无 `id`、不伪造终态事件），前端停止
+    重连并回退 REST 权威状态；正常 Run（floor=0）语义不变。
+  - 维护 CLI：`maintenance retention events|tool-logs|checkpoints`，默认 Dry Run，
+    显式 `--apply`，批大小/批数有界，固定保留期，结构化统计，不输出凭据或内容；
+    不配置生产定时器（调度属 C-E）。
+  - 前端：Task 列表/详情与会话管理均二次确认；成功刷新权威数据，失败保留本地
+    资源并显示后端错误；单飞与迟到响应防护；`40905` 中文映射；Tool 面板按
+    `tool_history_status` 如实展示“从未调用/部分清理/全部清理/因审批保留”；
+    `history_expired` 停止重连并 REST 同步。
+  - Migration：`0007_data_retention`（`0006_account_job_claim` 之后）新增
+    `event_history_floor`、`checkpoint_deleted_at`、`tool_logs_cleared_at`、
+    `tool_logs_cleared_count`、`tool_logs_retained_count`、两个 CHECK 与终态
+    `completed_at` 部分索引；升级/降级/`alembic check` 仅在隔离 pgserver 验证，
+    真实业务数据库未升级至 0007。
+  - 测试证据：定向 C-D **49 passed**（48.47s）；后端全量
+    `uv run --locked pytest -q` **1474 passed / 20 skipped / 3 warnings**
+    （766.84s，exit 0；20 项 skipped 为 A2 真实 Redis opt-in，未计为 passed）；
+    Ruff check / Format **308 files**、mypy **144 source files**、`uv lock --check`
+    **102 packages**、Alembic head `0007_data_retention`、`git diff --check` 通过；
+    前端 Vitest **36 files / 288 passed**、Playwright **39 passed**、
+    type-check / lint / format:check / build 通过。真实 FastAPI + PostgreSQL 联合
+    验收与 Mock UI 测试分开记录，不扩大证据覆盖范围。
+  - 独立复核 **PASS_WITH_NO_P0_P1**；P0/P1 = 0。P2-01（Tool Logs 零工具 Run 队首
+    饥饿）已修复并新增回归；P3-03 部分修复（配额释放与 Message 不重复断言、
+    `history_expired_frame` 导出），剩余边界保留；P3-04（前端删除迟到响应）已修复；
+    P3-01（删除锁竞争未映射 503/50301）与 P3-02（保留服务静默吞异常，仅聚合
+    `failed` 可见）作为残留风险保留。报告：
+    `docs/PHASE_03_C_BATCH_D_REPORT.md`。
+  - 边界：本轮归档不代表真实业务数据库已升级、已删除真实用户资源、已执行真实
+    历史清理、已配置生产维护定时器、已完成 C-E 或生产部署验收。未读取真实
+    `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen，未执行真实数据库
+    Migration，未修改历史 Migration/依赖/`uv.lock`，未执行 Git Push，未进入 C-E。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

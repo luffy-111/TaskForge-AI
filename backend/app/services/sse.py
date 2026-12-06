@@ -200,6 +200,17 @@ def stream_error_frame(error_type: str, message: str) -> str:
     return f"event: {PublicEventType.ERROR.value}\ndata: {payload}\n\n"
 
 
+def history_expired_frame(floor: int) -> str:
+    """Explicit finite signal that persisted events before ``floor`` are gone.
+
+    No event id is emitted and no terminal business event is fabricated; the
+    client must re-read authoritative Task/Run state over REST and stop
+    automatic reconnects for this Run.
+    """
+    payload = json.dumps({"floor": int(floor)}, separators=(",", ":"))
+    return f"event: history_expired\ndata: {payload}\n\n"
+
+
 class SSEResponse(StreamingResponse):
     """SSE 响应；对发送阻塞、连接期限与停机提供独立于生成器的硬上界。
 
@@ -377,6 +388,7 @@ class SSEStreamService:
         shutdown: asyncio.Event | None = None,
         deadline: float | None = None,
         deadline_reason: str | None = None,
+        history_floor: int = 0,
     ) -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -388,6 +400,13 @@ class SSEStreamService:
         failures = 0
 
         yield self._retry_frame
+        if history_floor > 0:
+            # Whole-run event cleanup advances the floor past every persisted
+            # event. Any cursor (including none or the floor itself) has no
+            # readable live history, so end deterministically instead of
+            # polling forever.
+            yield history_expired_frame(history_floor)
+            return
         try:
             while True:
                 now = loop.time()
@@ -542,5 +561,6 @@ __all__ = [
     "SSEResponse",
     "SSEStreamService",
     "format_event",
+    "history_expired_frame",
     "stream_error_frame",
 ]

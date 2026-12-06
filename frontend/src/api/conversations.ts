@@ -32,6 +32,10 @@ export const conversationApi = {
     )
   },
 
+  async delete(id: string): Promise<void> {
+    await http.delete(`/conversations/${id}`, { silent: true })
+  },
+
   /**
    * 后端契约：before 存在时仅使用 page=1（服务端当前未强制校验，
    * 前端必须自行遵守，避免“先过滤再分页”的歧义）。

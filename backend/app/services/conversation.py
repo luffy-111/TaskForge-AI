@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.db_errors import is_contention_error
-from app.core.exceptions import ConflictError, NotFoundError, ServiceUnavailableError
+from app.core.exceptions import (
+    ConflictError,
+    InvalidStateError,
+    InvalidTokenError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.models.conversation import Conversation
 from app.repositories.conversation import DEFAULT_TITLE, ConversationRepository
+from app.repositories.task import TaskRepository
 from app.repositories.user import UserRepository
 
 MAX_CONVERSATIONS_PER_USER = 100
@@ -51,6 +59,38 @@ class ConversationService:
         if conversation is None:
             raise NotFoundError("Conversation not found")
         return conversation
+
+    async def delete(self, conversation_id: uuid.UUID) -> None:
+        """Soft-delete an owned conversation; active tasks block deletion.
+
+        Lock order: User -> Conversation. The activity count is re-read while
+        holding the Conversation row lock, so a concurrent Task creation that
+        also locks the Conversation (User -> Conversation -> Task) cannot slip
+        in after the check. No Runtime work is cancelled implicitly.
+        """
+        user = await self.users.get_by_id_for_update(self.user_id)
+        if user is None or user.deleted_at is not None:
+            raise NotFoundError("User not found")
+        if user.status == "disabled":
+            raise InvalidTokenError()
+
+        conversation = await self.repo.get_by_id_for_update(conversation_id)
+        if conversation is None:
+            existing = await self.repo.get_by_id_any(conversation_id)
+            if existing is not None and existing.deleted_at is not None:
+                return  # idempotent repeat
+            raise NotFoundError("Conversation not found")
+
+        active_tasks = await TaskRepository(
+            self.session, self.user_id
+        ).count_active_in_conversation(self.user_id, conversation_id)
+        if active_tasks > 0:
+            raise InvalidStateError("Conversation has active tasks")
+
+        now = datetime.now(UTC)
+        conversation.deleted_at = now
+        conversation.updated_at = now
+        await self.session.flush()
 
 
 __all__ = ["ConversationService", "DEFAULT_TITLE", "MAX_CONVERSATIONS_PER_USER"]

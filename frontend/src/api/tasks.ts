@@ -40,4 +40,8 @@ export const taskApi = {
       http.post<ApiEnvelope<TaskCancelled>>(`/tasks/${id}/cancel`, undefined, { silent: true }),
     )
   },
+
+  async delete(id: string): Promise<void> {
+    await http.delete(`/tasks/${id}`, { silent: true })
+  },
 }

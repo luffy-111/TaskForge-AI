@@ -34,6 +34,11 @@ class ExecutionRun(Base):
         CheckConstraint("replan_count >= 0", name="ck_execution_runs_replan_count"),
         CheckConstraint("lease_generation >= 0", name="ck_execution_runs_lease_generation"),
         CheckConstraint("last_event_sequence >= 0", name="ck_execution_runs_last_event_sequence"),
+        CheckConstraint("event_history_floor >= 0", name="ck_execution_runs_event_history_floor"),
+        CheckConstraint(
+            "tool_logs_cleared_count >= 0 AND tool_logs_retained_count >= 0",
+            name="ck_execution_runs_tool_history_counts",
+        ),
         UniqueConstraint("task_id", "run_number", name="uk_execution_runs_task_run_number"),
         UniqueConstraint("id", "task_id", name="uk_execution_runs_id_task"),
         Index("uk_execution_runs_thread_id", "thread_id", unique=True),
@@ -52,6 +57,11 @@ class ExecutionRun(Base):
             "status",
             "lease_expires_at",
             postgresql_where=text("status IN ('pending', 'running', 'waiting_approval')"),
+        ),
+        Index(
+            "idx_execution_runs_terminal_completed",
+            "completed_at",
+            postgresql_where=text("status IN ('completed', 'failed', 'cancelled')"),
         ),
     )
 
@@ -81,6 +91,24 @@ class ExecutionRun(Base):
 
     # Per-run event sequence allocator (atomic) --------------------------------
     last_event_sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Retention: once persisted events are purged, floor is the first sequence
+    # that is no longer guaranteed to be readable (last_event_sequence + 1).
+    event_history_floor: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    # Retention markers are written only after the corresponding purge succeeds.
+    checkpoint_deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    tool_logs_cleared_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    tool_logs_cleared_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    tool_logs_retained_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
 
     # Optimistic locking --------------------------------------------------------
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

@@ -33,6 +33,8 @@ const label = computed(() => {
       return '实时更新暂不可用'
     case 'projection_error':
       return '实时记录可能不完整'
+    case 'history_expired':
+      return '历史执行事件已过期'
     case 'auth_expired':
       return '登录已过期'
     case 'ended':
@@ -57,7 +59,11 @@ const detail = computed(() => {
   if (props.status === 'paused') {
     return '返回页面后将从已确认的游标继续接收。'
   }
-  if (props.status === 'unavailable' || props.status === 'projection_error') {
+  if (
+    props.status === 'unavailable' ||
+    props.status === 'projection_error' ||
+    props.status === 'history_expired'
+  ) {
     return '已切换为有界 REST 同步；实时连接不代表任务失败。'
   }
   if (props.status === 'ended') {
@@ -78,6 +84,7 @@ const toneClass = computed(() => {
       return 'border-info/30 bg-info/5 text-sky-700 dark:text-sky-300'
     case 'unavailable':
     case 'projection_error':
+    case 'history_expired':
     case 'auth_expired':
       return 'border-warning/30 bg-warning/5 text-amber-700 dark:text-amber-300'
     case 'paused':
@@ -96,6 +103,7 @@ const icon = computed(() => {
       return Loader2
     case 'unavailable':
     case 'projection_error':
+    case 'history_expired':
       return WifiOff
     case 'auth_expired':
       return CircleAlert

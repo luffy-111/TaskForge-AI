@@ -9,7 +9,7 @@ import EmptyState from '@/components/app/EmptyState.vue'
 import ToolCallItem from '@/components/app/ToolCallItem.vue'
 import JsonViewer from '@/components/app/JsonViewer.vue'
 import { groupToolResults } from '@/lib/toolResults'
-import type { ToolCall, ToolResult, ToolOutcome } from '@/types/api'
+import type { ToolCall, ToolHistoryStatus, ToolResult, ToolOutcome } from '@/types/api'
 
 const props = withDefaults(
   defineProps<{
@@ -22,6 +22,7 @@ const props = withDefaults(
     resultsError?: string | null
     hasMoreCalls?: boolean
     hasMoreResults?: boolean
+    historyStatus?: ToolHistoryStatus
   }>(),
   {
     loading: false,
@@ -29,6 +30,7 @@ const props = withDefaults(
     resultsError: null,
     hasMoreCalls: false,
     hasMoreResults: false,
+    historyStatus: 'available',
   },
 )
 
@@ -91,11 +93,29 @@ const grouped = computed(() => groupToolResults(props.calls, props.results))
       <EmptyState
         v-else-if="calls.length === 0"
         :icon="Wrench"
-        title="本次运行没有工具调用"
-        description="Agent 使用纯推理完成或该运行尚未产生工具调用；不会用演示数据填充。"
+        :title="historyStatus === 'cleared' ? '工具日志已清理' : '本次运行没有工具调用'"
+        :description="
+          historyStatus === 'cleared'
+            ? '该运行已结束超过保留期，历史工具日志已清理；这不代表运行从未调用工具，任务终态与最终答案仍以权威数据为准。'
+            : historyStatus === 'retained'
+              ? '工具日志因审批审计依赖被保留，未按常规保留期清理。'
+              : 'Agent 使用纯推理完成或该运行尚未产生工具调用；不会用演示数据填充。'
+        "
       />
 
       <template v-else>
+        <div
+          v-if="historyStatus === 'partial' || historyStatus === 'cleared'"
+          class="rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"
+          role="status"
+        >
+          {{
+            historyStatus === 'cleared'
+              ? '该运行的历史工具日志已清理。'
+              : '部分历史工具日志已清理，剩余记录可能不完整。'
+          }}
+          这不代表运行从未调用工具；Task/Run 终态与最终答案不受影响。
+        </div>
         <div
           v-if="error"
           class="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300"

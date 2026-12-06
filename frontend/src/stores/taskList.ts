@@ -25,6 +25,7 @@ export const useTaskListStore = defineStore('taskList', () => {
   const hasLoaded = ref(false)
   const error = ref<string | null>(null)
   const cancellingId = ref<string | null>(null)
+  const deletingId = ref<string | null>(null)
 
   let requestId = 0
   let poller: ReturnType<typeof createVisibilityPoller> | null = null
@@ -97,6 +98,25 @@ export const useTaskListStore = defineStore('taskList', () => {
     void fetch()
   }
 
+  async function remove(id: string): Promise<{ ok: boolean; message: string }> {
+    if (deletingId.value !== null) {
+      return { ok: false, message: '正在删除另一个任务，请稍候。' }
+    }
+    deletingId.value = id
+    try {
+      await taskApi.delete(id)
+      await fetch()
+      return { ok: true, message: '任务已从列表中移除。' }
+    } catch (cause) {
+      // Never fake success: reload authoritative state (active task, deleted
+      // elsewhere, or network failure) before reporting.
+      await fetch()
+      return { ok: false, message: errorMessage(cause, '删除任务失败，请刷新后重试。') }
+    } finally {
+      deletingId.value = null
+    }
+  }
+
   async function cancel(id: string): Promise<{ ok: boolean; message: string }> {
     if (cancellingId.value !== null) {
       return { ok: false, message: '正在取消另一个任务，请稍候。' }
@@ -139,6 +159,7 @@ export const useTaskListStore = defineStore('taskList', () => {
     hasLoaded.value = false
     error.value = null
     cancellingId.value = null
+    deletingId.value = null
   }
 
   // A token refresh keeps the same session; login/logout changes sessionEpoch
@@ -160,6 +181,7 @@ export const useTaskListStore = defineStore('taskList', () => {
     hasLoaded,
     error,
     cancellingId,
+    deletingId,
     isEmpty,
     hasFilters,
     pageSizeOptions: PAGE_SIZE_OPTIONS,
@@ -168,6 +190,7 @@ export const useTaskListStore = defineStore('taskList', () => {
     setPage,
     setPageSize,
     cancel,
+    remove,
     start,
     stop,
     reset,
