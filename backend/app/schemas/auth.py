@@ -38,6 +38,18 @@ class LogoutRequest(BaseModel):
     refresh_token: str = Field(min_length=1, max_length=512)
 
 
+class PasswordChangeRequest(BaseModel):
+    old_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("new_password")
+    @classmethod
+    def _new_password_strength(cls, value: str) -> str:
+        if not _LETTER.search(value) or not _DIGIT.search(value):
+            raise ValueError("password must contain both letters and digits")
+        return value
+
+
 class UserPublic(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

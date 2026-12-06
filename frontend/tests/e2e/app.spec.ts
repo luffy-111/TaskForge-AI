@@ -23,12 +23,21 @@ async function registerUser(request: APIRequestContext, email: string): Promise<
 }
 
 async function apiLogin(request: APIRequestContext, email: string): Promise<string> {
+  const result = await apiLoginTokens(request, email)
+  return result.access_token
+}
+
+async function apiLoginTokens(
+  request: APIRequestContext,
+  email: string,
+  password = PASSWORD,
+): Promise<{ access_token: string; refresh_token: string }> {
   const response = await request.post(`${API}/auth/login`, {
-    data: { email, password: PASSWORD },
+    data: { email, password },
   })
   expect(response.status()).toBe(200)
   const body = await response.json()
-  return body.data.access_token as string
+  return body.data as { access_token: string; refresh_token: string }
 }
 
 async function createTask(
@@ -68,10 +77,10 @@ function seedTaskStates(email: string, selection = 'all'): void {
   })
 }
 
-async function loginUi(page: Page, email: string): Promise<void> {
+async function loginUi(page: Page, email: string, password = PASSWORD): Promise<void> {
   await page.goto('/login')
   await page.getByLabel('邮箱').fill(email)
-  await page.getByLabel('密码', { exact: true }).fill(PASSWORD)
+  await page.getByLabel('密码', { exact: true }).fill(password)
   await page.locator('button[type=submit]').click()
   await expect(page).toHaveURL(/\/$/)
   await expect(page.getByRole('heading', { level: 1, name: '任务工作台' })).toBeVisible()
@@ -570,4 +579,107 @@ test('switching accounts never shows the previous account private tasks', async 
   await request.post(`${API}/tasks/${created.id}/cancel`, {
     headers: { Authorization: `Bearer ${ownerToken}` },
   })
+})
+
+test('refresh-only logout revokes one session family without an access token', async ({
+  request,
+}) => {
+  const email = uniqueEmail('logout-family')
+  await registerUser(request, email)
+  const first = await apiLoginTokens(request, email)
+  const second = await apiLoginTokens(request, email)
+
+  const logout = await request.post(`${API}/auth/logout`, {
+    headers: { Authorization: 'Bearer expired-access-token-is-ignored' },
+    data: { refresh_token: first.refresh_token },
+  })
+  expect(logout.status()).toBe(200)
+  expect(await logout.json()).toEqual({ code: 0, message: 'success', data: null })
+
+  const revoked = await request.post(`${API}/auth/refresh`, {
+    data: { refresh_token: first.refresh_token },
+  })
+  expect(revoked.status()).toBe(401)
+
+  const surviving = await request.post(`${API}/auth/refresh`, {
+    data: { refresh_token: second.refresh_token },
+  })
+  expect(surviving.status()).toBe(200)
+
+  const nonexistent = await request.post(`${API}/auth/logout`, {
+    data: { refresh_token: 'definitely-not-a-real-token' },
+  })
+  expect(nonexistent.status()).toBe(200)
+  expect((await nonexistent.json()).code).toBe(0)
+})
+
+test('password change revokes every session and requires the new password', async ({ request }) => {
+  const email = uniqueEmail('password')
+  await registerUser(request, email)
+  const first = await apiLoginTokens(request, email)
+  const second = await apiLoginTokens(request, email)
+  const newPassword = 'e2eNewPass456'
+
+  const missingAuth = await request.post(`${API}/auth/password`, {
+    data: { old_password: PASSWORD, new_password: newPassword },
+  })
+  expect(missingAuth.status()).toBe(401)
+
+  const wrongOld = await request.post(`${API}/auth/password`, {
+    headers: { Authorization: `Bearer ${first.access_token}` },
+    data: { old_password: 'WrongPassword1', new_password: newPassword },
+  })
+  expect(wrongOld.status()).toBe(401)
+
+  const changed = await request.post(`${API}/auth/password`, {
+    headers: { Authorization: `Bearer ${first.access_token}` },
+    data: { old_password: PASSWORD, new_password: newPassword },
+  })
+  expect(changed.status()).toBe(200)
+
+  for (const token of [first, second]) {
+    const refresh = await request.post(`${API}/auth/refresh`, {
+      data: { refresh_token: token.refresh_token },
+    })
+    expect(refresh.status()).toBe(401)
+  }
+  const tasks = await request.get(`${API}/tasks`, {
+    headers: { Authorization: `Bearer ${first.access_token}` },
+  })
+  expect(tasks.status()).toBe(401)
+
+  const oldLogin = await request.post(`${API}/auth/login`, {
+    data: { email, password: PASSWORD },
+  })
+  expect(oldLogin.status()).toBe(401)
+  await apiLoginTokens(request, email, newPassword)
+})
+
+test('password change UI works in dark and mobile layouts and returns to login', async ({
+  page,
+  request,
+}) => {
+  const email = uniqueEmail('password-ui')
+  const newPassword = 'e2eUiPass456'
+  await registerUser(request, email)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await loginUi(page, email)
+  await page.getByRole('radio', { name: '深色模式' }).click()
+  await expect(page.locator('html')).toHaveClass(/dark/)
+
+  await page.getByRole('button', { name: '打开导航菜单' }).click()
+  await page.getByRole('button', { name: '修改密码' }).click()
+  await expect(page.getByRole('heading', { name: '修改密码' })).toBeVisible()
+
+  await page.locator('#old-password').fill('WrongPassword1')
+  await page.locator('#new-password').fill(newPassword)
+  await page.locator('#confirm-password').fill(newPassword)
+  await page.getByRole('button', { name: '确认修改' }).click()
+  await expect(page.getByText('当前密码不正确。')).toBeVisible()
+  await page.locator('#old-password').fill(PASSWORD)
+  await page.getByRole('button', { name: '确认修改' }).click()
+
+  await expect(page).toHaveURL(/\/login/)
+  await expect(page.getByText('密码已修改，所有设备已退出，请使用新密码重新登录。')).toBeVisible()
+  await loginUi(page, email, newPassword)
 })

@@ -18,11 +18,20 @@ class RefreshSession(Base):
         Index("uk_refresh_sessions_token_hash", "token_hash", unique=True),
         Index("idx_refresh_sessions_user_id", "user_id"),
         Index("idx_refresh_sessions_expires_at", "expires_at"),
+        Index(
+            "idx_refresh_sessions_user_family_revoked",
+            "user_id",
+            "family_id",
+            "revoked_at",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    family_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, default=uuid.uuid4
     )
     token_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     device_info: Mapped[str | None] = mapped_column(String(500), nullable=True)

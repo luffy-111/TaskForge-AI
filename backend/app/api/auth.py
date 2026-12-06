@@ -12,11 +12,13 @@ from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
     LogoutRequest,
+    PasswordChangeRequest,
     RefreshRequest,
     RefreshResponse,
     RegisterRequest,
     UserPublic,
 )
+from app.services.account_lifecycle import AccountLifecycleService
 from app.services.auth import AuthService
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -77,12 +79,27 @@ async def refresh(
 
 @router.post("/logout", status_code=200)
 async def logout(
-    request: Request,
     payload: LogoutRequest,
-    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
+    """Refresh-only logout; no Access Token is required or inspected."""
     service = AuthService(db, settings)
     await service.logout(raw_refresh_token=payload.refresh_token)
+    return JSONResponse(status_code=200, content=success(None))
+
+
+@router.post("/password", status_code=200)
+async def change_password(
+    payload: PasswordChangeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    expected_token_version = current_user.token_version
+    await AccountLifecycleService(db).change_password(
+        current_user,
+        old_password=payload.old_password,
+        new_password=payload.new_password,
+        expected_token_version=expected_token_version,
+    )
     return JSONResponse(status_code=200, content=success(None))

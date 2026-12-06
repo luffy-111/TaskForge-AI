@@ -44,20 +44,25 @@ export const authApi = {
   },
 
   /**
-   * 退出时本地会先清除 Token，因此显式携带捕获到的 access token；
-   * 后端只撤销 refresh session，access token 在到期前仍然有效。
+   * Refresh-only logout：不依赖 Access Token，撤销该 Refresh Token 所属的
+   * Session Family。接口对不存在/已过期/已撤销的 Token 返回同样的成功信封。
    */
-  logout(refreshToken: string, accessToken: string): Promise<null> {
+  logout(refreshToken: string): Promise<null> {
     return unwrap<null>(
       http.post<ApiEnvelope<null>>(
         '/auth/logout',
         { refresh_token: refreshToken },
-        {
-          skipAuth: true,
-          skipAuthRefresh: true,
-          silent: true,
-          headers: { Authorization: `Bearer ${accessToken}` },
-        },
+        { skipAuth: true, skipAuthRefresh: true, silent: true },
+      ),
+    )
+  },
+
+  changePassword(oldPassword: string, newPassword: string): Promise<null> {
+    return unwrap<null>(
+      http.post<ApiEnvelope<null>>(
+        '/auth/password',
+        { old_password: oldPassword, new_password: newPassword },
+        { skipAuthRefresh: true, silent: true },
       ),
     )
   },

@@ -23,9 +23,13 @@ configureHttp({
   getAccessToken: () => auth.accessToken,
   refreshSession: () => auth.refreshSession(),
   onAuthFailure: () => {
-    const wasAuthenticated = auth.isAuthenticated
-    auth.clear()
-    if (wasAuthenticated) {
+    if (auth.refreshFailure === 'transient') {
+      // 429/503/网络故障：保留 Refresh Token，停止受保护访问，但不谎报登出。
+      toast.error('无法确认登录状态，请检查网络或稍后重试。')
+    } else {
+      if (auth.accessToken || auth.refreshToken || auth.user) {
+        auth.clear()
+      }
       toast.error('登录状态已失效，请重新登录。')
     }
     const current = router.currentRoute.value

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Clock3, LogOut, Sparkles } from 'lucide-vue-next'
+import { Clock3, KeyRound, LogOut, Sparkles } from 'lucide-vue-next'
 import { toast } from 'vue-sonner'
 import { NAV_ITEMS } from '@/lib/labels'
 import { useAuthStore } from '@/stores/auth'
 import AppLogo from '@/components/app/AppLogo.vue'
+import PasswordChangeDialog from '@/components/app/PasswordChangeDialog.vue'
 
 const emit = defineEmits<{
   navigate: []
@@ -14,6 +15,7 @@ const emit = defineEmits<{
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const passwordOpen = ref(false)
 
 function isActive(path: string): boolean {
   if (path === '/') {
@@ -28,8 +30,16 @@ const initial = computed(() => {
 })
 
 async function onLogout(): Promise<void> {
-  await auth.logout()
-  toast.success('已退出登录。')
+  const result = await auth.logout()
+  // 迟到结果不得作用于退出期间新建立的登录会话。
+  if (auth.isAuthenticated) {
+    return
+  }
+  if (result.serverRevoked) {
+    toast.success('已退出登录。')
+  } else {
+    toast.warning('本地已退出，服务端会话撤销未确认。')
+  }
   await router.push({ name: 'login' })
 }
 </script>
@@ -86,6 +96,15 @@ async function onLogout(): Promise<void> {
           <button
             type="button"
             class="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label="修改密码"
+            title="修改密码"
+            @click="passwordOpen = true"
+          >
+            <KeyRound class="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label="退出登录"
             title="退出登录"
             @click="onLogout"
@@ -99,5 +118,7 @@ async function onLogout(): Promise<void> {
         实时执行 · 人工审批
       </p>
     </div>
+
+    <PasswordChangeDialog v-model:open="passwordOpen" />
   </div>
 </template>

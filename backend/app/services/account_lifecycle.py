@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import InvalidStateError, NotFoundError
+from app.core.exceptions import (
+    AccountLockedError,
+    InvalidCredentialsError,
+    InvalidStateError,
+    InvalidTokenError,
+    NotFoundError,
+)
+from app.core.security import hash_password, verify_password
 from app.models.account_lifecycle import AccountAuditEvent, AccountLifecycleJob
 from app.models.user import User
 from app.repositories.account_lifecycle import AccountLifecycleRepository
@@ -175,6 +183,70 @@ class AccountLifecycleService:
             changed=True,
             old_status=old_status,
             new_status="active",
+            old_token_version=old_version,
+            new_token_version=new_version,
+            revoked_session_count=revoked,
+            audit_event_id=audit.id,
+        )
+
+    async def change_password(
+        self,
+        user: User,
+        *,
+        old_password: str,
+        new_password: str,
+        expected_token_version: int,
+    ) -> AccountLifecycleResult:
+        """Change a password while invalidating every existing credential.
+
+        Argon2 verification and hashing happen before the User row lock. The
+        locked re-read then revalidates the account state, token version and
+        the exact password hash that was verified, so a concurrent password
+        change or credential invalidation cannot be bypassed by this request.
+        """
+        verified_hash = user.password_hash
+        if not verify_password(verified_hash, old_password):
+            raise InvalidCredentialsError()
+        new_hash = hash_password(new_password)
+
+        locked = await self._lock_user(user.id)
+        self._ensure_not_deleted(locked)
+        if locked.status == "disabled":
+            raise InvalidTokenError()
+        if locked.status == "locked" and locked.locked_until is not None:
+            if locked.locked_until > datetime.now(UTC):
+                raise AccountLockedError()
+        if locked.token_version != expected_token_version:
+            raise InvalidTokenError()
+        if locked.password_hash != verified_hash:
+            raise InvalidCredentialsError()
+
+        old_version = locked.token_version
+        old_status = locked.status
+        locked.password_hash = new_hash
+        revoked = await self.refresh_sessions.revoke_all_for_user(locked.id)
+        new_version = await self.users.bump_token_version(locked.id)
+        locked.token_version = new_version
+        audit = await self.lifecycle.add_audit(
+            AccountAuditEvent(
+                user_id=locked.id,
+                actor_type="self",
+                actor_id=str(locked.id),
+                action="password_change",
+                reason="password change",
+                old_status=old_status,
+                new_status=old_status,
+                old_token_version=old_version,
+                new_token_version=new_version,
+                revoked_session_count=revoked,
+            )
+        )
+        return AccountLifecycleResult(
+            user_id=locked.id,
+            action="password_change",
+            changed=True,
+            old_status=old_status,
+            new_status=old_status,
             old_token_version=old_version,
             new_token_version=new_version,
             revoked_session_count=revoked,

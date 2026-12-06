@@ -46,6 +46,7 @@ class AuthService:
         self,
         user: User,
         *,
+        family_id: uuid.UUID | None = None,
         device_info: str | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
@@ -55,6 +56,7 @@ class AuthService:
         expires_at = _now() + timedelta(days=self.settings.refresh_token_expire_days)
         await self.refresh_sessions.create(
             user_id=user.id,
+            family_id=family_id,
             token_hash=hash_refresh_token(raw_refresh),
             expires_at=expires_at,
             device_info=device_info,
@@ -178,6 +180,7 @@ class AuthService:
                 # so "return the same successor" is replaced by safe re-rotation.
                 access_token, refresh_token = await self._issue_token_pair(
                     user,
+                    family_id=session_row.family_id,
                     device_info=session_row.device_info,
                 )
                 return RefreshResponse(
@@ -196,6 +199,7 @@ class AuthService:
         await self.refresh_sessions.mark_rotated(session_row)
         access_token, refresh_token = await self._issue_token_pair(
             user,
+            family_id=session_row.family_id,
             device_info=session_row.device_info,
         )
         return RefreshResponse(
@@ -205,10 +209,29 @@ class AuthService:
         )
 
     async def logout(self, *, raw_refresh_token: str) -> None:
+        """Refresh-only logout: revoke the token's entire Session Family.
+
+        The operation intentionally accepts valid, expired, rotated, already
+        revoked, or nonexistent tokens and exposes no existence signal to the
+        caller. An existing row is enough to identify the family; a rotated or
+        expired token can therefore revoke its unrevoked successors. The User
+        lock preserves the same User -> RefreshSession serialization as refresh
+        rotation. A single-family logout does not bump token_version, so an
+        already-issued Access Token remains valid until its normal expiry.
+        """
         token_hash = hash_refresh_token(raw_refresh_token)
-        session_row = await self.refresh_sessions.get_by_hash(token_hash)
-        if session_row is not None and session_row.revoked_at is None:
-            await self.refresh_sessions.revoke(session_row)
+        session_snapshot = await self.refresh_sessions.get_by_hash(token_hash)
+        if session_snapshot is None:
+            return
+
+        user = await self.users.get_by_id_for_update(session_snapshot.user_id)
+        if user is None:
+            return
+
+        session_row = await self.refresh_sessions.get_by_hash_for_update(token_hash)
+        if session_row is None or session_row.user_id != user.id:
+            return
+        await self.refresh_sessions.revoke_family(user.id, session_row.family_id)
 
     async def bump_token_version(self, user_id: uuid.UUID) -> int:
         """Invalidate all access tokens for the user (password change / forced logout)."""

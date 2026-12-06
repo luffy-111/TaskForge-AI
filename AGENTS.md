@@ -724,4 +724,44 @@ git log --oneline -5
   - 相关报告：`docs/PHASE_03_C_DESIGN.md`、`docs/PHASE_03_C_BATCH_A_REPORT.md`、
     `docs/PHASE_03_C_BATCH_A_REVIEW_REPORT.md`、
     `docs/PHASE_03_C_BATCH_A_R_FIX_REPORT.md`。本轮未 Push，未进入 C-B。
+- Phase 03-C C-B 最终归档（2026-12-06，本次提交生效）：
+  - 阶段状态：Phase 03-C = **IN_PROGRESS**；C-0 = **CLOSED**；C-A = **CLOSED**；
+    C-B = **CLOSED**（以本次正式归档提交成功为生效条件）；C-C = **READY_TO_START**；
+    C-D / C-E = **NOT_STARTED**。提交前 C-B 为 ARCHIVE_READY。
+  - 基线 `main` / `6ce572f22993f3f3f73b01c6d0d766576f4d654a`；提交主题
+    `安全（03-C-B）：完善认证会话生命周期与密码安全治理`；本轮未 Push、未 amend。
+  - Session Family：登录新建 Family、轮换继承、不同登录/用户隔离；Refresh-only
+    Logout 不要求 Access Token，有效/过期/已轮换/已撤销/不存在 Token 统一
+    `200 {code:0}`，撤销该 Family，不递增 `token_version`；账号级操作仍撤销全部 Family。
+  - `0005_refresh_session_family`：历史行回填独立 UUID（非 `family_id=id`），仅撤销未撤销
+    会话并保留原 `revoked_at`，全量 `token_version + 1`，`family_id NOT NULL` 与
+    `(user_id,family_id,revoked_at)` 索引，审计动作允许 `password_change`；迁移后所有
+    历史用户必须重新登录；降级不恢复会话/版本，并保留不可变审计的加宽 CHECK；
+    迁移前提 PostgreSQL ≥ 13（`gen_random_uuid()`）。
+  - 密码修改：`POST /api/v1/auth/password`，Argon2、User 锁内复检状态/版本/哈希、
+    撤销全部 Session、递增版本、写 `account_audit_events`，审计/撤销失败整体回滚；
+    旧密码错误不泄露。密码修改与 Refresh/Login/Disable/强制下线使用 `User -> RefreshSession`
+    锁序。
+  - Refresh Session 保留：`maintenance retention refresh-sessions`，最短 7 天、Dry Run
+    默认、显式 `--apply`、批大小/批数上限、稳定排序 + `SKIP LOCKED`、每批短事务、物理
+    删除、结构化统计；无生产定时器。物理删除后历史 Token 不再能作为 Family 撤销入口。
+  - 认证限流：Logout 使用 `auth_refresh` IP 策略；密码修改使用 Fail-Closed 用户策略
+    （默认 5/分钟，`RATE_LIMIT_PASSWORD_CHANGE_PER_MINUTE`）。
+  - 前端：Token 仍只存内存；Logout 只发 Refresh Token；瞬时 429/503/网络失败保留
+    Refresh Token 并显示“本地已退出，服务端会话撤销未确认。”/无法确认登录状态；
+    确定性 401/403 清理；重复登出合并与迟到结果防护；新增中文密码修改对话框、
+    侧边栏入口、浅色/深色/移动端布局。
+  - 测试证据：聚焦 **292 passed**（83.55s）；全量 **1410 passed / 20 skipped /
+    3 warnings**（731.95s，exit 0；20 skipped 为 A2 真实 Redis opt-in，未计为 passed）；
+    全量收集 1430 项，包含复核后新增 4 项密码并发测试（连续 5 次复跑通过）。前端
+    Vitest **35 files / 281 passed**；Playwright **37 passed**（主套件 19 + 详情 11 +
+    Runtime 7）；type-check / lint / format:check / build 通过；Ruff **296 files**、
+    mypy **141 source files**、`uv lock` **102 packages**、Alembic head
+    `0005_refresh_session_family`、`git diff --check` 通过。
+  - 独立复核 **PASS**，P0 = 0、P1 = 0；P2-1（PostgreSQL ≥ 13 前提）已在报告声明；
+    P2-2（密码并发矩阵）已由 4 项测试补齐。剩余 P3/边界见
+    `docs/PHASE_03_C_BATCH_B_REPORT.md` L 节。
+  - 未读取真实 `.env`，未连接真实业务 PostgreSQL/Redis，未调用真实 Qwen；未修改依赖/
+    `uv.lock`、历史 Migration/ADR、真实配置或凭据；未实施 C-C。
+  - 报告：`docs/PHASE_03_C_BATCH_B_REPORT.md`。
 - 冻结决策保持不变，详见 `docs/DECISIONS.md`。

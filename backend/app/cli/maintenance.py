@@ -30,6 +30,13 @@ from app.services.account_lifecycle import (
     AccountLifecycleResult,
     AccountLifecycleService,
 )
+from app.services.refresh_session_retention import (
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_MAX_BATCHES,
+    MIN_RETENTION_DAYS,
+    RefreshSessionRetentionService,
+    RetentionConfigurationError,
+)
 
 CLI_TIMEOUT_SECONDS = 30.0
 MAX_ACTOR_LENGTH = 200
@@ -53,6 +60,16 @@ def _uuid_argument(value: str) -> uuid.UUID:
         return uuid.UUID(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("user id must be a UUID") from exc
+
+
+def _bounded_int(value: str, *, minimum: int, maximum: int, label: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{label} must be an integer") from exc
+    if not minimum <= parsed <= maximum:
+        raise argparse.ArgumentTypeError(f"{label} must be between {minimum} and {maximum}")
+    return parsed
 
 
 def _bounded_text(value: str, *, maximum: int, label: str) -> str:
@@ -93,6 +110,38 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Persist the change. Without this flag the command is a Dry Run.",
         )
+
+    retention = subparsers.add_parser("retention", help="Bounded data retention operations")
+    retention_actions = retention.add_subparsers(dest="command", required=True)
+    refresh = retention_actions.add_parser(
+        "refresh-sessions",
+        help="Physically delete Refresh Sessions expired for at least seven days.",
+    )
+    refresh.add_argument(
+        "--apply",
+        action="store_true",
+        help="Delete eligible rows. Without this flag the command is a Dry Run.",
+    )
+    refresh.add_argument(
+        "--retention-days",
+        type=lambda value: _bounded_int(
+            value, minimum=MIN_RETENTION_DAYS, maximum=3_650, label="retention days"
+        ),
+        default=MIN_RETENTION_DAYS,
+        help="Days after expiry before a row may be deleted (minimum 7).",
+    )
+    refresh.add_argument(
+        "--batch-size",
+        type=lambda value: _bounded_int(value, minimum=1, maximum=1_000, label="batch size"),
+        default=DEFAULT_BATCH_SIZE,
+        help="Maximum rows deleted per short transaction (1-1000).",
+    )
+    refresh.add_argument(
+        "--max-batches",
+        type=lambda value: _bounded_int(value, minimum=1, maximum=100, label="max batches"),
+        default=DEFAULT_MAX_BATCHES,
+        help="Maximum number of short transactions (1-100).",
+    )
     return parser
 
 
@@ -163,8 +212,61 @@ def _exit_code(error: Exception) -> int:
     return EXIT_INTERNAL
 
 
+async def _run_retention(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_TIMEOUT_SECONDS):
+            async with database.session_factory() as session:
+                service = RefreshSessionRetentionService(session)
+                try:
+                    stats = await service.run(
+                        apply=args.apply,
+                        retention_days=args.retention_days,
+                        batch_size=args.batch_size,
+                        max_batches=args.max_batches,
+                    )
+                    if not args.apply:
+                        await session.rollback()
+                    return EXIT_OK, {
+                        "command": "refresh_sessions_retention",
+                        "mode": mode,
+                        "ok": True,
+                        "stats": stats.as_payload(),
+                    }
+                except RetentionConfigurationError as exc:
+                    await session.rollback()
+                    return EXIT_INTERNAL, {
+                        "command": "refresh_sessions_retention",
+                        "mode": mode,
+                        "ok": False,
+                        "error": {"type": "configuration_error", "message": str(exc)},
+                    }
+                except Exception:
+                    await session.rollback()
+                    return EXIT_INTERNAL, {
+                        "command": "refresh_sessions_retention",
+                        "mode": mode,
+                        "ok": False,
+                        "error": {"type": "internal_error", "message": "operation failed"},
+                    }
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "refresh_sessions_retention",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out"},
+        }
+    finally:
+        await database.dispose()
+
+
 async def run_command(args: argparse.Namespace, settings: Settings) -> tuple[int, dict[str, Any]]:
     """Execute one validated command against the configured database."""
+    if getattr(args, "namespace", None) == "retention":
+        return await _run_retention(args, settings)
     action = COMMAND_ACTIONS[args.command]
     mode = "apply" if args.apply else "dry_run"
     database = Database(settings)
@@ -234,6 +336,8 @@ async def _apply(
 def _validated_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "namespace", None) == "retention":
+        return args
     try:
         args.actor = _bounded_text(args.actor, maximum=MAX_ACTOR_LENGTH, label="actor")
         args.reason = _bounded_text(args.reason, maximum=MAX_REASON_LENGTH, label="reason")

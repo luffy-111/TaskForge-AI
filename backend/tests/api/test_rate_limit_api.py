@@ -415,32 +415,54 @@ async def test_task_cancel_uses_default_policy_and_fails_open(
     assert _policies(stub) == ["ip_default", "user_default"]
 
 
-async def test_logout_uses_default_policy_and_fails_open(
+async def test_logout_uses_refresh_ip_policy_without_user_policy(
+    rate_client: tuple[AsyncClient, _StubRateLimitService, object],
+) -> None:
+    client, stub, _app = rate_client
+    stub.calls.clear()
+    response = await client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": "dummy-token"},
+    )
+    assert response.status_code == 200
+    assert _policies(stub) == ["auth_refresh"]
+
+    # Rate-limit failures are real even though the token does not exist.
+    stub.reject.add("auth_refresh")
+    stub.calls.clear()
+    rejected = await client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": "dummy-token"},
+    )
+    assert rejected.status_code == 429
+    assert rejected.json()["code"] == 42901
+
+    stub.reject.clear()
+    stub.fail_closed.add("auth_refresh")
+    stub.calls.clear()
+    unavailable = await client.post(
+        "/api/v1/auth/logout",
+        json={"refresh_token": "dummy-token"},
+    )
+    assert unavailable.status_code == 503
+    assert unavailable.json()["code"] == 50301
+
+
+async def test_password_change_is_fail_closed_under_user_policy(
     rate_client: tuple[AsyncClient, _StubRateLimitService, object],
 ) -> None:
     client, stub, _app = rate_client
     headers = await _auth(client)
+    stub.fail_closed.add("password_change")
     stub.calls.clear()
-    stub.reject.add("user_default")
-    rejected = await client.post(
-        "/api/v1/auth/logout",
-        json={"refresh_token": "dummy-token"},
+    response = await client.post(
+        "/api/v1/auth/password",
+        json={"old_password": "Password123", "new_password": "NewPassword456"},
         headers=headers,
     )
-    assert rejected.status_code == 429
-    assert rejected.headers["x-ratelimit-limit"] == "60"
-
-    stub.reject.clear()
-    stub.fail_open.add("user_default")
-    stub.calls.clear()
-    failed_open = await client.post(
-        "/api/v1/auth/logout",
-        json={"refresh_token": "dummy-token"},
-        headers=headers,
-    )
-    assert failed_open.status_code != 429
-    assert "x-ratelimit-limit" not in failed_open.headers
-    assert _policies(stub) == ["ip_default", "user_default"]
+    assert response.status_code == 503
+    assert response.json()["code"] == 50301
+    assert _policies(stub) == ["ip_default", "password_change"]
 
 
 async def test_invalid_jwt_is_ip_limited_without_user_policy(

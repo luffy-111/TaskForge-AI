@@ -144,6 +144,7 @@ def test_rate_limit_defaults_are_frozen() -> None:
     assert settings.rate_limit_approval_decision_per_minute == 30
     assert settings.rate_limit_run_query_per_minute == 120
     assert settings.rate_limit_sse_connect_per_minute == 10
+    assert settings.rate_limit_password_change_per_minute == 5
 
 
 def test_pending_capacity_defaults_are_frozen() -> None:

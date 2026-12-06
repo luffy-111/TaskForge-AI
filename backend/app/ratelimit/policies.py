@@ -47,6 +47,7 @@ class PolicyRegistry:
     task_create: Policy
     conversation_create: Policy
     approval_decision: Policy
+    password_change: Policy
     run_query: Policy
     sse_connect: Policy
     by_name: Mapping[str, Policy]
@@ -122,6 +123,14 @@ def build_policy_registry(settings: Settings) -> PolicyRegistry:
             algorithm=Algorithm.SLIDING,
             fail_open=False,
         ),
+        "password_change": Policy(
+            name="password_change",
+            dimension=Dimension.USER,
+            limit=settings.rate_limit_password_change_per_minute,
+            window_seconds=minute,
+            algorithm=Algorithm.SLIDING,
+            fail_open=False,
+        ),
         "run_query": Policy(
             name="run_query",
             dimension=Dimension.USER,
@@ -148,6 +157,7 @@ def build_policy_registry(settings: Settings) -> PolicyRegistry:
         task_create=policies["task_create"],
         conversation_create=policies["conversation_create"],
         approval_decision=policies["approval_decision"],
+        password_change=policies["password_change"],
         run_query=policies["run_query"],
         sse_connect=policies["sse_connect"],
         by_name=policies,
@@ -156,9 +166,10 @@ def build_policy_registry(settings: Settings) -> PolicyRegistry:
 
 _AUTH_LOGIN = frozenset({"/api/v1/auth/login"})
 _AUTH_REGISTER = frozenset({"/api/v1/auth/register"})
-_AUTH_REFRESH = frozenset({"/api/v1/auth/refresh"})
+_AUTH_REFRESH = frozenset({"/api/v1/auth/refresh", "/api/v1/auth/logout"})
 _TASK_CREATE = frozenset({"/api/v1/tasks"})
 _CONVERSATION_CREATE = frozenset({"/api/v1/conversations"})
+_AUTH_PASSWORD = frozenset({"/api/v1/auth/password"})
 _API_PREFIX = "/api/v1/"
 
 
@@ -245,6 +256,8 @@ def resolve_user_policy(method: str, path: str, policies: PolicyRegistry) -> Pol
             return policies.task_create
         if normalized in _CONVERSATION_CREATE:
             return policies.conversation_create
+        if normalized in _AUTH_PASSWORD:
+            return policies.password_change
         if _is_approval_decision(normalized):
             return policies.approval_decision
     if _is_sse_connect(method, normalized):

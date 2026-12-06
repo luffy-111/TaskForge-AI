@@ -32,7 +32,7 @@ class AccountAuditEvent(Base):
             name="ck_account_audit_actor_type",
         ),
         CheckConstraint(
-            "action IN ('disable_user', 'enable_user', 'revoke_sessions')",
+            "action IN ('disable_user', 'enable_user', 'revoke_sessions', 'password_change')",
             name="ck_account_audit_action",
         ),
         CheckConstraint(

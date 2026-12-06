@@ -43,6 +43,7 @@ def test_frozen_policy_limits_and_algorithms() -> None:
     assert policies.task_create.limit == 10
     assert policies.conversation_create.limit == 10
     assert policies.approval_decision.limit == 30
+    assert policies.password_change.limit == 5
     assert policies.run_query.limit == 120
     assert policies.sse_connect.limit == 10
     assert policies.auth_login.algorithm is Algorithm.FIXED
@@ -58,6 +59,7 @@ def test_frozen_policy_limits_and_algorithms() -> None:
     assert policies.task_create.fail_open is False
     assert policies.conversation_create.fail_open is False
     assert policies.approval_decision.fail_open is False
+    assert policies.password_change.fail_open is False
     assert policies.run_query.fail_open is True
     assert policies.sse_connect.fail_open is True
 
@@ -82,7 +84,7 @@ def test_configurable_limits_are_used() -> None:
         ("/api/v1/auth/login/", "auth_login"),
         ("/api/v1/auth/register", "auth_register"),
         ("/api/v1/auth/refresh", "auth_refresh"),
-        ("/api/v1/auth/logout", "ip_default"),
+        ("/api/v1/auth/logout", "auth_refresh"),
         ("/api/v1/tasks", "ip_default"),
         ("/api/v1/unknown", "ip_default"),
     ],
@@ -98,6 +100,7 @@ def test_ip_policy_resolution(path: str, expected: str) -> None:
         ("POST", "/api/v1/tasks", "task_create"),
         ("POST", "/api/v1/tasks/", "task_create"),
         ("POST", "/api/v1/conversations", "conversation_create"),
+        ("POST", "/api/v1/auth/password", "password_change"),
         ("POST", f"/api/v1/approvals/{APPROVAL_ID}/approve", "approval_decision"),
         ("POST", f"/api/v1/approvals/{APPROVAL_ID}/reject", "approval_decision"),
         ("GET", f"/api/v1/runs/{RUN_ID}/stream", "sse_connect"),

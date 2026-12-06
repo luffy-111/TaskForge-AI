@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, func, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.refresh_session import RefreshSession
@@ -22,12 +22,14 @@ class RefreshSessionRepository:
         user_id: uuid.UUID,
         token_hash: str,
         expires_at: datetime,
+        family_id: uuid.UUID | None = None,
         device_info: str | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> RefreshSession:
         session_row = RefreshSession(
             user_id=user_id,
+            family_id=family_id or uuid.uuid4(),
             token_hash=token_hash,
             expires_at=expires_at,
             device_info=device_info,
@@ -91,11 +93,43 @@ class RefreshSessionRepository:
         )
         return cast(CursorResult[Any], result).rowcount or 0
 
-    async def purge_expired(self, *, older_than_days: int = 7) -> int:
-        cutoff = datetime.now(UTC) - timedelta(days=older_than_days)
+    async def revoke_family(self, user_id: uuid.UUID, family_id: uuid.UUID) -> int:
+        """Revoke every still-unrevoked session in one Session Family."""
         result = await self.session.execute(
             update(RefreshSession)
-            .where(RefreshSession.expires_at < cutoff, RefreshSession.revoked_at.is_(None))
+            .where(
+                RefreshSession.user_id == user_id,
+                RefreshSession.family_id == family_id,
+                RefreshSession.revoked_at.is_(None),
+            )
             .values(revoked_at=datetime.now(UTC))
+        )
+        return cast(CursorResult[Any], result).rowcount or 0
+
+    async def count_expired_before(self, cutoff: datetime) -> int:
+        """Count eligible expired rows for a bounded retention Dry Run."""
+        result = await self.session.execute(
+            select(func.count())
+            .select_from(RefreshSession)
+            .where(RefreshSession.expires_at < cutoff)
+        )
+        return int(result.scalar_one())
+
+    async def lock_expired_ids(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
+        """Select stable, bounded expired rows without waiting on active locks."""
+        result = await self.session.execute(
+            select(RefreshSession.id)
+            .where(RefreshSession.expires_at < cutoff)
+            .order_by(RefreshSession.expires_at.asc(), RefreshSession.id.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return [row[0] for row in result.all()]
+
+    async def delete_ids(self, session_ids: list[uuid.UUID]) -> int:
+        if not session_ids:
+            return 0
+        result = await self.session.execute(
+            delete(RefreshSession).where(RefreshSession.id.in_(session_ids))
         )
         return cast(CursorResult[Any], result).rowcount or 0

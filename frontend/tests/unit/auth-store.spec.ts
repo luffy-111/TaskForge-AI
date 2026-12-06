@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { AxiosError, AxiosHeaders } from 'axios'
 import type { LoginResult, TokenPair } from '@/types/api'
 
 vi.mock('@/api/auth', () => ({
@@ -8,6 +9,7 @@ vi.mock('@/api/auth', () => ({
     register: vi.fn(),
     refresh: vi.fn(),
     logout: vi.fn(),
+    changePassword: vi.fn(),
   },
 }))
 
@@ -47,6 +49,7 @@ beforeEach(() => {
   vi.mocked(authApi.login).mockReset()
   vi.mocked(authApi.refresh).mockReset()
   vi.mocked(authApi.logout).mockReset()
+  vi.mocked(authApi.changePassword).mockReset()
 })
 
 describe('auth store', () => {
@@ -108,20 +111,115 @@ describe('auth store', () => {
     expect(store.accessToken).toBeNull()
     expect(store.refreshToken).toBeNull()
     expect(store.user).toBeNull()
-    await loggingOut
+    await expect(loggingOut).resolves.toEqual({ serverRevoked: true })
 
-    expect(authApi.logout).toHaveBeenCalledWith('refresh-1', 'access-1')
+    // Refresh-only logout: no Access Token is sent or required.
+    expect(authApi.logout).toHaveBeenCalledWith('refresh-1')
   })
 
-  it('clears tokens when refresh fails', async () => {
+  it('reports unconfirmed server revocation instead of claiming success', async () => {
     vi.mocked(authApi.login).mockResolvedValue(loginResult)
-    vi.mocked(authApi.refresh).mockRejectedValue(new Error('expired'))
+    vi.mocked(authApi.logout).mockRejectedValue(new Error('network down'))
+    const store = useAuthStore()
+    await store.login('user@example.com', 'password1')
+
+    await expect(store.logout()).resolves.toEqual({ serverRevoked: false })
+    expect(store.accessToken).toBeNull()
+    expect(store.refreshToken).toBeNull()
+  })
+
+  it('deduplicates repeated logout calls and is safe without a refresh token', async () => {
+    const pending = deferred<null>()
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.logout).mockReturnValue(pending.promise as Promise<null>)
+    const store = useAuthStore()
+    await store.login('user@example.com', 'password1')
+
+    const first = store.logout()
+    const second = store.logout()
+    expect(authApi.logout).toHaveBeenCalledTimes(1)
+    pending.resolve(null)
+    await expect(first).resolves.toEqual({ serverRevoked: true })
+    await expect(second).resolves.toEqual({ serverRevoked: true })
+
+    await expect(store.logout()).resolves.toEqual({ serverRevoked: true })
+    expect(authApi.logout).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears tokens on a deterministic refresh auth failure', async () => {
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.refresh).mockRejectedValue(
+      new AxiosError('invalid', 'ERR_BAD_REQUEST', undefined, undefined, {
+        data: { code: 40103, message: 'invalid' },
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: new AxiosHeaders(),
+        config: { headers: new AxiosHeaders() } as never,
+      }),
+    )
     const store = useAuthStore()
     await store.login('user@example.com', 'password1')
 
     await expect(store.refreshSession()).resolves.toBeNull()
     expect(store.accessToken).toBeNull()
+    expect(store.refreshToken).toBeNull()
     expect(store.isAuthenticated).toBe(false)
+    expect(store.refreshFailure).toBeNull()
+  })
+
+  it('retains the refresh token on 503 and stops protected access', async () => {
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.refresh).mockRejectedValue(
+      new AxiosError('unavailable', 'ERR_BAD_RESPONSE', undefined, undefined, {
+        data: { code: 50301, message: 'unavailable' },
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: new AxiosHeaders(),
+        config: { headers: new AxiosHeaders() } as never,
+      }),
+    )
+    const store = useAuthStore()
+    await store.login('user@example.com', 'password1')
+
+    await expect(store.refreshSession()).resolves.toBeNull()
+    expect(store.accessToken).toBeNull()
+    expect(store.refreshToken).toBe('refresh-1')
+    expect(store.isAuthenticated).toBe(false)
+    expect(store.refreshFailure).toBe('transient')
+  })
+
+  it('retains the refresh token on network failure', async () => {
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.refresh).mockRejectedValue(new Error('network'))
+    const store = useAuthStore()
+    await store.login('user@example.com', 'password1')
+
+    await expect(store.refreshSession()).resolves.toBeNull()
+    expect(store.refreshToken).toBe('refresh-1')
+    expect(store.refreshFailure).toBe('transient')
+  })
+
+  it('clears local credentials only after a successful password change', async () => {
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.changePassword).mockResolvedValue(null)
+    const store = useAuthStore()
+    await store.login('user@example.com', 'password1')
+
+    await store.changePassword('Password123', 'NewPassword456')
+    expect(authApi.changePassword).toHaveBeenCalledWith('Password123', 'NewPassword456')
+    expect(store.accessToken).toBeNull()
+    expect(store.refreshToken).toBeNull()
+  })
+
+  it('preserves the session when password change fails', async () => {
+    vi.mocked(authApi.login).mockResolvedValue(loginResult)
+    vi.mocked(authApi.changePassword).mockRejectedValue(new Error('wrong old password'))
+    const store = useAuthStore()
+    await store.login('user@example.com', 'password1')
+
+    await expect(store.changePassword('WrongPassword1', 'NewPassword456')).rejects.toThrow()
+    expect(store.accessToken).toBe('access-1')
+    expect(store.refreshToken).toBe('refresh-1')
   })
 })
 
