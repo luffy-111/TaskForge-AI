@@ -1,0 +1,30 @@
+# Secrets & environment files (NEVER copy into backend image)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Local virtualenvs, caches & dev artifacts
+.venv
+venv
+__pycache__
+**/__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.idea
+.vscode
+.coverage
+htmlcov
+.pgdata
+pgdata
+*.sqlite
+*.sqlite3
+*.log
+
+# Tests, scripts & local outputs
+tests
+scripts
+test-results

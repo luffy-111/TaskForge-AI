@@ -235,12 +235,13 @@ def create_app(
                 await app.state.db.dispose()
             logger.info("application_stopped")
 
+    expose_api_docs = app_settings.environment != "production"
     app = FastAPI(
         title=app_settings.app_name,
         version="0.1.0",
-        docs_url="/docs"
-        if app_settings.debug or app_settings.environment != "production"
-        else None,
+        docs_url="/docs" if expose_api_docs else None,
+        redoc_url="/redoc" if expose_api_docs else None,
+        openapi_url="/openapi.json" if expose_api_docs else None,
         lifespan=lifespan,
     )
 

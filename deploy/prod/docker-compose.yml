@@ -1,0 +1,146 @@
+# TaskForge AI — Production Docker Compose (Oracle Osaka ARM64)
+#
+# Deployment topology (DEP-1):
+#   Windows --(SSH via VMISS Tokyo)--> Osaka 127.0.0.1:8080 --> edge (Nginx+Vue3)
+#     --> backend (FastAPI single-worker + LangGraph Runtime)
+#     --> postgres (16-alpine) & redis (7.4.12-alpine)
+#
+# Security & isolation guarantees:
+# - Dedicated project name, bridge network, and named volumes (isolated from ShopPilot).
+# - PostgreSQL, Redis, and Backend publish NO host ports.
+# - Edge binds ONLY 127.0.0.1:8080 (never 0.0.0.0).
+# - Network taskforge_internal is a standard bridge (NOT internal: true) so Backend
+#   can reach the external Qwen API over outbound HTTPS.
+
+name: taskforge-prod
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set and must not be taskforge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:-taskforge}
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - taskforge_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "1.5"
+    networks:
+      - taskforge_internal
+
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${TASKFORGE_REDIS_PASSWORD:?TASKFORGE_REDIS_PASSWORD must be set}"
+    environment:
+      TASKFORGE_REDIS_PASSWORD: ${TASKFORGE_REDIS_PASSWORD:?TASKFORGE_REDIS_PASSWORD must be set}
+    volumes:
+      - taskforge_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$TASKFORGE_REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+    networks:
+      - taskforge_internal
+
+  backend:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    image: taskforge-ai/backend:prod
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      ENVIRONMENT: production
+      DEBUG: "false"
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      REDIS_URL: "redis://redis:6379/0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    stop_grace_period: 50s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "2.0"
+    networks:
+      - taskforge_internal
+
+  edge:
+    build:
+      context: ../../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api/v1
+    image: taskforge-ai/edge:prod
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    networks:
+      - taskforge_internal
+
+volumes:
+  taskforge_pg_data:
+    name: taskforge_pg_data
+  taskforge_redis_data:
+    name: taskforge_redis_data
+
+networks:
+  taskforge_internal:
+    name: taskforge_internal
+    driver: bridge

@@ -21,6 +21,7 @@ from app.core.config import (
 
 STRONG_SECRET = "unit-test-secret-0123456789abcdef0123456789abcdef"
 STRONG_DATABASE_URL = "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge"
+STRONG_REDIS_PASSWORD = "redis-strong-password-0123456789abcdef"
 PRODUCTION_CORS = "https://app.example.com"
 
 
@@ -39,6 +40,7 @@ def _production(**overrides: object) -> Settings:
         "environment": "production",
         "jwt_secret_key": STRONG_SECRET,
         "database_url": STRONG_DATABASE_URL,
+        "redis_password": STRONG_REDIS_PASSWORD,
         "cors_origins": PRODUCTION_CORS,
     }
     base.update(overrides)
@@ -854,3 +856,156 @@ def test_account_job_retry_must_fit_inside_lease() -> None:
             account_job_lease_seconds=15,
             account_job_retry_backoff_seconds=15,
         )
+
+
+def test_production_rejects_missing_redis_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TASKFORGE_REDIS_PASSWORD", raising=False)
+    settings = Settings(
+        _env_file=None,
+        environment="production",
+        jwt_secret_key=STRONG_SECRET,
+        database_url=STRONG_DATABASE_URL,
+        cors_origins=PRODUCTION_CORS,
+    )
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        settings.validate_security()
+
+
+@pytest.mark.parametrize("bad_password", ["", "   ", "\t\n"])
+def test_production_rejects_empty_redis_password(bad_password: str) -> None:
+    settings = _production(redis_password=bad_password)
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        settings.validate_security()
+
+
+@pytest.mark.parametrize(
+    "bad_password",
+    [
+        "redis",
+        "taskforge",
+        "password",
+        "secret",
+        "default",
+        "placeholder",
+        "change-me",
+        "changeme",
+        "replace-me",
+        "replace-with-strong-random-password",
+    ],
+)
+def test_production_rejects_default_or_placeholder_redis_password(bad_password: str) -> None:
+    settings = _production(redis_password=bad_password)
+    with pytest.raises(SecurityConfigurationError) as excinfo:
+        settings.validate_security()
+    assert str(excinfo.value) == (
+        "TASKFORGE_REDIS_PASSWORD must not use a default or placeholder password in production"
+    )
+
+
+def test_redis_password_error_never_echoes_offending_value() -> None:
+    distinctive = "replace-with-unique-sentinel-99887766"
+    settings = _production(redis_password=distinctive)
+    with pytest.raises(SecurityConfigurationError) as excinfo:
+        settings.validate_security()
+    assert distinctive not in str(excinfo.value)
+
+
+def test_prod_alias_rejects_missing_redis_password() -> None:
+    settings = _production(environment="prod", redis_password="")
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        settings.validate_security()
+
+
+def test_development_and_test_allow_empty_redis_password() -> None:
+    for environment in ("development", "test"):
+        settings = _settings(environment=environment, redis_password="")
+        settings.validate_security()
+
+
+def test_redis_password_is_secret_str_and_redacted() -> None:
+    secret_value = "unique-redis-secret-9876543210zyxwvut"
+    settings = _production(redis_password=secret_value)
+    assert settings.redis_password.get_secret_value() == secret_value
+    assert secret_value not in repr(settings)
+    assert secret_value not in str(settings)
+    assert secret_value not in str(settings.redis_password)
+    assert secret_value not in str(settings.model_dump())
+    assert secret_value not in settings.model_dump_json()
+
+
+def test_redis_password_reads_only_namespaced_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # 1. Only generic REDIS_PASSWORD set in OS env -> ignored, production fails closed.
+    monkeypatch.setenv("REDIS_PASSWORD", STRONG_REDIS_PASSWORD)
+    monkeypatch.delenv("TASKFORGE_REDIS_PASSWORD", raising=False)
+    settings_only_generic = Settings(
+        _env_file=None,
+        environment="production",
+        jwt_secret_key=STRONG_SECRET,
+        database_url=STRONG_DATABASE_URL,
+        cors_origins=PRODUCTION_CORS,
+    )
+    assert settings_only_generic.redis_password.get_secret_value() == ""
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        settings_only_generic.validate_security()
+
+    # 2. Only generic REDIS_PASSWORD in dotenv file -> also ignored, production fails closed.
+    dotenv_generic = tmp_path / ".env.generic"
+    dotenv_generic.write_text(f"REDIS_PASSWORD={STRONG_REDIS_PASSWORD}\n", encoding="utf-8")
+    monkeypatch.delenv("REDIS_PASSWORD", raising=False)
+    settings_dotenv_generic = Settings(
+        _env_file=dotenv_generic,
+        environment="production",
+        jwt_secret_key=STRONG_SECRET,
+        database_url=STRONG_DATABASE_URL,
+        cors_origins=PRODUCTION_CORS,
+    )
+    assert settings_dotenv_generic.redis_password.get_secret_value() == ""
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        settings_dotenv_generic.validate_security()
+
+    # 3. Namespaced TASKFORGE_REDIS_PASSWORD set alongside wrong REDIS_PASSWORD -> succeeds.
+    monkeypatch.setenv("REDIS_PASSWORD", "wrong-global-redis-password")
+    monkeypatch.setenv("TASKFORGE_REDIS_PASSWORD", STRONG_REDIS_PASSWORD)
+    settings_with_ns = Settings(
+        _env_file=None,
+        environment="production",
+        jwt_secret_key=STRONG_SECRET,
+        database_url=STRONG_DATABASE_URL,
+        cors_origins=PRODUCTION_CORS,
+    )
+    assert settings_with_ns.redis_password.get_secret_value() == STRONG_REDIS_PASSWORD
+    settings_with_ns.validate_security()
+
+
+def test_redis_password_model_copy_and_populate_by_name_compatibility() -> None:
+    updated_secret = "updated-redis-secret-0123456789abcdef"
+    settings = _production()
+    copied = settings.model_copy(update={"redis_password": updated_secret})
+    assert copied.redis_password.get_secret_value() == updated_secret
+    assert updated_secret not in repr(copied)
+    assert updated_secret not in str(copied.model_dump())
+
+    # Confirm populate_by_name=True remains intact for other aliased Settings fields.
+    other = _settings(runtime_enabled=True, sse_poll_interval_seconds=2.5)
+    assert other.runtime_enabled is True
+    assert other.sse_poll_interval_seconds == 2.5
+
+
+def test_redis_clients_extract_real_password() -> None:
+    from app.core.redis import RedisClient
+    from app.ratelimit.backend import RedisRateLimitBackend
+
+    settings_with_pw = _production(redis_password=STRONG_REDIS_PASSWORD)
+    client = RedisClient(settings_with_pw)
+    rl_backend = RedisRateLimitBackend(settings_with_pw)
+    assert client.client.connection_pool.connection_kwargs["password"] == STRONG_REDIS_PASSWORD
+    assert rl_backend._client.connection_pool.connection_kwargs["password"] == STRONG_REDIS_PASSWORD
+
+    settings_without_pw = _settings(redis_password="")
+    client_no_pw = RedisClient(settings_without_pw)
+    rl_no_pw = RedisRateLimitBackend(settings_without_pw)
+    assert client_no_pw.client.connection_pool.connection_kwargs.get("password") is None
+    assert rl_no_pw._client.connection_pool.connection_kwargs.get("password") is None

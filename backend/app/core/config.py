@@ -62,6 +62,22 @@ _PLACEHOLDER_DATABASE_PASSWORDS = frozenset(
         "taskforge",
     }
 )
+_PLACEHOLDER_REDIS_PASSWORDS = frozenset(
+    {
+        "change-me",
+        "changeme",
+        "change_me",
+        "default",
+        "example",
+        "password",
+        "placeholder",
+        "redis",
+        "replace-me",
+        "replace_me",
+        "secret",
+        "taskforge",
+    }
+)
 # URL query parameters that can override the effective PostgreSQL identity or
 # connection target. TLS/timeout parameters remain allowed. Names are compared
 # after percent-decoding and case folding.
@@ -120,6 +136,8 @@ class Settings(BaseSettings):
             "TASKFORGE_DISABLE_DOTENV", ""
         ).strip().lower() in {"1", "true", "yes"}:
             values["_env_file"] = None
+        if "redis_password" in values and "taskforge_redis_password" not in values:
+            values["taskforge_redis_password"] = values.pop("redis_password")
         super().__init__(**values)
 
     # Application
@@ -183,9 +201,16 @@ class Settings(BaseSettings):
     )
     # Namespaced on purpose: the shared host/VM environment already defines a
     # global REDIS_PASSWORD for other projects. Reading the generic name would
-    # silently authenticate TaskForge against the wrong instance. Only
-    # TASKFORGE_REDIS_PASSWORD is honored.
-    redis_password: str = Field(default="", validation_alias="TASKFORGE_REDIS_PASSWORD")
+    # silently authenticate TaskForge against the wrong instance. Naming the
+    # backing field ``taskforge_redis_password`` prevents ``populate_by_name``
+    # from falling back to ``REDIS_PASSWORD`` in environment/dotenv sources;
+    # Python callers keep using the ``redis_password`` property/kwarg.
+    taskforge_redis_password: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias="TASKFORGE_REDIS_PASSWORD",
+        repr=False,
+        exclude=True,
+    )
 
     # JWT
     # Empty by default: there is no usable public default. validate_security()
@@ -700,16 +725,28 @@ class Settings(BaseSettings):
     def redis_url(self, value: str) -> None:
         self.redis_url_secret = SecretStr(str(value))
 
+    @property
+    def redis_password(self) -> SecretStr:
+        """Return the namespaced Redis password SecretStr."""
+        return self.taskforge_redis_password
+
+    @redis_password.setter
+    def redis_password(self, value: SecretStr | str) -> None:
+        self.taskforge_redis_password = (
+            value if isinstance(value, SecretStr) else SecretStr(str(value))
+        )
+
     def model_copy(
         self, *, update: Mapping[str, Any] | None = None, deep: bool = False
     ) -> Settings:
-        """Keep legacy ``database_url``/``redis_url`` model_copy updates working.
+        """Keep legacy ``database_url``/``redis_url``/``redis_password`` updates working.
 
-        The secret fields are named ``*_secret`` so Settings repr and
-        serialization never include them; scripts and tests historically used
-        the public names in model_copy updates.
+        The secret fields are excluded from Settings repr and serialization;
+        scripts and tests continue to use the public names in model_copy updates.
         """
-        if update is not None and ("database_url" in update or "redis_url" in update):
+        if update is not None and (
+            "database_url" in update or "redis_url" in update or "redis_password" in update
+        ):
             normalized = dict(update)
             if "database_url" in normalized:
                 value = normalized.pop("database_url")
@@ -724,6 +761,11 @@ class Settings(BaseSettings):
                     redis_value
                     if isinstance(redis_value, SecretStr)
                     else SecretStr(str(redis_value))
+                )
+            if "redis_password" in normalized:
+                redis_pw = normalized.pop("redis_password")
+                normalized["taskforge_redis_password"] = (
+                    redis_pw if isinstance(redis_pw, SecretStr) else SecretStr(str(redis_pw))
                 )
             update = normalized
         return super().model_copy(update=update, deep=deep)
@@ -787,6 +829,7 @@ class Settings(BaseSettings):
             if not self.rate_limit_enabled:
                 raise SecurityConfigurationError("RATE_LIMIT_ENABLED must be true in production")
             self._validate_production_database_credentials()
+            self._validate_production_redis_password()
 
     def validate_for_production(self) -> None:
         """Backward-compatible alias for validate_security()."""
@@ -989,6 +1032,19 @@ class Settings(BaseSettings):
         ):
             raise SecurityConfigurationError(
                 "DATABASE_URL must not use a default or placeholder password in production"
+            )
+
+    def _validate_production_redis_password(self) -> None:
+        password = self.redis_password.get_secret_value()
+        if not password or not password.strip():
+            raise SecurityConfigurationError(
+                "TASKFORGE_REDIS_PASSWORD must be explicitly configured in production"
+            )
+        normalized = password.strip().lower()
+        if normalized in _PLACEHOLDER_REDIS_PASSWORDS or _looks_like_placeholder(password):
+            raise SecurityConfigurationError(
+                "TASKFORGE_REDIS_PASSWORD must not use a default or placeholder "
+                "password in production"
             )
 
 

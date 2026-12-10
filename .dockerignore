@@ -1,0 +1,56 @@
+# Git & editor metadata
+.git
+.gitignore
+.idea
+.vscode
+*.swp
+.DS_Store
+Thumbs.db
+
+# Secrets & environment files (NEVER enter build context)
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.p12
+
+# Python virtualenvs, caches & tests
+.venv
+**/.venv
+venv
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+**/.pytest_cache
+.mypy_cache
+**/.mypy_cache
+.ruff_cache
+**/.ruff_cache
+.coverage
+htmlcov
+.pgdata
+pgdata
+**/*.sqlite
+**/*.sqlite3
+
+# Node & frontend build/test artifacts
+node_modules
+**/node_modules
+frontend/dist
+frontend/.vite
+frontend/test-results
+frontend/playwright-report
+frontend/coverage
+frontend/.e2e-db-url
+
+# Docs, logs & local test outputs
+docs
+*.log
+**/*.log
+backend/tests
+backend/scripts
+backend/test-results
+storage
+data

@@ -9,7 +9,7 @@ from app.core.config import Settings
 
 class RedisClient:
     def __init__(self, settings: Settings) -> None:
-        password = settings.redis_password or None
+        password = settings.redis_password.get_secret_value() or None
         # Annotation is a string (PEP 563); Redis is not subscriptable at runtime.
         self._client: aioredis.Redis[str] = aioredis.from_url(
             settings.redis_url,

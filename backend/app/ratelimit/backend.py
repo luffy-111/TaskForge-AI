@@ -103,7 +103,7 @@ class RedisRateLimitBackend:
             "aioredis.Redis[bytes]",
             aioredis.from_url(
                 settings.redis_url,
-                password=settings.redis_password or None,
+                password=settings.redis_password.get_secret_value() or None,
                 decode_responses=False,
                 socket_timeout=self._timeout,
                 socket_connect_timeout=self._timeout,

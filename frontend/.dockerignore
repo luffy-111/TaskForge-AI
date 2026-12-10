@@ -1,0 +1,18 @@
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Dependencies, build & test artifacts
+node_modules
+dist
+.vite
+test-results
+playwright-report
+coverage
+.e2e-db-url
+tests
+*.log
+.idea
+.vscode

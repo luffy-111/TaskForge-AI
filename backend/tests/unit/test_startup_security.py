@@ -6,6 +6,10 @@ the first statement in the lifespan, before any resource is constructed.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
+import httpx
 import pytest
 from starlette.middleware.cors import CORSMiddleware
 
@@ -14,6 +18,7 @@ from app.main import create_app
 
 STRONG_SECRET = "startup-test-secret-0123456789abcdef0123456789abcdef"
 STRONG_DATABASE_URL = "postgresql+asyncpg://app:strong-password-123@db:5432/taskforge"
+STRONG_REDIS_PASSWORD = "startup-redis-password-0123456789abcdef"
 PRODUCTION_CORS = "https://app.example.com"
 
 
@@ -23,6 +28,7 @@ def _production(**overrides: object) -> Settings:
         "environment": "production",
         "jwt_secret_key": STRONG_SECRET,
         "database_url": STRONG_DATABASE_URL,
+        "redis_password": STRONG_REDIS_PASSWORD,
         "cors_origins": PRODUCTION_CORS,
     }
     base.update(overrides)
@@ -214,3 +220,112 @@ def test_test_configuration_passes_validation() -> None:
         cors_origins="http://testserver",
     )
     settings.validate_security()
+
+
+async def test_missing_production_redis_password_fails_before_any_resource(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed: list[str] = []
+
+    def _record_database(*_args: object, **_kwargs: object) -> None:
+        constructed.append("database")
+
+    def _record_redis(*_args: object, **_kwargs: object) -> None:
+        constructed.append("redis")
+
+    monkeypatch.setattr("app.main.Database", _record_database)
+    monkeypatch.setattr("app.main.RedisClient", _record_redis)
+    settings = _production(redis_password="")
+
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        await _start(settings)
+
+    assert constructed == []
+
+
+async def test_production_disables_all_api_docs_endpoints() -> None:
+    app = create_app(_production())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            response = await client.get(path)
+            assert response.status_code == 404, f"{path} should return 404 in production"
+
+
+@pytest.mark.parametrize("environment", ["development", "test"])
+async def test_non_production_keeps_api_docs_endpoints(environment: str) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment=environment,
+        jwt_secret_key=STRONG_SECRET,
+    )
+    app = create_app(settings)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            response = await client.get(path)
+            assert response.status_code == 200, f"{path} should remain 200 in {environment}"
+
+
+async def test_only_generic_redis_password_env_fails_production_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    constructed: list[str] = []
+
+    def _record_database(*_args: object, **_kwargs: object) -> None:
+        constructed.append("database")
+
+    def _record_redis(*_args: object, **_kwargs: object) -> None:
+        constructed.append("redis")
+
+    monkeypatch.setattr("app.main.Database", _record_database)
+    monkeypatch.setattr("app.main.RedisClient", _record_redis)
+    monkeypatch.setenv("REDIS_PASSWORD", STRONG_REDIS_PASSWORD)
+    monkeypatch.delenv("TASKFORGE_REDIS_PASSWORD", raising=False)
+
+    settings = Settings(
+        _env_file=None,
+        environment="production",
+        jwt_secret_key=STRONG_SECRET,
+        database_url=STRONG_DATABASE_URL,
+        cors_origins=PRODUCTION_CORS,
+    )
+    with pytest.raises(SecurityConfigurationError, match="TASKFORGE_REDIS_PASSWORD"):
+        await _start(settings)
+
+    assert constructed == []
+
+
+def test_edge_nginx_blocks_api_docs_and_preserves_sse_and_spa() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    nginx_conf = (repo_root / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+
+    for doc_path in (
+        "/docs",
+        "/docs/",
+        "/docs/oauth2-redirect",
+        "/redoc",
+        "/redoc/",
+        "/openapi.json",
+    ):
+        pattern = rf"location\s*=\s*{re.escape(doc_path)}\s*\{{\s*return\s+404;\s*\}}"
+        assert re.search(pattern, nginx_conf), f"Missing exact-match 404 block for {doc_path}"
+
+    assert "location ~ ^/api/v1/runs/[^/]+/stream$" in nginx_conf
+    assert "proxy_buffering off;" in nginx_conf
+    assert "proxy_read_timeout 960s;" in nginx_conf
+    assert "proxy_http_version 1.1;" in nginx_conf
+    assert "location /api/" in nginx_conf
+    assert "location /health/" in nginx_conf
+    assert "try_files $uri $uri/ /index.html;" in nginx_conf
+
+
+def test_prod_compose_redis_healthcheck_uses_rediscli_auth_without_argv_password() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    compose_text = (repo_root / "deploy" / "prod" / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "redis-cli -a" not in compose_text
+    assert r"REDISCLI_AUTH=\"$$TASKFORGE_REDIS_PASSWORD\" redis-cli ping" in compose_text
+    assert '"--appendonly"' in compose_text
+    assert '"--requirepass"' in compose_text
