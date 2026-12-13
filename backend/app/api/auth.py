@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, get_settings
 from app.core.config import Settings
+from app.core.exceptions import PermissionDeniedError
 from app.core.responses import success
 from app.models.user import User
 from app.schemas.auth import (
@@ -39,6 +40,8 @@ async def register(
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
+    if not settings.is_public_registration_enabled:
+        raise PermissionDeniedError("Public registration is disabled")
     service = AuthService(db, settings)
     user = await service.register(
         email=str(payload.email), password=payload.password, nickname=payload.nickname

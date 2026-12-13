@@ -225,6 +225,11 @@ class Settings(BaseSettings):
     login_max_failures: int = 5
     login_lockout_minutes: int = 15
     rate_limit_enabled: bool = True
+    # None means environment-derived default: disabled in production, enabled in dev/test.
+    public_registration_enabled: bool | None = Field(
+        default=None,
+        validation_alias="TASKFORGE_PUBLIC_REGISTRATION_ENABLED",
+    )
 
     # Batch 03-B-B pending queue admission. Pending is distinct from the
     # executing concurrency limit (running/waiting_approval).
@@ -785,6 +790,13 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def is_public_registration_enabled(self) -> bool:
+        """Production defaults to closed registration; dev/test remain open unless overridden."""
+        if self.public_registration_enabled is not None:
+            return self.public_registration_enabled
+        return self.environment != "production"
 
     @property
     def environment_explicit(self) -> bool:

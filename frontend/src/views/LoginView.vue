@@ -19,7 +19,7 @@ import { Input } from '@/components/ui/input'
 import AppLogo from '@/components/app/AppLogo.vue'
 import ThemeToggle from '@/components/app/ThemeToggle.vue'
 import { useAuthStore } from '@/stores/auth'
-import { errorMessage } from '@/lib/errors'
+import { errorMessage, isForbidden } from '@/lib/errors'
 import { safeRedirect } from '@/router'
 
 const auth = useAuthStore()
@@ -107,10 +107,14 @@ async function onSubmit(): Promise<void> {
     toast.success('登录成功。')
     await router.push(safeRedirect(route.query.redirect))
   } catch (cause) {
-    serverError.value = errorMessage(
-      cause,
-      mode.value === 'login' ? '登录失败，请稍后重试。' : '注册失败，请稍后重试。',
-    )
+    if (mode.value === 'register' && isForbidden(cause)) {
+      serverError.value = '当前环境已关闭公开注册，请联系管理员开通账号。'
+    } else {
+      serverError.value = errorMessage(
+        cause,
+        mode.value === 'login' ? '登录失败，请稍后重试。' : '注册失败，请稍后重试。',
+      )
+    }
   } finally {
     loading.value = false
   }
