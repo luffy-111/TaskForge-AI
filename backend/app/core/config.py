@@ -328,6 +328,18 @@ class Settings(BaseSettings):
     # CORS
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
 
+    # Reverse-proxy trust boundary (REV-P2-04). Disabled by default so forged
+    # X-Forwarded-For / X-Forwarded-Proto headers are ignored unless explicitly
+    # enabled with a narrow IP/CIDR allowlist (never '*').
+    proxy_headers_enabled: bool = Field(
+        default=False,
+        validation_alias="TASKFORGE_PROXY_HEADERS_ENABLED",
+    )
+    forwarded_allow_ips: str = Field(
+        default="",
+        validation_alias="TASKFORGE_FORWARDED_ALLOW_IPS",
+    )
+
     # Execution (declared limits only; runtime is a later phase)
     max_concurrent_tasks: int = 5
     max_user_concurrent: int = 3
@@ -821,6 +833,7 @@ class Settings(BaseSettings):
             )
         self._validate_jwt_secret()
         self._validate_cors_origins()
+        self._validate_proxy_headers()
         if self.environment == "production":
             if self.debug:
                 raise SecurityConfigurationError("DEBUG must be false in production")
@@ -1046,6 +1059,27 @@ class Settings(BaseSettings):
                 "TASKFORGE_REDIS_PASSWORD must not use a default or placeholder "
                 "password in production"
             )
+
+    def _validate_proxy_headers(self) -> None:
+        from app.core.proxy_headers import parse_trusted_proxy_networks
+
+        raw = self.forwarded_allow_ips.strip()
+        if not self.proxy_headers_enabled:
+            if raw:
+                try:
+                    parse_trusted_proxy_networks(raw)
+                except ValueError as exc:
+                    raise SecurityConfigurationError(str(exc)) from None
+            return
+        if not raw:
+            raise SecurityConfigurationError(
+                "TASKFORGE_FORWARDED_ALLOW_IPS must be explicitly configured when "
+                "TASKFORGE_PROXY_HEADERS_ENABLED is true"
+            )
+        try:
+            parse_trusted_proxy_networks(raw)
+        except ValueError as exc:
+            raise SecurityConfigurationError(str(exc)) from None
 
 
 @lru_cache(maxsize=1)

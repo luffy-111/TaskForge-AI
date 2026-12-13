@@ -33,6 +33,7 @@ from app.core.database import Database
 from app.core.db_errors import database_error_label, is_transient_database_error
 from app.core.exceptions import AppError, RateLimitedError
 from app.core.logging import configure_logging
+from app.core.proxy_headers import TrustedProxyHeadersMiddleware, parse_trusted_proxy_networks
 from app.core.redis import RedisClient
 from app.core.responses import failure
 from app.ratelimit.headers import rate_limit_headers
@@ -265,6 +266,15 @@ def create_app(
         ],
         max_age=3600,
     )
+    if app_settings.proxy_headers_enabled:
+        trusted_networks = parse_trusted_proxy_networks(app_settings.forwarded_allow_ips)
+        if trusted_networks:
+            # Outermost middleware: resolves scope["client"]/scope["scheme"]
+            # from trusted reverse-proxy peers BEFORE IPRateLimitMiddleware runs.
+            app.add_middleware(
+                TrustedProxyHeadersMiddleware,
+                trusted_networks=trusted_networks,
+            )
 
     # ---- exception handlers -------------------------------------------------
     @app.exception_handler(AppError)

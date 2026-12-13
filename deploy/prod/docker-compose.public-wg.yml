@@ -1,0 +1,40 @@
+# TaskForge AI — Opt-In Public WireGuard Ingress Override (DEP-2B-2)
+#
+# NOT active by default. Usage ONLY after DEP-2B-2 prerequisites (Cloudflare,
+# Tokyo Nginx vhost, Osaka DOCKER-USER/UFW rules, and live peer-IP verification):
+#
+#   docker compose \
+#     -f deploy/prod/docker-compose.yml \
+#     -f deploy/prod/docker-compose.public-wg.yml \
+#     --env-file deploy/prod/.env up -d
+#
+# Network planning:
+# - Uses dedicated /24 subnet 172.28.240.0/24 (non-overlapping with Osaka's
+#   172.17-172.20/16 bridges) and pins Edge to static IP 172.28.240.10.
+# - Backend trusts ONLY the single fixed Edge IP 172.28.240.10 (never '/16' or '*').
+# - Preserves named volumes taskforge_pg_data and taskforge_redis_data intact.
+
+services:
+  backend:
+    environment:
+      TASKFORGE_PROXY_HEADERS_ENABLED: "true"
+      TASKFORGE_FORWARDED_ALLOW_IPS: "172.28.240.10"
+
+  edge:
+    ports:
+      - "127.0.0.1:8081:80"
+      - "10.66.0.2:8081:80"
+    volumes:
+      - ./nginx/edge-wg-realip.conf:/etc/nginx/conf.d/edge-realip.conf:ro
+    networks:
+      taskforge_internal:
+        ipv4_address: 172.28.240.10
+
+networks:
+  taskforge_internal:
+    name: taskforge_internal
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.240.0/24
+          gateway: 172.28.240.1
