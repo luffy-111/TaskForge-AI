@@ -1,14 +1,14 @@
 # TaskForge AI — Production Docker Compose (Oracle Osaka ARM64)
 #
 # Deployment topology (DEP-1):
-#   Windows --(SSH via VMISS Tokyo)--> Osaka 127.0.0.1:8080 --> edge (Nginx+Vue3)
+#   Windows --(SSH via VMISS Tokyo)--> Osaka 127.0.0.1:8081 --> edge (Nginx+Vue3)
 #     --> backend (FastAPI single-worker + LangGraph Runtime)
 #     --> postgres (16-alpine) & redis (7.4.12-alpine)
 #
 # Security & isolation guarantees:
 # - Dedicated project name, bridge network, and named volumes (isolated from ShopPilot).
 # - PostgreSQL, Redis, and Backend publish NO host ports.
-# - Edge binds ONLY 127.0.0.1:8080 (never 0.0.0.0).
+# - Edge binds ONLY 127.0.0.1:8081 (never 0.0.0.0; avoids ShopPilot on 8080).
 # - Network taskforge_internal is a standard bridge (NOT internal: true) so Backend
 #   can reach the external Qwen API over outbound HTTPS.
 
@@ -116,7 +116,7 @@ services:
     image: taskforge-ai/edge:prod
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8081:80"
     depends_on:
       backend:
         condition: service_healthy

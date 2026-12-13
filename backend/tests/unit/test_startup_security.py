@@ -329,3 +329,5 @@ def test_prod_compose_redis_healthcheck_uses_rediscli_auth_without_argv_password
     assert r"REDISCLI_AUTH=\"$$TASKFORGE_REDIS_PASSWORD\" redis-cli ping" in compose_text
     assert '"--appendonly"' in compose_text
     assert '"--requirepass"' in compose_text
+    assert '"127.0.0.1:8081:80"' in compose_text
+    assert "127.0.0.1:8080:80" not in compose_text

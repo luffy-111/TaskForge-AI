@@ -1,6 +1,6 @@
 # TaskForge AI — 生产部署运行手册（Oracle Osaka ARM64）
 
-> 适用形态：单实例、单 Uvicorn Worker、内网 SSH 隧道访问（Windows → VMISS Tokyo → Oracle Osaka `127.0.0.1:8080`）。
+> 适用形态：单实例、单 Uvicorn Worker、内网 SSH 隧道访问（Windows → VMISS Tokyo → Oracle Osaka `127.0.0.1:8081`）。
 > 隔离原则：与同机既有 ShopPilot AI 完全隔离（独立目录、独立 Compose Project、独立网络与数据卷），绝不触碰 `/opt/shoppilot` 或其任何容器、镜像、卷与网络。
 > 安全约束：不开放公网 80/443/5432/6379/8000；不修改 UFW；不修改 OCI Security List。
 
@@ -160,12 +160,12 @@ docker compose -f deploy/prod/docker-compose.yml ps
 
 ```bash
 # 1. 存活与就绪探针（通过 Edge 反代）
-curl -fsS http://127.0.0.1:8080/health/live
-curl -fsS http://127.0.0.1:8080/health/ready
+curl -fsS http://127.0.0.1:8081/health/live
+curl -fsS http://127.0.0.1:8081/health/ready
 
 # 2. 确认生产 API 文档在 Edge 与 Backend 双层全部关闭（均应返回真实 HTTP 404，而非 SPA index.html）
 for p in /docs /docs/ /redoc /redoc/ /openapi.json; do
-  code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8080${p}")
+  code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8081${p}")
   echo "edge ${p} -> HTTP ${code}"
 done
 docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env exec -T backend \
@@ -180,27 +180,27 @@ for p in ('/docs', '/redoc', '/openapi.json'):
         assert e.code == 404
 "
 
-# 3. 确认仅 127.0.0.1:8080 暴露，PG/Redis/Backend 无宿主机监听
-ss -lntup | grep -E '8080|8000|5432|6379'
+# 3. 确认 TaskForge 仅暴露 127.0.0.1:8081，PG/Redis/Backend 无宿主机端口映射
+ss -lntup | grep -E ':(8081|5432)\b'
+docker compose -f deploy/prod/docker-compose.yml ps
 ```
 
 预期：
 - `/health/ready` 返回 HTTP `200`，`postgres`、`redis`、`checkpoint` 均为 `"ok"`；
 - `/docs`、`/redoc`、`/openapi.json` 均为 HTTP `404`；
-- 宿主机仅见 `127.0.0.1:8080`，不见 `0.0.0.0:8080`、`:5432`、`:6379`、`:8000`。
+- 宿主机仅见 `127.0.0.1:8081`（不见 `0.0.0.0:8081` 或 `:5432`），`docker compose ps` 中 `postgres`/`redis`/`backend` 均无宿主机端口映射。
 
 ---
 
 ## 10. SSH 隧道访问
 
-不开放公网端口。在 Windows 本机通过既有 FinalShell（Windows → VMISS Tokyo → Oracle Osaka）或 OpenSSH 本地端口转发将大阪 `127.0.0.1:8080` 映射至本机（例如 `127.0.0.1:18080`）：
+不开放公网端口。在 Windows 本机通过既有 SSH 中转别名 `osaka-via-tokyo`（Windows → VMISS Tokyo → Oracle Osaka）将大阪 `127.0.0.1:8081` 映射至本机（例如 `127.0.0.1:18081`）：
 
 ```powershell
-# 示例（复用既有 FinalShell 127.0.0.1:2222 隧道）
-ssh -N -L 127.0.0.1:18080:127.0.0.1:8080 -p 2222 -i "$env:USERPROFILE\.ssh\OCI-Osaka\oci_osaka.key" ubuntu@127.0.0.1
+ssh -N -L 127.0.0.1:18081:127.0.0.1:8081 osaka-via-tokyo
 ```
 
-随后在本机浏览器访问 `http://127.0.0.1:18080/`。
+随后在本机浏览器访问 `http://127.0.0.1:18081/`。
 
 ---
 
@@ -280,7 +280,7 @@ docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env up 
 
 ## 15. 未来开放公网 HTTPS 前的必做安全门禁（REV-P2-04）
 
-当前 DEP-1 / DEP-2 冻结形态为**内网 `127.0.0.1:8080` + SSH 隧道访问**（不开放公网 80/443，不提供公网多用户并发接入），Backend 未开启 `--proxy-headers`，`IPRateLimitMiddleware` 直接读取连接侧 ASGI `client`。
+当前 DEP-1 / DEP-2 冻结形态为**内网 `127.0.0.1:8081` + SSH 隧道访问**（不开放公网 80/443，不提供公网多用户并发接入），Backend 未开启 `--proxy-headers`，`IPRateLimitMiddleware` 直接读取连接侧 ASGI `client`。
 
 若后续阶段计划将服务切换为**公网多用户 HTTPS 暴露**，在开放公网流量前**必须**先完成以下四项工作并通过独立安全验收：
 
