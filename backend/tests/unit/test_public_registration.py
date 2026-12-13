@@ -80,7 +80,7 @@ async def test_register_endpoint_returns_403_when_disabled_in_production() -> No
         )
     assert response.status_code == 403
     body = response.json()
-    assert body["code"] == 40301
+    assert body["code"] == 40302
     assert "disabled" in body["message"].lower()
 
 

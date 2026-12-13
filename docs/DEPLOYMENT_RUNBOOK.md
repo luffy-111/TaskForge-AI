@@ -290,14 +290,14 @@ docker compose -f deploy/prod/docker-compose.yml --env-file deploy/prod/.env up 
 
 1. **Cloudflare 原始连接校验（A1）**：东京模板 [deploy/prod/nginx/tokyo-task.wgqiang.com.conf.example](../deploy/prod/nginx/tokyo-task.wgqiang.com.conf.example) 通过 `geo $realip_remote_addr $taskforge_cf_peer` 对**原始 TCP 对端 IP**（而非被 `real_ip` 改写后的 `$remote_addr`）校验 Cloudflare 官方 CIDR，非 Cloudflare 直连立即返回 `403`；仅对合法 Cloudflare 对端启用 `real_ip_header CF-Connecting-IP;` 并**覆写** `X-Forwarded-For $remote_addr`。
 2. **Docker 端口与 `DOCKER-USER` 访问边界（A2）**：Docker 发布端口经 `nat PREROUTING` 与 `filter FORWARD` 绕过宿主机 UFW `INPUT`。因此 `10.66.0.2:8081:80` 仅存于显式 opt-in 覆盖文件 [deploy/prod/docker-compose.public-wg.yml](../deploy/prod/docker-compose.public-wg.yml) 中（默认不生效）；DEP-2B-2 启用时须同时配置大阪 UFW `wg0` 规则与 `DOCKER-USER` 链，仅放行来自 `wg0` 且源 IP 为 `10.66.0.1` 的包访问 Edge 80 端口，丢弃其他来源。
-3. **Edge 可信来源最小化（A3）**：默认 [frontend/nginx.conf](../frontend/nginx.conf) 不信任任何代理、直接覆写 `X-Forwarded-For $remote_addr` 并仅对原始对端 `10.66.0.1` 透传 `X-Forwarded-Proto: https`。仅在 DEP-2B-2 实机确认 WireGuard 入站对端 IP 为 `10.66.0.1` 后，才挂载 [deploy/prod/nginx/edge-wg-realip.conf.example](../deploy/prod/nginx/edge-wg-realip.conf.example)（严禁无条件信任 Docker 网关 `172.x.x.1`）。
+3. **Edge 可信来源最小化（A3）**：默认 [frontend/nginx.conf](../frontend/nginx.conf) 不信任任何代理、直接覆写 `X-Forwarded-For $remote_addr`，并通过大小写不敏感正则 `~*^10\.66\.0\.1:https$` 仅对原始对端 `10.66.0.1` 透传 `X-Forwarded-Proto: https`（其他来源或非法协议均 fail-closed 回退为 `$scheme`）。注意：若大阪 Docker 启用 `userland-proxy`，经 `wg0` 入站的连接在容器内看到的 `$realip_remote_addr` 可能被改写为网桥网关；本配置保持 fail-closed，**严禁**为兼容而无条件信任 Docker 网关 `172.x.x.1`。DEP-2B-2 实机须先抓包/查 Nginx 访问日志确认容器内实际对端 IP 为 `10.66.0.1`（必要时评估关闭 `userland-proxy` 或采用受控转发），确认后再挂载 [deploy/prod/nginx/edge-wg-realip.conf.example](../deploy/prod/nginx/edge-wg-realip.conf.example)。
 4. **固定 Edge 单 IP 与网络切换（A4）**：`docker-compose.public-wg.yml` 为 `taskforge_internal` 分配独立 `/24` 子网 `172.28.240.0/24`（避开大阪既有 `172.17-172.20/16`）并固定 Edge 为单 IP `172.28.240.10`；Backend 通过 `TrustedProxyHeadersMiddleware` 仅信任 `TASKFORGE_FORWARDED_ALLOW_IPS=172.28.240.10`（启动时拒绝 `*`、`/16` 与 `0.0.0.0/0`），Uvicorn 保持 `--no-proxy-headers`。
    - **零数据卷损失网络切换**：先执行 `backup-postgres.sh` 备份 → `docker compose -f deploy/prod/docker-compose.yml down`（**严禁加 `-v`**，完整保留 `taskforge_pg_data` 与 `taskforge_redis_data`）→ `docker compose -f deploy/prod/docker-compose.yml -f deploy/prod/docker-compose.public-wg.yml --env-file deploy/prod/.env up -d`。
    - **快速回滚**：东京移除 `task.wgqiang.com.conf` 软链并 `nginx -t && systemctl reload nginx`；大阪执行 `down`（不加 `-v`）并仅以基础 `deploy/prod/docker-compose.yml up -d` 恢复纯 `127.0.0.1:8081` 模式。
 
 ### 15.3 公网注册治理与迁移
 
-- 生产环境默认 `TASKFORGE_PUBLIC_REGISTRATION_ENABLED=false`，`POST /api/v1/auth/register` 返回 `403`。
+- 生产环境默认 `TASKFORGE_PUBLIC_REGISTRATION_ENABLED=false`，`POST /api/v1/auth/register` 返回 HTTP `403`（错误码 `40302`）。
 - 升级至本版本后须执行 `alembic upgrade head`（升级至 `0008_account_create_audit`），再使用 `python -m app.cli.maintenance account create-user` 受控开户。
 
 ### 15.4 公网多层 SSE 验收计划（待 DEP-2B-2 实机验证）

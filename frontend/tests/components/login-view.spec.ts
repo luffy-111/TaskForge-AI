@@ -157,6 +157,48 @@ describe('LoginView', () => {
     await flushPromises()
   })
 
+  it('shows the registration-disabled message on 403 / 40302 without stack traces', async () => {
+    vi.mocked(authApi.register).mockRejectedValue(httpError(403, 40302))
+    const { wrapper } = await mountLogin()
+    await wrapper.findAll('button[role="tab"]')[1]!.trigger('click')
+    await flushPromises()
+    await wrapper.find('#email').setValue('blocked@example.com')
+    await wrapper.find('#password').setValue('Pass1234')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前环境已关闭公开注册，请联系管理员开通账号。')
+    expect(wrapper.text()).not.toContain('AxiosError')
+    expect(wrapper.text()).not.toContain('stack')
+  })
+
+  it('does not misreport generic 403 / 40301 errors as registration disabled', async () => {
+    vi.mocked(authApi.register).mockRejectedValue(httpError(403, 40301))
+    const { wrapper } = await mountLogin()
+    await wrapper.findAll('button[role="tab"]')[1]!.trigger('click')
+    await flushPromises()
+    await wrapper.find('#email').setValue('other@example.com')
+    await wrapper.find('#password').setValue('Pass1234')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('没有权限执行此操作。')
+    expect(wrapper.text()).not.toContain('已关闭公开注册')
+  })
+
+  it('keeps normal login working after a registration-disabled error', async () => {
+    vi.mocked(authApi.register).mockRejectedValue(httpError(403, 40302))
+    const { wrapper, router, auth } = await mountLogin()
+    await wrapper.findAll('button[role="tab"]')[1]!.trigger('click')
+    await flushPromises()
+    await fillAndSubmit(wrapper, 'blocked@example.com', 'Pass1234')
+    expect(wrapper.text()).toContain('当前环境已关闭公开注册，请联系管理员开通账号。')
+
+    await wrapper.findAll('button[role="tab"]')[0]!.trigger('click')
+    await flushPromises()
+    await fillAndSubmit(wrapper, 'user@example.com', 'Pass1234')
+    expect(auth.accessToken).toBe('memory-access-token')
+    expect(router.currentRoute.value.fullPath).toBe('/')
+  })
+
   it('offers the theme control and memory-only session copy', async () => {
     const { wrapper } = await mountLogin()
     expect(wrapper.find('[role="radiogroup"]').exists()).toBe(true)
