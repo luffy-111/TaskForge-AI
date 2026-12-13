@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
 import sys
 import time
@@ -27,7 +28,7 @@ from app.agent.checkpoint import CheckpointManager
 from app.core.config import Settings, get_settings
 from app.core.database import Database
 from app.core.db_errors import is_transient_database_error
-from app.core.exceptions import InvalidStateError, NotFoundError
+from app.core.exceptions import ConflictError, InvalidRequestError, InvalidStateError, NotFoundError
 from app.services.account_lifecycle import (
     AccountLifecyclePreview,
     AccountLifecycleResult,
@@ -131,6 +132,29 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile = actions.add_parser(
         "reconcile-disabled-users",
         help="Create auditable cancellation jobs for historical disabled accounts.",
+    )
+    create_user = actions.add_parser(
+        "create-user",
+        help="Create a user account with immutable audit (password via prompt or stdin).",
+    )
+    create_user.add_argument("--email", required=True)
+    create_user.add_argument("--nickname", default=None)
+    create_user.add_argument("--actor", required=True)
+    create_user.add_argument("--reason", required=True)
+    create_user.add_argument(
+        "--request-id",
+        default=None,
+        help="Optional explicit idempotency boundary (max 128 characters).",
+    )
+    create_user.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read the account password from stdin (one line) instead of interactive getpass.",
+    )
+    create_user.add_argument(
+        "--apply",
+        action="store_true",
+        help="Persist the account and audit event. Without this flag the command is a Dry Run.",
     )
     reconcile.add_argument("--actor", required=True)
     reconcile.add_argument("--reason", required=True)
@@ -298,8 +322,12 @@ def _error_payload(action: str, mode: str, error: Exception) -> dict[str, Any]:
     if isinstance(error, NotFoundError):
         error_type = "not_found"
         retryable = False
-    elif isinstance(error, InvalidStateError):
+    elif isinstance(error, InvalidStateError | ConflictError):
         error_type = "state_conflict"
+        message = str(error)
+        retryable = False
+    elif isinstance(error, InvalidRequestError):
+        error_type = "validation_error"
         message = str(error)
         retryable = False
     else:
@@ -320,9 +348,96 @@ def _error_payload(action: str, mode: str, error: Exception) -> dict[str, Any]:
 def _exit_code(error: Exception) -> int:
     if isinstance(error, NotFoundError):
         return EXIT_NOT_FOUND
-    if isinstance(error, InvalidStateError):
+    if isinstance(error, InvalidStateError | ConflictError):
         return EXIT_STATE_CONFLICT
+    if isinstance(error, InvalidRequestError):
+        return EXIT_PARTIAL
     return EXIT_INTERNAL
+
+
+def _read_secure_password(args: argparse.Namespace) -> str:
+    """Obtain password without accepting plaintext CLI arguments."""
+    if getattr(args, "password_stdin", False):
+        raw = sys.stdin.readline()
+        password = raw.rstrip("\r\n")
+        if not password:
+            raise InvalidRequestError("Password read from stdin must not be empty")
+        return password
+    if not sys.stdin.isatty():
+        raise InvalidRequestError(
+            "Interactive TTY required for password prompt; pass --password-stdin for piped input"
+        )
+    first = getpass.getpass("Password: ")
+    second = getpass.getpass("Confirm password: ")
+    if first != second:
+        raise InvalidRequestError("Password confirmation does not match")
+    if not first:
+        raise InvalidRequestError("Password must not be empty")
+    return first
+
+
+async def _run_create_user(
+    args: argparse.Namespace, settings: Settings
+) -> tuple[int, dict[str, Any]]:
+    mode = "apply" if args.apply else "dry_run"
+    password: str | None = None
+    if args.apply:
+        try:
+            password = _read_secure_password(args)
+        except InvalidRequestError as exc:
+            return _exit_code(exc), _error_payload("create_user", mode, exc)
+
+    database = Database(settings)
+    try:
+        async with asyncio.timeout(CLI_TIMEOUT_SECONDS):
+            async with database.session_factory() as session:
+                service = AccountLifecycleService(session)
+                try:
+                    if not args.apply:
+                        preview = await service.preview_create_user(
+                            email=args.email,
+                            nickname=args.nickname,
+                        )
+                        await session.rollback()
+                        return EXIT_OK, {
+                            "command": "create_user",
+                            "mode": mode,
+                            "ok": True,
+                            "preview": {
+                                "email_exists": preview.email_exists,
+                                "would_create": preview.would_create,
+                                "blocked_reason": preview.blocked_reason,
+                            },
+                        }
+
+                    assert password is not None
+                    result = await service.create_user(
+                        email=args.email,
+                        password=password,
+                        nickname=args.nickname,
+                        actor_id=args.actor,
+                        reason=args.reason,
+                        operation_id=getattr(args, "request_id", None),
+                    )
+                    await session.commit()
+                    return EXIT_OK, {
+                        "command": "create_user",
+                        "mode": mode,
+                        "ok": True,
+                        "result": _result_payload(result),
+                    }
+                except Exception as exc:
+                    await session.rollback()
+                    return _exit_code(exc), _error_payload("create_user", mode, exc)
+    except TimeoutError:
+        return EXIT_INTERNAL, {
+            "command": "create_user",
+            "mode": mode,
+            "ok": False,
+            "error": {"type": "timeout", "message": "operation timed out", "retryable": True},
+        }
+    finally:
+        await database.dispose()
 
 
 async def _run_retention(
@@ -627,6 +742,8 @@ async def _dispatch_command(
         return await _run_jobs(args, settings)
     if namespace == "account" and args.command == "reconcile-disabled-users":
         return await _run_reconcile(args, settings)
+    if namespace == "account" and args.command == "create-user":
+        return await _run_create_user(args, settings)
     action = COMMAND_ACTIONS[args.command]
     mode = "apply" if args.apply else "dry_run"
     database = Database(settings)

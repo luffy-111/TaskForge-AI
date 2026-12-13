@@ -6,11 +6,15 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
     AccountLockedError,
+    ConflictError,
     InvalidCredentialsError,
+    InvalidRequestError,
     InvalidStateError,
     InvalidTokenError,
     NotFoundError,
@@ -21,6 +25,7 @@ from app.models.user import User
 from app.repositories.account_lifecycle import AccountLifecycleRepository
 from app.repositories.refresh_session import RefreshSessionRepository
 from app.repositories.user import UserRepository
+from app.schemas.auth import RegisterRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +52,13 @@ class AccountLifecyclePreview:
     unfinished_jobs: int
 
 
+@dataclass(frozen=True, slots=True)
+class AccountCreatePreview:
+    email_exists: bool
+    would_create: bool
+    blocked_reason: str | None = None
+
+
 class AccountLifecycleService:
     """Transactional account state operations.
 
@@ -71,6 +83,97 @@ class AccountLifecycleService:
             deleted=user.deleted_at is not None,
             active_sessions=await self.refresh_sessions.count_active_for_user(user.id),
             unfinished_jobs=await self.lifecycle.count_unfinished_jobs(user.id),
+        )
+
+    @staticmethod
+    def _validate_create_payload(
+        *, email: str, password: str, nickname: str | None
+    ) -> tuple[str, str, str | None]:
+        try:
+            validated = RegisterRequest(
+                email=email.strip(),
+                password=password,
+                nickname=nickname.strip() if nickname is not None and nickname.strip() else None,
+            )
+        except ValidationError as exc:
+            # Never echo raw password values in validation error messages.
+            fields = sorted({str(err["loc"][0]) for err in exc.errors() if err.get("loc")})
+            raise InvalidRequestError(
+                f"Invalid account creation input ({', '.join(fields) or 'validation failed'})"
+            ) from None
+        return str(validated.email).strip().lower(), validated.password, validated.nickname
+
+    async def preview_create_user(
+        self,
+        *,
+        email: str,
+        nickname: str | None = None,
+    ) -> AccountCreatePreview:
+        normalized_email, _, _ = self._validate_create_payload(
+            email=email,
+            password="DryRunPlaceholder1",
+            nickname=nickname,
+        )
+        existing = await self.users.get_by_email(normalized_email)
+        if existing is not None:
+            return AccountCreatePreview(
+                email_exists=True,
+                would_create=False,
+                blocked_reason="email already registered",
+            )
+        return AccountCreatePreview(email_exists=False, would_create=True, blocked_reason=None)
+
+    async def create_user(
+        self,
+        *,
+        email: str,
+        password: str,
+        nickname: str | None,
+        actor_id: str,
+        reason: str,
+        operation_id: str | None = None,
+    ) -> AccountLifecycleResult:
+        normalized_email, valid_password, valid_nickname = self._validate_create_payload(
+            email=email,
+            password=password,
+            nickname=nickname,
+        )
+        existing = await self.users.get_by_email(normalized_email)
+        if existing is not None:
+            raise ConflictError("Email already registered")
+        try:
+            user = await self.users.create(
+                email=normalized_email,
+                password_hash=hash_password(valid_password),
+                nickname=valid_nickname,
+            )
+        except IntegrityError as exc:
+            raise ConflictError("Email already registered") from exc
+        audit = await self.lifecycle.add_audit(
+            AccountAuditEvent(
+                user_id=user.id,
+                actor_type="cli",
+                actor_id=actor_id,
+                action="create_user",
+                reason=reason,
+                old_status="active",
+                new_status="active",
+                old_token_version=0,
+                new_token_version=0,
+                revoked_session_count=0,
+                operation_id=operation_id,
+            )
+        )
+        return AccountLifecycleResult(
+            user_id=user.id,
+            action="create_user",
+            changed=True,
+            old_status="active",
+            new_status="active",
+            old_token_version=0,
+            new_token_version=0,
+            revoked_session_count=0,
+            audit_event_id=audit.id,
         )
 
     async def disable_user(
