@@ -1072,7 +1072,15 @@ class Settings(BaseSettings):
                 "password in production"
             )
 
-    def _validate_proxy_headers(self) -> None:
+    def resolve_trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Validate and parse ``TASKFORGE_FORWARDED_ALLOW_IPS`` once.
+
+        Always raises ``SecurityConfigurationError`` on invalid, wildcard,
+        overly broad, or missing-when-enabled allowlists so ``create_app()``
+        and ``validate_security()`` share a single fail-closed contract.
+        """
         from app.core.proxy_headers import parse_trusted_proxy_networks
 
         raw = self.forwarded_allow_ips.strip()
@@ -1082,16 +1090,19 @@ class Settings(BaseSettings):
                     parse_trusted_proxy_networks(raw)
                 except ValueError as exc:
                     raise SecurityConfigurationError(str(exc)) from None
-            return
+            return ()
         if not raw:
             raise SecurityConfigurationError(
                 "TASKFORGE_FORWARDED_ALLOW_IPS must be explicitly configured when "
                 "TASKFORGE_PROXY_HEADERS_ENABLED is true"
             )
         try:
-            parse_trusted_proxy_networks(raw)
+            return parse_trusted_proxy_networks(raw)
         except ValueError as exc:
             raise SecurityConfigurationError(str(exc)) from None
+
+    def _validate_proxy_headers(self) -> None:
+        self.resolve_trusted_proxy_networks()
 
 
 @lru_cache(maxsize=1)
