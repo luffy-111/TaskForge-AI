@@ -225,6 +225,11 @@ class Settings(BaseSettings):
     login_max_failures: int = 5
     login_lockout_minutes: int = 15
     rate_limit_enabled: bool = True
+    # None means environment-derived default: disabled in production, enabled in dev/test.
+    public_registration_enabled: bool | None = Field(
+        default=None,
+        validation_alias="TASKFORGE_PUBLIC_REGISTRATION_ENABLED",
+    )
 
     # Batch 03-B-B pending queue admission. Pending is distinct from the
     # executing concurrency limit (running/waiting_approval).
@@ -327,6 +332,18 @@ class Settings(BaseSettings):
 
     # CORS
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
+
+    # Reverse-proxy trust boundary (REV-P2-04). Disabled by default so forged
+    # X-Forwarded-For / X-Forwarded-Proto headers are ignored unless explicitly
+    # enabled with a narrow IP/CIDR allowlist (never '*').
+    proxy_headers_enabled: bool = Field(
+        default=False,
+        validation_alias="TASKFORGE_PROXY_HEADERS_ENABLED",
+    )
+    forwarded_allow_ips: str = Field(
+        default="",
+        validation_alias="TASKFORGE_FORWARDED_ALLOW_IPS",
+    )
 
     # Execution (declared limits only; runtime is a later phase)
     max_concurrent_tasks: int = 5
@@ -775,6 +792,13 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     @property
+    def is_public_registration_enabled(self) -> bool:
+        """Production defaults to closed registration; dev/test remain open unless overridden."""
+        if self.public_registration_enabled is not None:
+            return self.public_registration_enabled
+        return self.environment != "production"
+
+    @property
     def environment_explicit(self) -> bool:
         """Whether ENVIRONMENT was supplied by the operator, not defaulted."""
         return "environment" in self.model_fields_set
@@ -821,6 +845,7 @@ class Settings(BaseSettings):
             )
         self._validate_jwt_secret()
         self._validate_cors_origins()
+        self._validate_proxy_headers()
         if self.environment == "production":
             if self.debug:
                 raise SecurityConfigurationError("DEBUG must be false in production")
@@ -1046,6 +1071,38 @@ class Settings(BaseSettings):
                 "TASKFORGE_REDIS_PASSWORD must not use a default or placeholder "
                 "password in production"
             )
+
+    def resolve_trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Validate and parse ``TASKFORGE_FORWARDED_ALLOW_IPS`` once.
+
+        Always raises ``SecurityConfigurationError`` on invalid, wildcard,
+        overly broad, or missing-when-enabled allowlists so ``create_app()``
+        and ``validate_security()`` share a single fail-closed contract.
+        """
+        from app.core.proxy_headers import parse_trusted_proxy_networks
+
+        raw = self.forwarded_allow_ips.strip()
+        if not self.proxy_headers_enabled:
+            if raw:
+                try:
+                    parse_trusted_proxy_networks(raw)
+                except ValueError as exc:
+                    raise SecurityConfigurationError(str(exc)) from None
+            return ()
+        if not raw:
+            raise SecurityConfigurationError(
+                "TASKFORGE_FORWARDED_ALLOW_IPS must be explicitly configured when "
+                "TASKFORGE_PROXY_HEADERS_ENABLED is true"
+            )
+        try:
+            return parse_trusted_proxy_networks(raw)
+        except ValueError as exc:
+            raise SecurityConfigurationError(str(exc)) from None
+
+    def _validate_proxy_headers(self) -> None:
+        self.resolve_trusted_proxy_networks()
 
 
 @lru_cache(maxsize=1)

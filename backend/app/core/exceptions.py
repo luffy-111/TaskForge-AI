@@ -72,6 +72,12 @@ class PermissionDeniedError(AppError):
     message = "Access denied"
 
 
+class RegistrationDisabledError(AppError):
+    status_code = 403
+    code = 40302
+    message = "Public registration is disabled"
+
+
 class NotFoundError(AppError):
     status_code = 404
     code = 40401

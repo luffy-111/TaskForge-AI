@@ -74,6 +74,27 @@ uv run python -m app.cli.maintenance <namespace> <command> [options]
 所有账号命令要求 `--actor` 与 `--reason`，写入不可变审计；不得使用人工 SQL
 替代。
 
+### 2.0 受控创建账号（关闭公开注册后的运维开户）
+
+```text
+# Dry Run：校验邮箱格式并检查重复，不写入任何数据
+uv run python -m app.cli.maintenance account create-user \
+  --email user@example.com --nickname "Operator" \
+  --actor operator --reason "controlled onboarding"
+
+# 实际开户（交互式 getpass 安全输入密码，禁止明文命令行传参）
+uv run python -m app.cli.maintenance account create-user \
+  --email user@example.com --nickname "Operator" \
+  --actor operator --reason "controlled onboarding" --apply
+
+# 自动化管道场景（通过标准输入提供单行密码，绝不传入命令行参数）
+printf '%s\n' "$PASSWORD" | uv run python -m app.cli.maintenance account create-user \
+  --email user@example.com --actor operator --reason "controlled onboarding" \
+  --password-stdin --apply
+```
+
+行为：复用注册域邮箱规范化与密码强度校验（≥8 位且含字母与数字），以 Argon2 哈希存储，在同一事务内写入 `users` 与不可变 `account_audit_events(action='create_user')`。重复邮箱返回 `EXIT_STATE_CONFLICT (4)`，非法邮箱或弱密码返回 `EXIT_PARTIAL (2)`；输出 JSON 不含密码、Token 或邮箱明文。
+
 ### 2.1 禁用账号
 
 ```text

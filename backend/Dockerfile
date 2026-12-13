@@ -46,5 +46,6 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=5 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
 
 # Single-instance, single-worker Uvicorn with FastAPI lifespan enabled (never --lifespan off).
+# Proxy headers are governed exclusively by TrustedProxyHeadersMiddleware (--no-proxy-headers).
 # Graceful shutdown window (40s) accommodates TASKFORGE_SHUTDOWN_TIMEOUT_SECONDS=30 + SSE drain.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--timeout-graceful-shutdown", "40"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-proxy-headers", "--timeout-graceful-shutdown", "40"]

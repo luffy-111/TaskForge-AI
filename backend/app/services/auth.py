@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
+from app.core.email import normalize_email
 from app.core.exceptions import (
     AccountLockedError,
     ConflictError,
@@ -67,12 +68,13 @@ class AuthService:
 
     # -- use cases --------------------------------------------------------
     async def register(self, *, email: str, password: str, nickname: str | None) -> User:
-        existing = await self.users.get_by_email(email)
+        normalized_email = normalize_email(email)
+        existing = await self.users.get_by_email(normalized_email)
         if existing is not None:
             raise ConflictError("Email already registered")
         try:
             user = await self.users.create(
-                email=email,
+                email=normalized_email,
                 password_hash=hash_password(password),
                 nickname=nickname,
             )
@@ -89,7 +91,8 @@ class AuthService:
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> LoginResponse:
-        user = await self.users.get_by_email(email)
+        normalized_email = normalize_email(email)
+        user = await self.users.get_by_email(normalized_email)
         if user is None or user.status == "disabled":
             raise InvalidCredentialsError()
 
