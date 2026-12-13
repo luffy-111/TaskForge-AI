@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.email import normalize_email
 from app.core.exceptions import (
     AccountLockedError,
     ConflictError,
@@ -101,7 +102,7 @@ class AccountLifecycleService:
             raise InvalidRequestError(
                 f"Invalid account creation input ({', '.join(fields) or 'validation failed'})"
             ) from None
-        return str(validated.email).strip().lower(), validated.password, validated.nickname
+        return normalize_email(str(validated.email)), validated.password, validated.nickname
 
     async def preview_create_user(
         self,
@@ -138,6 +139,17 @@ class AccountLifecycleService:
             password=password,
             nickname=nickname,
         )
+        if operation_id:
+            existing_event = await self.lifecycle.get_audit_by_operation_id(operation_id)
+            if existing_event is not None:
+                return await self._replay_create_operation(
+                    existing_event,
+                    normalized_email=normalized_email,
+                    password=valid_password,
+                    nickname=valid_nickname,
+                    actor_id=actor_id,
+                    reason=reason,
+                )
         existing = await self.users.get_by_email(normalized_email)
         if existing is not None:
             raise ConflictError("Email already registered")
@@ -149,21 +161,24 @@ class AccountLifecycleService:
             )
         except IntegrityError as exc:
             raise ConflictError("Email already registered") from exc
-        audit = await self.lifecycle.add_audit(
-            AccountAuditEvent(
-                user_id=user.id,
-                actor_type="cli",
-                actor_id=actor_id,
-                action="create_user",
-                reason=reason,
-                old_status="active",
-                new_status="active",
-                old_token_version=0,
-                new_token_version=0,
-                revoked_session_count=0,
-                operation_id=operation_id,
+        try:
+            audit = await self.lifecycle.add_audit(
+                AccountAuditEvent(
+                    user_id=user.id,
+                    actor_type="cli",
+                    actor_id=actor_id,
+                    action="create_user",
+                    reason=reason,
+                    old_status="active",
+                    new_status="active",
+                    old_token_version=0,
+                    new_token_version=0,
+                    revoked_session_count=0,
+                    operation_id=operation_id,
+                )
             )
-        )
+        except IntegrityError as exc:
+            raise ConflictError("Operation id already used") from exc
         return AccountLifecycleResult(
             user_id=user.id,
             action="create_user",
@@ -429,6 +444,35 @@ class AccountLifecycleService:
             # outcome, so require a fresh explicit operation id.
             raise InvalidStateError("Operation id belongs to a superseded account state")
         return event
+
+    async def _replay_create_operation(
+        self,
+        event: AccountAuditEvent,
+        *,
+        normalized_email: str,
+        password: str,
+        nickname: str | None,
+        actor_id: str,
+        reason: str,
+    ) -> AccountLifecycleResult:
+        if event.action != "create_user":
+            raise InvalidStateError("Operation id belongs to another lifecycle action")
+        user = await self.users.get_by_id_any(event.user_id)
+        if user is None:
+            raise InvalidStateError("Operation id belongs to a missing account")
+        if user.deleted_at is not None or event.new_token_version != user.token_version:
+            raise InvalidStateError("Operation id belongs to a superseded account state")
+        if (
+            normalize_email(user.email) != normalized_email
+            or user.nickname != nickname
+            or event.actor_id != actor_id
+            or event.reason != reason
+            or not verify_password(user.password_hash, password)
+        ):
+            raise InvalidStateError(
+                "Operation id already used with different account creation parameters"
+            )
+        return await self._replayed_result(event, user.id)
 
     async def _replayed_result(
         self, event: AccountAuditEvent, user_id: uuid.UUID

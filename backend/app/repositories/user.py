@@ -5,9 +5,10 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.email import normalize_email
 from app.models.user import User
 
 
@@ -46,10 +47,21 @@ class UserRepository:
         return result.scalar_one_or_none()
 
     async def get_by_email(self, email: str) -> User | None:
+        normalized = normalize_email(email)
         result = await self.session.execute(
-            select(User).where(User.email == email, User.deleted_at.is_(None))
+            select(User).where(User.email == normalized, User.deleted_at.is_(None))
         )
-        return result.scalar_one_or_none()
+        user = result.scalar_one_or_none()
+        if user is not None:
+            return user
+        # Compatibility fallback for any pre-existing mixed-case rows without mutating them.
+        fallback = await self.session.execute(
+            select(User)
+            .where(func.lower(User.email) == normalized, User.deleted_at.is_(None))
+            .order_by(User.created_at.asc())
+            .limit(1)
+        )
+        return fallback.scalar_one_or_none()
 
     async def lock_user(self, user_id: uuid.UUID) -> bool:
         """为并发准入锁定用户行；用户不存在时返回 False。
@@ -69,7 +81,7 @@ class UserRepository:
         password_hash: str,
         nickname: str | None,
     ) -> User:
-        user = User(email=email, password_hash=password_hash, nickname=nickname)
+        user = User(email=normalize_email(email), password_hash=password_hash, nickname=nickname)
         self.session.add(user)
         await self.session.flush()
         return user

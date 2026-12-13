@@ -247,3 +247,262 @@ async def test_create_user_rolls_back_user_if_audit_write_fails(
     async with session_factory() as session:
         user = (await session.execute(select(User).where(User.email == email))).scalar_one_or_none()
         assert user is None
+
+
+async def test_create_user_request_id_idempotency_and_conflict_matrix(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.account_lifecycle import AccountLifecycleService
+
+    req_id = f"req-create-{uuid.uuid4().hex[:10]}"
+    email_a = f"IdemUser-{uuid.uuid4().hex[:8]}@Example.COM"
+    email_b = f"other-{uuid.uuid4().hex[:8]}@example.com"
+    pw = "IdemPass1234"
+
+    # 1. First apply succeeds
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args1 = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            email_a,
+            "--nickname",
+            "FirstNick",
+            "--actor",
+            "op-1",
+            "--reason",
+            "ticket-100",
+            "--request-id",
+            req_id,
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code1, payload1 = await run_command(args1, settings)
+    assert code1 == EXIT_OK
+    assert payload1["ok"] is True
+    assert payload1["result"]["changed"] is True
+    assert payload1["result"]["replayed"] is False
+    created_user_id = payload1["result"]["user_id"]
+    created_audit_id = payload1["result"]["audit_event_id"]
+
+    # 2. Same request-id + same email (different casing) & same params -> idempotent replay
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args_replay = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            email_a.lower(),
+            "--nickname",
+            "FirstNick",
+            "--actor",
+            "op-1",
+            "--reason",
+            "ticket-100",
+            "--request-id",
+            req_id,
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code_r, payload_r = await run_command(args_replay, settings)
+    assert code_r == EXIT_OK
+    assert payload_r["ok"] is True
+    assert payload_r["result"]["changed"] is False
+    assert payload_r["result"]["replayed"] is True
+    assert payload_r["result"]["user_id"] == created_user_id
+    assert payload_r["result"]["audit_event_id"] == created_audit_id
+
+    # Verify only 1 user & 1 audit event exist
+    async with session_factory() as session:
+        users = (
+            (await session.execute(select(User).where(User.email == email_a.lower())))
+            .scalars()
+            .all()
+        )
+        audits = (
+            (
+                await session.execute(
+                    select(AccountAuditEvent).where(AccountAuditEvent.operation_id == req_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(users) == 1
+        assert len(audits) == 1
+
+    # 3. Same request-id + different email -> EXIT_STATE_CONFLICT
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args_diff_email = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            email_b,
+            "--nickname",
+            "FirstNick",
+            "--actor",
+            "op-1",
+            "--reason",
+            "ticket-100",
+            "--request-id",
+            req_id,
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code_de, payload_de = await run_command(args_diff_email, settings)
+    assert code_de == EXIT_STATE_CONFLICT
+    assert payload_de["ok"] is False
+
+    # 4. Same request-id + different business parameter (nickname) -> EXIT_STATE_CONFLICT
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args_diff_param = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            email_a.lower(),
+            "--nickname",
+            "ChangedNick",
+            "--actor",
+            "op-1",
+            "--reason",
+            "ticket-100",
+            "--request-id",
+            req_id,
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code_dp, payload_dp = await run_command(args_diff_param, settings)
+    assert code_dp == EXIT_STATE_CONFLICT
+    assert payload_dp["ok"] is False
+
+    # 5. Different request-id + existing email -> EXIT_STATE_CONFLICT (email already registered)
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args_dup_email = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            email_a.upper(),
+            "--actor",
+            "op-1",
+            "--reason",
+            "ticket-101",
+            "--request-id",
+            f"req-dup-{uuid.uuid4().hex[:10]}",
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code_dup, payload_dup = await run_command(args_dup_email, settings)
+    assert code_dup == EXIT_STATE_CONFLICT
+    assert payload_dup["ok"] is False
+
+    # 6. Different request-id + different email -> succeeds
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args_other = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            email_b,
+            "--actor",
+            "op-1",
+            "--reason",
+            "ticket-102",
+            "--request-id",
+            f"req-other-{uuid.uuid4().hex[:10]}",
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code_other, payload_other = await run_command(args_other, settings)
+    assert code_other == EXIT_OK
+    assert payload_other["result"]["changed"] is True
+
+    # 7. Request-id already used by another lifecycle action (disable_user) -> EXIT_STATE_CONFLICT
+    disable_req_id = f"req-disable-{uuid.uuid4().hex[:10]}"
+    async with session_factory() as session:
+        svc = AccountLifecycleService(session)
+        await svc.disable_user(
+            uuid.UUID(created_user_id),
+            actor_id="op-1",
+            reason="disable-test",
+            operation_id=disable_req_id,
+        )
+        await session.commit()
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args_cross_action = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            f"third-{uuid.uuid4().hex[:8]}@example.com",
+            "--actor",
+            "op-1",
+            "--reason",
+            "reuse-disable-id",
+            "--request-id",
+            disable_req_id,
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code_ca, payload_ca = await run_command(args_cross_action, settings)
+    assert code_ca == EXIT_STATE_CONFLICT
+    assert payload_ca["ok"] is False
+
+
+async def test_email_normalization_consistent_across_cli_register_and_login(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.exceptions import ConflictError
+    from app.services.auth import AuthService
+
+    suffix = uuid.uuid4().hex[:8]
+    mixed = f"Alice.{suffix}@Example.COM"
+    lower = mixed.lower()
+    upper = mixed.upper()
+    pw = "CasePass1234"
+
+    # CLI creates with mixed case -> persisted as canonical lowercase
+    monkeypatch.setattr("sys.stdin", io.StringIO(pw + "\n"))
+    args = _validated_args(
+        [
+            "account",
+            "create-user",
+            "--email",
+            mixed,
+            "--actor",
+            "op-norm",
+            "--reason",
+            "norm test",
+            "--password-stdin",
+            "--apply",
+        ]
+    )
+    code, payload = await run_command(args, settings)
+    assert code == EXIT_OK
+    assert payload["ok"] is True
+
+    async with session_factory() as session:
+        auth = AuthService(session, settings)
+        # All three casing variants log into the exact same account
+        for variant in (mixed, lower, upper):
+            login_res = await auth.login(email=variant, password=pw)
+            assert login_res.user.email == lower
+        # Case-variant registration is rejected as duplicate
+        for variant in (mixed, lower, upper):
+            with pytest.raises(ConflictError):
+                await auth.register(email=variant, password=pw, nickname=None)

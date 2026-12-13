@@ -553,7 +553,7 @@ async def test_capacity_cleanup_is_prefix_scoped_and_like_safe(pg_uri: str) -> N
                 .scalars()
                 .all()
             )
-        assert emails == ["capacity-runX%-u0000@example.com"]
+        assert emails == ["capacity-runx%-u0000@example.com"]
 
 
 async def test_capacity_database_drops_when_dispose_fails(pg_uri: str) -> None:
