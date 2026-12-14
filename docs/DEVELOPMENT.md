@@ -1,211 +1,42 @@
 # TaskForge AI 开发规范文档
 
-| 项目 | 内容 |
-|---|---|
-| 文档版本 | v1.7.0 |
-| 文档状态 | 正式基线（经架构审查修订） |
-| 编制日期 | 2026-11-25 |
-| 修订记录 | v1.7.0（2026-11-30）：Batch 04-D-0 文档治理——目录树与 Settings 说明按实际代码校准；补充 04-D 阶段规划、FakeProvider/真实 Qwen 隔离与截图目录约束。v1.6.0（2026-11-29）：Phase 02 Batch 04-C-3 前端规范更新——Run 级 SSE（Fetch + ReadableStream + Last-Event-ID）、SSE/REST 权威同步、人工审批批准/拒绝、结构化最终回答、隔离 E2E 专用端口 8100/8101/5273/5274。v1.5.0（2026-11-29）：补充本地 Runtime 启用方式、Windows 正式启动命令、Runtime/Provider/Checkpoint 启动门禁与真实 Qwen 全链路验收证据（qwen3.7-plus；2 次模型调用 / 1 次工具调用 / Token 2130-679-2809 / calculator 5187）。v1.4.0：Phase 02 Batch 04-C-2 前端规范更新——TaskDetail/执行记录、安全 Markdown、Run 级 Token、真实 Runtime + FakeProvider E2E。v1.3.0：Phase 02 Batch 04-C-1 前端规范更新——Vue 3 + Tailwind CSS + shadcn-vue、Token 内存策略、Vitest/Playwright 门禁。v1.1.0：依据 ARCHITECTURE_REVIEW 修复 P2-008/009（关联表 JOIN 隔离 Repository、测试 fixture 生命周期） |
-| 适用范围 | TaskForge AI 开发流程、代码规范、测试规范、Git 规范、Claude Code 协作规范 |
-
----
+开工和授权边界见[根目录协作入口](../AGENTS.md)。本页维护实现约束和验证命令，
+不记录当前批次、线上版本或一次性的真实调用额度。变更历史以 Git 和对应报告为准。
+代码片段仅说明做法；模块名、配置、依赖和脚本以目标提交中的实现及锁文件为准。
 
 ## 一、目录结构
 
-### 1.1 Monorepo 结构
-
-```
-task-forge-ai/
-├── backend/
-│   ├── app/
-│   │   ├── main.py / run.py
-│   │   ├── api/                # auth, conversations, tasks, runs, approvals, health,
-│   │   │                       # deps, router
-│   │   ├── core/               # config, database, redis, security, exceptions,
-│   │   │                       # execution_errors, idempotency, logging,
-│   │   │                       # pagination, ratelimit, responses
-│   │   ├── models/             # user, refresh_session, conversation, message, task,
-│   │   │                       # execution_run, execution_step, tool_call,
-│   │   │                       # tool_result, approval, task_event, base
-│   │   ├── schemas/            # auth, conversation, task, run, approval, event, common
-│   │   ├── repositories/       # user, conversation, task, execution_run,
-│   │   │                       # execution_step, tool_call, tool_result, approval,
-│   │   │                       # task_event, message 等
-│   │   ├── services/           # auth, conversation, task, run, run_query, approval,
-│   │   │                       # approval_query, tool_execution, finalization,
-│   │   │                       # message, message_bridge, event_query,
-│   │   │                       # public_event, public_view, sse
-│   │   ├── providers/          # base, schemas, exceptions, factory, qwen,
-│   │   │                       # openai_compatible, fake
-│   │   ├── tools/              # base, registry, schemas, exceptions, calculator,
-│   │   │                       # current_time
-│   │   └── agent/              # graph, state, plan, plan_store, planner, replanner,
-│   │                           # verification, semantic_verifier, coordinator,
-│   │                           # manager, recovery, runtime, runtime_factory, budget,
-│   │                           # checkpoint, checkpoint_cli, fencing, instance, errors,
-│   │                           # stage, nodes/
-│   ├── migrations/             # Alembic env.py + 0002_messages, 0003_runtime_domain 等
-│   ├── scripts/                # verify_batch03a...verify_batch04b,
-│   │                           # verify_qwen_tool_calling.py
-│   ├── tests/                  # unit/, api/, integration/, support/, conftest.py
-│   ├── pyproject.toml
-│   ├── alembic.ini
-│   └── .env.example
-│
-├── frontend/
-│   ├── src/
-│   │   ├── main.ts / App.vue
-│   │   ├── api/                # client, auth, tasks, runs, approvals,
-│   │   │                       # conversations, health
-│   │   ├── components/
-│   │   │   ├── ui/             # Button/Card/Badge/Dialog/Tooltip 等基础组件
-│   │   │   └── app/            # AgentPipeline、ExecutionTimeline、RealtimeStatus/Events、
-│   │   │                       # StructuredFinalAnswer、TaskApprovalCard 等
-│   │   ├── layouts/DefaultLayout.vue
-│   │   ├── lib/                # errors, finalAnswer, format, health, labels, markdown,
-│   │   │                       # poller, runSelection, stage, theme, toolResults, utils,
-│   │   │                       # sse/parser.ts, sse/transport.ts
-│   │   ├── router/index.ts
-│   │   ├── stores/             # auth, theme, health, dashboard, taskList, taskDetail,
-│   │   │                       # runStream, approvals
-│   │   ├── types/api.ts
-│   │   └── views/              # LoginView, HomeView, TaskList, TaskDetailView,
-│   │                           # ApprovalsView, ExecutionLogView, PlaceholderView
-│   ├── mock/devApiPlugin.ts    # 仅 Vite dev --mode mock
-│   ├── tests/                  # unit/, components/, e2e/
-│   ├── package.json / package-lock.json
-│   ├── tailwind.config.ts / postcss.config.cjs / components.json
-│   ├── vite.config.ts / vitest.config.ts / playwright.config.ts
-│   └── tsconfig.json / tsconfig.node.json / index.html
-│
-├── deploy/
-│   ├── docker-compose.yml
-│   ├── .env.example
-│   └── vm/                     # docker-compose.yml, .env.example, README.md
-│
-├── docs/                       # 设计基线、Batch 报告、架构审查、截图
-├── scripts/                    # dev.sh, migrate.sh, test.sh
-├── .env.example
-├── .gitignore
-├── AGENTS.md
-└── README.md
-```
-
----
+| 位置 | 职责 |
+|---|---|
+| `backend/app/api/`、`schemas/` | HTTP 路由、认证依赖、请求与响应模型 |
+| `backend/app/services/`、`repositories/`、`models/` | 编排与事务、数据隔离、数据库模型 |
+| `backend/app/agent/`、`providers/` | LangGraph 执行与恢复、模型适配 |
+| `backend/app/core/`、`backend/migrations/` | 配置与基础设施、版本化数据库变更 |
+| `frontend/src/`、`frontend/mock/` | 页面与状态（§4）、仅用于开发预览的中间件 |
+| `backend/tests/`、`frontend/tests/` | 测试与隔离装配；正式证据不要写回测试目录 |
+| `deploy/vm/`、`deploy/prod/` | 开发虚拟机与生产部署，环境和凭据不可混用 |
+| `docs/` | ADR、设计、操作手册与阶段验收报告 |
 
 ## 二、Python 规范
 
 ### 2.1 基础要求
 
-| 项目 | 要求 |
-|---|---|
-| Python 版本 | 3.11+ |
-| 包管理 | uv（推荐）或 pip |
-| 项目配置 | pyproject.toml |
-| 依赖锁定 | uv.lock 或 requirements.txt |
-| 虚拟环境 | .venv |
+使用 uv 管理 `.venv`。在 `backend/` 用 `uv sync --locked --extra dev` 准备开发依赖。
+当前 Python 支持范围为 `>=3.11,<3.13`；以 [pyproject.toml](../backend/pyproject.toml)
+及 [uv.lock](../backend/uv.lock) 为准，不复制第二份依赖清单或另建 requirements 文件。
 
-### 2.2 pyproject.toml 配置
+### 2.2 配置来源
 
-```toml
-[project]
-name = "taskforge-ai"
-version = "0.1.0"
-description = "TaskForge AI - Autonomous Task Planning and Execution Platform"
-requires-python = ">=3.11"
-dependencies = [
-    "fastapi>=0.109.0",
-    "uvicorn[standard]>=0.27.0",
-    "sqlalchemy[asyncio]>=2.0.0",
-    "alembic>=1.13.0",
-    "pydantic>=2.5.0",
-    "pydantic-settings>=2.1.0",
-    "langgraph>=0.0.20",
-    "langchain-core>=0.1.0",
-    "httpx>=0.26.0",
-    "asyncpg>=0.29.0",
-    "redis>=5.0.0",
-    "pymilvus>=2.3.0",
-    "python-jose[cryptography]>=3.3.0",
-    "argon2-cffi>=23.1.0",
-    "python-multipart>=0.0.6",
-    "slowapi>=0.1.9",
-]
-
-[project.optional-dependencies]
-dev = [
-    "pytest>=7.4.0",
-    "pytest-asyncio>=0.23.0",
-    "pytest-cov>=4.1.0",
-    "ruff>=0.1.0",
-    "mypy>=1.8.0",
-    "types-redis>=4.6.0",
-]
-
-[tool.ruff]
-line-length = 88
-target-version = "py311"
-select = [
-    "E",   # pycodestyle errors
-    "W",   # pycodestyle warnings
-    "F",   # pyflakes
-    "I",   # isort
-    "B",   # flake8-bugbear
-    "C4",  # flake8-comprehensions
-    "UP",  # pyupgrade
-]
-ignore = []
-
-[tool.ruff.isort]
-known-first-party = ["app"]
-
-[tool.mypy]
-python_version = "3.11"
-strict = true
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
-
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]
-python_files = "test_*.py"
-python_functions = "test_*"
-```
+依赖、构建、Ruff、mypy 和 pytest 直接读取项目配置。变更依赖时同步审查锁文件；
+只改文档或执行测试不更新锁文件。
 
 ### 2.3 Ruff 规范
 
-**配置要点**：
-- 行长度：88 字符
-- 目标版本：Python 3.11
-- 启用规则：E、W、F、I、B、C4、UP
-- 导入排序：isort 兼容
-
-**执行命令**：
-
-```bash
-# 检查
-ruff check .
-
-# 自动修复
-ruff check --fix .
-
-# 格式化
-ruff format .
-```
+按项目配置检查和格式化，含导入排序与异步规则。只检查时不用 `--fix`，验收命令见 [§7](#verify)。
 
 ### 2.4 mypy 规范
 
-**配置要点**：
-- 严格模式
-- 禁止无类型定义函数
-- 警告返回 Any 类型
-
-**执行命令**：
-
-```bash
-mypy app/
-```
+启用 strict；函数必须标注类型，不返回未受约束的 Any。
 
 ### 2.5 异步编程规范
 
@@ -340,20 +171,20 @@ def process_data(data: Any) -> Any:  # 避免
 
 ### 2.8 Linux VM 开发环境连接
 
-开发机的 PostgreSQL 与 Redis 由 Linux 虚拟机（`192.168.82.100`）提供，使用**独立实例**，与 VM 上其他项目隔离。
+以下是开发环境示例，不是生产地址或连接许可。开发机的 PostgreSQL 与 Redis 由 Linux 虚拟机（下列地址为文档示例，执行前请替换为实际地址：`192.0.2.10`）提供，使用**独立实例**，与 VM 上其他项目隔离。
 
 | 组件 | 容器 | 地址 | 凭据来源 |
 |---|---|---|---|
-| PostgreSQL | `taskforge-postgres`（postgres:16） | `192.168.82.100:5432`，库/用户 `taskforge` | `deploy/vm/.env` 的 `POSTGRES_PASSWORD` |
-| Redis | `taskforge-redis`（redis:7） | `192.168.82.100:6383` | `deploy/vm/.env` 的 `REDIS_PASSWORD` |
+| PostgreSQL | `taskforge-postgres`（postgres:16） | `192.0.2.10:5432`，库/用户 `taskforge` | `deploy/vm/.env` 的 `POSTGRES_PASSWORD` |
+| Redis | `taskforge-redis`（redis:7） | `192.0.2.10:6383` | `deploy/vm/.env` 的 `REDIS_PASSWORD` |
 
 部署与运维见 `deploy/vm/README.md`（启动、停止、健康检查、备份）。
 
 `backend/.env`（**不提交**）关键配置：
 
 ```dotenv
-DATABASE_URL=postgresql+asyncpg://taskforge:<POSTGRES_PASSWORD>@192.168.82.100:5432/taskforge
-REDIS_URL=redis://192.168.82.100:6383/0
+DATABASE_URL=postgresql+asyncpg://taskforge:<POSTGRES_PASSWORD>@192.0.2.10:5432/taskforge
+REDIS_URL=redis://192.0.2.10:6383/0
 TASKFORGE_REDIS_PASSWORD=<REDIS_PASSWORD>
 ```
 
@@ -378,12 +209,12 @@ uv run python -m app.agent.checkpoint_cli check   # 只读校验
 **验收分层**（不可将 TCP 可达等同于连接成功）：
 
 1. 容器健康：`docker inspect ... .State.Health.Status` 为 `healthy`。
-2. 端口映射：容器仅绑定 `192.168.82.100:5432/6383`。
-3. Windows TCP：`Test-NetConnection 192.168.82.100 -Port 5432/6383`。
-4. 应用认证：`uv run alembic upgrade head` 成功。
+2. 端口映射：容器仅绑定 `192.0.2.10:5432/6383`。
+3. Windows TCP：`分别执行 Test-NetConnection 192.0.2.10 -Port 5432 和 Test-NetConnection 192.0.2.10 -Port 6383（使用实际开发 VM 地址）`。
+4. 应用认证：通过已授权的测试库连接核验；不要用写入型迁移探测连通性。
 5. 运行时：`GET /health/ready` 返回 `postgres: ok` 与 `redis: ok`。
 
-**Qwen Provider 配置（Batch 02-D，已确认协议）**：
+**Qwen Provider 配置（协议示例）**：先核对[授权及凭据门禁](../AGENTS.md)。配置存在不代表授权。
 
 - 所有变量使用 `TASKFORGE_QWEN_*` 专属命名空间，不读取其他项目的 `OPENAI_API_KEY`、
   `DASHSCOPE_API_KEY` 或 `ANTHROPIC_*`。
@@ -403,7 +234,7 @@ uv run python -m app.agent.checkpoint_cli check   # 只读校验
   转发。API Key 只从 `TASKFORGE_QWEN_API_KEY` 读取，不写入日志、异常或数据库。
 - 真实模型验证默认关闭；普通 pytest 不访问外网、不消耗模型余额。
 
-**本地 Runtime 启用（真实 Qwen，2026-11-29 验收通过）**：
+**本地 Runtime 启用（仅限另行批准的真实 Qwen 验收）**：
 
 Runtime 默认关闭（`TASKFORGE_RUNTIME_ENABLED=false`）。仅在本地 `backend/.env`
 （Git 忽略，不提交）追加：
@@ -435,32 +266,17 @@ uv run python -m app.agent.checkpoint_cli check   # 只读校验
 uv run python -m app.run
 ```
 
-Linux 生产/开发仍使用：
+Linux 仅本地开发示例；生产按[部署手册](DEPLOYMENT_RUNBOOK.md)执行，勿用此命令代替：
 
 ```bash
-uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 启动成功判据：日志 `application_started` 中 `runtime_enabled=true`；
 `GET /health/ready` 返回 `postgres: ok`、`redis: ok`、`checkpoint: ok`。
 
-真实全链路验收（2026-11-29，`qwen3.7-plus`）：
-
-- 模型调用 **2** 次、工具调用 **1** 次（calculator）、输入 Token **2130**、
-  输出 Token **679**、总 Token **2809**、计算结果 **5187**。
-- Task / Run / ExecutionStep（2 条）/ ToolCall（1 条）/ ToolResult（1 条）均真实持久化；
-  Run `lease_generation=1` 证明由 Dispatcher 领取，Task 进入 completed。
-- 真实浏览器（Chromium）展示已完成、calculator、5187、步骤、Run Token 2809 与最终回答，
-  `pageerror` / `console.error` 均为 0。
-- 截图：`docs/screenshots/04-c-2/real-qwen-execution-light.png`；完整证据见
-  `docs/PHASE_02_BATCH_04C2_REPORT.md` P-1 节。
-
-> **不得混淆**：真实 Runtime + FakeProvider E2E 的 Token 为 **240 / 60 / 300**；
-> 真实 Qwen 验收为 **2130 / 679 / 2809**。两者是不同 Provider、不同 Run，禁止互相替代。
-
-**最终回答格式（已知限制，暂不修改）**：真实 Runtime 的 `final_answer` 目前是
-`finalize` 节点产出的结构化 JSON 文本（如 `stage: "03-c-verified"`），前端按安全文本
-渲染，不是自然语言散文。该限制已记录，需后续批次单独决策，不在本轮修复。
+历史模型调用与浏览器证据见 [04-C-2 报告](PHASE_02_BATCH_04C2_REPORT.md)。
+不同 Provider、Run、阶段的用量不得合并或沿用。最终回答展示见 §4.10。
 
 **工具层约定（Batch 02）**：
 
@@ -475,6 +291,8 @@ uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 ## 三、数据库规范
 
 ### 3.1 SQLAlchemy 2.x Async 规范
+
+主键使用 UUID；时间戳用 TIMESTAMPTZ，统一 UTC。
 
 **模型定义**：
 
@@ -534,7 +352,7 @@ class User(Base):
 - Migration 文件必须审查
 - 生产环境执行前必须备份
 
-**常用命令**：
+**常用命令**（仅限已核实的隔离开发库；真实数据库写入需独立授权、备份和恢复计划）：
 
 ```bash
 # 创建 Migration
@@ -800,22 +618,7 @@ async def test_user(db_session: AsyncSession) -> User:
 - 图标按钮必须有 `aria-label`；装饰性图标加 `aria-hidden="true"`。
 - 状态展示统一使用 `StatusBadge`，不得直接输出英文枚举。
 
-示例：
-
-```vue
-<script setup lang="ts">
-import { Badge } from '@/components/ui/badge'
-import type { TaskStatus } from '@/types/api'
-
-const props = defineProps<{ status: TaskStatus }>()
-</script>
-
-<template>
-  <Badge variant="outline" :aria-label="`状态：${props.status}`">
-    {{ props.status }}
-  </Badge>
-</template>
-```
+例如，任务状态交给 `StatusBadge`，不要把后端枚举直接插入普通 Badge。
 
 ### 4.4 Pinia 与轮询
 
@@ -855,18 +658,9 @@ const props = defineProps<{ status: TaskStatus }>()
 - 顶栏显示“开发预览 · Mock 数据”。
 - E2E 不使用 Mock，使用真实隔离后端。
 
-### 4.8 前端门禁命令
+### 4.8 前端门禁与 E2E 环境
 
-```bash
-cd frontend
-npm ci
-npm run type-check
-npm run lint
-npm run format:check
-npm run test
-npm run build
-npm run test:e2e
-```
+统一命令见 [§7](#verify)。
 
 `npm run test:e2e` 会启动：
 
@@ -884,11 +678,7 @@ npm run test:e2e
 真实 Runtime 套件不调用千问，也不修改生产代码；FakeProvider 只替代外部模型传输，
 Agent 图、工具执行、审计持久化与终局提交均走真实实现。
 
-> 该 8101/5274 套件是 **FakeProvider 验收**（04-C-3 审批链 Token 240 / 60 / 300），
-> 与 2026-11-29 在本地 8000/5173 执行的 **真实 Qwen 验收**（`qwen3.7-plus`，
-> Token 2130 / 679 / 2809）是两条独立证据链，禁止混用 Token 或互相替代。
-> 真实 Qwen 验收不上传为自动化测试，由人工按
-> `docs/PHASE_02_BATCH_04C2_REPORT.md` P-1 节复核。
+此处只验证隔离装配。真实模型验收必须单独授权、单独记录，不加入自动化套件。
 
 ### 4.9 SSE 客户端（04-C-3 已实现）
 
@@ -906,7 +696,9 @@ Agent 图、工具执行、审计持久化与终局提交均走真实实现。
 - 401 单飞刷新一次，403/404 停止，429/503 有界重试，400 游标重置一次；终态事件
   必须由 REST 确认后才显示“已结束”，确认失败则保留有界 5 秒刷新。
 - 手动重试先中止旧连接并提升代际，旧流迟到帧不得写入新状态。
-- 切换/卸载/退出/终态必须 `AbortController.abort()`，并以代际计数丢弃迟到帧。
+- 切换/卸载/退出/Token 清空/终态必须 `AbortController.abort()`，并以代际计数丢弃迟到帧。
+- 终态确认同时校验 task、run 和连接代际。首字节 20 秒、读空闲 75 秒超时；
+  遇到 `history_expired` 停止重连并回退 REST。
 - SSE 只触发 REST 同步，不直接生成实体；不用 SSE 计算 Token 或拼装最终回答。
 
 ### 4.10 任务详情与执行记录（04-C-2）
@@ -917,7 +709,9 @@ Agent 图、工具执行、审计持久化与终局提交均走真实实现。
 - 执行步骤按 `plan_version` 分组，默认展开最新版本，历史版本保留。
 - 工具结果只按 `tool_call_id` 关联；不按工具名或顺序猜测。
 - Token 只展示选中 Run 的公开 `token_usage`；`null` ≠ 0。
-- 最终回答仅来自 `final_answer`；使用 `markdown-it`（`html:false` + 链接白名单 +
+- 不以 `Task.total_tokens` 或 `total_cost` 展示实时汇总。最终回答仅来自 completed Task 的
+  `final_answer`；合法结构分任务结果、验证摘要和原始 JSON 三层，未知格式回退安全 Markdown，
+  不用硬编码结果或生成替代文案。使用 `markdown-it`（`html:false` + 链接白名单 +
   图片不加载）渲染，`v-html` 只接收该受控输出。
 - 分页区域必须显示“已加载 X / Y”；不得把第一页宣称为完整历史。
 - 04-C-3 起本页叠加 SSE 实时状态；历史终态 Run 仍只用 REST 历史视图。
@@ -930,6 +724,7 @@ Agent 图、工具执行、审计持久化与终局提交均走真实实现。
   扫描关联，找不到时明确不猜测归属。
 - 批准/拒绝必须二次确认，禁止自动批准与重复提交；409 后重新拉取详情。
 - 网络中断导致提交结果未知时必须重新读取权威状态；退出登录清空审批缓存。
+- 登录和退出隔离用户缓存，Token 刷新不清空会话；切换任务或记录清除旧缓存，并拒绝迟到响应。
 - 批准成功不等于工具已执行；拒绝后的 Task/Run/ToolResult 状态以真实 Runtime 为准。
 - 测试专用审批工具 `test_approval_tool`（medium risk、requires_approval、无外部副作用）
   只允许存在于 `frontend/tests/e2e/runtime_app.py` 的隔离装配，不得进入生产 Tool Registry。
@@ -1129,13 +924,8 @@ class TestAgentGraph:
   `runtime-approval.spec.ts`；验证 SSE live、服务端连接到期后的 `Last-Event-ID` 重连、
   去重、UI 批准后 Recovery 恢复、结构化最终回答，以及真实拒绝链（failed +
   `approval_rejected`）。审批工具无外部副作用，只存在于隔离装配。
-- 04-D 阶段规划：04-D-0 文档治理（已完成）；04-D-1 确定性基础设施验收（04-D-1-W 已交付，
-  等待人工验收）；04-D-2 FakeProvider 功能验收（已交付并完成证据收口，未 CLOSED）；
-  04-D-3 真实 Qwen 核心场景（Q1–Q3 与 Q6 已真实通过，Q4/Q5 未执行，待最终收口，
-  未 CLOSED）；04-D-4 视觉/体验（未授权）；04-D-5 上线准备。04-D-1/04-D-2 全部使用
-  FakeProvider，不调用真实 Qwen。
-- 04-D-3 真实 Qwen 预算（仅单独授权后）：单任务 ≤6 次模型调用、≤20,000 Token；整批
-  ≤30 次调用、≤60,000 Token；调用前检查、调用后核算。usage 不确定或预算不足时停止。
+- 旧批次的授权、用量及未执行范围见 [04-D-3 最终验收](PHASE_02_BATCH_04D3_FINAL_ACCEPTANCE_REPORT.md)，
+  该报告不授权任何新调用。真实测试不复用预算、不自动续跑；用量不明或余额不足即停。
 
 **规范**：
 
@@ -1172,16 +962,8 @@ test('creates and cancels a real task', async ({ page, request }) => {
 
 ### 6.1 分支管理
 
-**分支策略**：
-
-```
-main                    # 主分支，稳定版本
-├── develop             # 开发分支
-│   ├── feature/xxx     # 功能分支
-│   ├── fix/xxx         # 修复分支
-│   └── refactor/xxx    # 重构分支
-└── release/x.x.x       # 发布分支
-```
+从已确认的目标基线创建独立分支。默认向 `main` 提 PR；若本批另有目标，先确认基线。
+不假定存在 `develop`。本地领先、远端已合并和生产已部署分别核对，不自动合并、推送或发布。
 
 **分支命名**：
 
@@ -1249,73 +1031,36 @@ Closes #123
 
 ---
 
-## 七、Claude Code 协作规范
+<a id="verify"></a>
 
-### 7.1 开工前检查
+## 七、验证与交接
 
-**必须执行的检查**：
+开工、计划确认、冻结决策和交接格式统一见 [AGENTS.md](../AGENTS.md)。以下是验证入口，
+不改变既有批次要求；专项测试用于快速定位，不替代正式验收。先检查实际使用的测试配置与隔离边界，
+不打印真实配置值。所有命令从指定的工作目录运行，不串联相对目录切换。
+
+| 改动 | 必做检查 |
+|---|---|
+| 纯文档 | 检查差异、相对链接、脚本名、目录与配置来源。没有实际执行的示例不能写成测试通过。 |
+| 后端 | 先做受影响测试，再运行下方后端门禁。数据库、租约或恢复改动必须有隔离真实 PostgreSQL 证据。 |
+| 前端 | 执行完整前端门禁；涉及 SSE、审批或登录时按 §4 和 §5.6 覆盖重连、重复提交和跨账号隔离。 |
+| 跨端、API、登录或运行时行为 | 两端门禁并集，补充契约与端到端验证；涉及迁移时另验隔离升级、回滚、数据保留。 |
+| 生产、维护、真实 Provider | 不包含在以上检查中。另行授权并遵循对应手册；缺少前提即停止并注明阻塞项。 |
+
+**后端**（工作目录 `backend/`，依赖准备见 §2.1）：
 
 ```bash
-# 1. 检查当前分支
-git branch --show-current
-
-# 2. 检查工作区状态
-git status
-
-# 3. 检查最近提交
-git log --oneline -5
-
-# 4. 检查是否有未推送的提交
-git log origin/$(git branch --show-current)..HEAD
+uv lock --check
+uv run --locked ruff check app tests migrations scripts
+uv run --locked ruff format --check app tests migrations scripts
+uv run --locked mypy app
+uv run --locked alembic heads
+uv run --locked pytest -q
 ```
 
-### 7.2 先分析再实施
-
-**实施前必须**：
-1. 阅读相关代码和文档
-2. 理解现有设计意图
-3. 分析变更影响范围
-4. 制定实施计划
-5. 确认计划后再动手
-
-### 7.3 成组修复
-
-**原则**：
-- 相关变更一起提交
-- 避免零碎的小提交
-- 每个提交逻辑完整
-- 提交信息清晰描述变更
-
-### 7.4 不随意修改冻结决策
-
-**冻结决策清单**（见 DECISIONS.md）：
-- 技术选型
-- 架构决策
-- 安全策略
-
-**如需修改**：
-1. 提出变更理由
-2. 分析影响范围
-3. 获得用户批准
-4. 更新 DECISIONS.md
-
-### 7.5 测试必须真实执行
-
-**要求**：
-- 代码变更后必须运行测试
-- 测试失败必须修复
-- 不允许注释掉测试
-- 不允许跳过测试
-
-**执行命令**：
+**前端**（工作目录 `frontend/`，脚本见 [package.json](../frontend/package.json)）：
 
 ```bash
-# 后端测试
-cd backend
-uv run pytest -q
-
-# 前端门禁
-cd frontend
 npm ci
 npm run type-check
 npm run lint
@@ -1323,63 +1068,11 @@ npm run format:check
 npm run test
 npm run build
 npm run test:e2e
-
-# 后端类型检查
-cd backend
-uv run mypy app
 ```
 
-### 7.6 不以关闭测试解决问题
-
-**禁止行为**：
-- 删除失败的测试
-- 注释掉测试代码
-- 使用 `@pytest.mark.skip` 跳过测试
-- 修改测试断言使其通过
-
-**正确做法**：
-- 分析测试失败原因
-- 修复代码或更新测试
-- 确保测试真实有效
-
-### 7.7 完成后提供变更清单和验收证据
-
-**变更清单格式**：
-
-```markdown
-## 变更清单
-
-### 修改文件
-- `backend/app/services/task.py` - 添加任务取消逻辑
-- `backend/app/api/tasks.py` - 添加取消接口
-- `backend/tests/api/test_tasks.py` - 添加取消测试
-
-### 新增文件
-- `backend/app/services/execution.py` - 执行管理服务
-
-### 删除文件
-- 无
-
-## 验收证据
-
-### 测试结果
-```
-pytest tests/api/test_tasks.py -v
-======================== 5 passed in 2.34s ========================
-```
-
-### 类型检查
-```
-mypy app/
-Success: no issues found in 50 source files
-```
-
-### 功能验证
-- [ ] 创建任务正常
-- [ ] 取消任务正常
-- [ ] 取消后状态正确
-- [ ] 并发限制生效
-```
+**记录实际结果**：给出执行位置、命令、通过 / 失败 / 跳过数、未跑原因和残余风险。
+已有的 opt-in 用例（如真实 Redis）未启用要单列，不计作通过。失败先定位并修复，超出范围则报告，
+不通过删测、注释、加 skip、降低断言或伪造状态换取绿灯。独立复核、人工签收、归档和部署分开记录。
 
 ---
 
